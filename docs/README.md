@@ -13,7 +13,7 @@
 | 系统架构 | [工作台架构与模块边界](engineering/workbench-architecture.md) | 双服务分工、分层目录归属与核心验收用例 |
 | 工程约定 | [工程与协作规范](engineering/project-conventions.md) | 写入边界、数据安全、运行与交付检查要求 |
 | 实现状态 | [实现与验收状态](status.md) | 各模块上线状态与工程治理记录 |
-| 运行说明 | [README.md](../README.md) · [中文说明](../README.zh-CN.md) | 本地启动、配置、飞书租户与私有域名设置、MCP 接入与验收命令 |
+| 运行说明 | [README.md](../README.md) · [English](../README.en.md) | 本地启动、配置、飞书租户与私有域名设置、MCP 接入与验收命令 |
 
 ## 模块方案
 

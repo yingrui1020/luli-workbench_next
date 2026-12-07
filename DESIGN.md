@@ -1,6 +1,6 @@
 # 陆离工作台产品与设计规范
 
-本文件是产品与设计规范的统一入口。后续页面、组件与交互遵循[通用设计规范](docs/design/workbench-design-system.md)；产品职责、AI native 原则与跨模块业务约束遵循[产品与业务规则](docs/product/workbench-product-rules.md)。工程约束见[工程与协作规范](docs/engineering/project-conventions.md)，运行与检查入口见 [README](README.zh-CN.md)，模块实现与验收状态见[实现与验收状态](docs/status.md)。
+本文件是产品与设计规范的统一入口。后续页面、组件与交互遵循[通用设计规范](docs/design/workbench-design-system.md)；产品职责、AI native 原则与跨模块业务约束遵循[产品与业务规则](docs/product/workbench-product-rules.md)。工程约束见[工程与协作规范](docs/engineering/project-conventions.md)，运行与检查入口见 [README.md](README.md)，模块实现与验收状态见[实现与验收状态](docs/status.md)。
 
 ## 模块方案索引
 
