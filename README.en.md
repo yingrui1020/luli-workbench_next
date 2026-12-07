@@ -70,6 +70,12 @@ cp local.config.example.json local.config.json
 - **`larkTenant`** (or env `LULI_LARK_TENANT`, defaults to `"default"`): Fallback tenant namespace used when an identifier cannot be derived from a URL subdomain (such as chat IDs `oc_...`, meetings, contacts, avatars, or `applink` URLs). URLs containing a tenant subdomain (e.g. `https://acme.feishu.cn/docx/...`) always extract the tenant automatically.
 - **`larkDomains`** (or env `LULI_LARK_DOMAINS`, comma-separated): Optional additional domains for private/on-premises Feishu or Lark deployments alongside the built-in public domains (`feishu.cn`, `larkoffice.com`, `larksuite.com`).
 
+#### Upgrading an existing materials library
+
+Keep the existing `local.config.json` and both data directories. Before upgrading, check the `tenant` stored on an existing source and set `larkTenant` to that value. The `LULI_LARK_TENANT` environment variable takes precedence. The example's `default` value is intended for a new library.
+
+Restart both services and preview an existing meeting link in the materials library. The preview should recognize the existing source and preserve its versions and settings. If prompted to check the tenant, correct the configuration and preview the same link again.
+
 ### 4. Start Services
 
 Start the Materials Service first, then the Workbench Service:
@@ -144,12 +150,15 @@ npm run build          # Design spec, static allowlist reachability, code health
 npm run format:check   # Prettier formatting check
 ```
 
-Browser end-to-end verification (requires Chrome + Playwright):
+Install the matching Chromium build before the first browser run. Both checks use temporary libraries and fictional data and run in GitHub CI.
 
 ```bash
+npx playwright install chromium
 npm run check:ontology-ui
 npm run check:knowledge-evidence
 ```
+
+To use an existing Google Chrome installation, set `LULI_BROWSER_CHANNEL=chrome`.
 
 ## Documentation
 

@@ -70,6 +70,12 @@ cp local.config.example.json local.config.json
 - **`larkTenant`**（或环境变量 `LULI_LARK_TENANT`，默认为 `"default"`）：当链接里带租户子域名（如 `https://acme.feishu.cn/docx/...`）时系统会自动识别；当来源本身不含子域名（如 `oc_` 群 ID、会议、通讯录、头像、`applink` 链接）时，统一使用此处配置的默认租户标识。
 - **`larkDomains`**（或环境变量 `LULI_LARK_DOMAINS`，逗号分隔）：可选，用于私有化部署场景扩展自定义飞书／Lark 域名；官方公共域名（`feishu.cn`、`larkoffice.com`、`larksuite.com`）默认始终保留。
 
+#### 升级已有资料库
+
+保留原来的 `local.config.json` 和两个数据目录。升级前，核对旧资料来源保存的 `tenant` 值，将原租户填入 `larkTenant`。如果设置了环境变量 `LULI_LARK_TENANT`，以环境变量为准。示例中的 `default` 适用于新建资料库。
+
+重启两项服务后，在「资料中心 → 资料库」预览导入一条已经登记的会议链接。页面应识别为已有来源，并保留原来的版本和设置。如果提示核对租户，先检查配置，再用同一链接重试。
+
 ### 4. 启动服务
 
 建议先启动资料服务，再启动工作台服务：
@@ -144,12 +150,15 @@ npm run build          # 设计规范 + 公共控件与静态资源可达性 + �
 npm run format:check   # Prettier 格式统一检查
 ```
 
-浏览器端到端验收（需本机 Chrome 与 Playwright）：
+首次运行浏览器验收时，先安装与项目依赖配套的 Chromium。两项验收分别使用临时资料库和虚构数据，GitHub CI 也会执行。
 
 ```bash
+npx playwright install chromium
 npm run check:ontology-ui
 npm run check:knowledge-evidence
 ```
+
+已有 Google Chrome 的本机也可设置 `LULI_BROWSER_CHANNEL=chrome` 使用已安装的浏览器。
 
 ## 规范文档
 

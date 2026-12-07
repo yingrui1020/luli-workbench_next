@@ -9,39 +9,42 @@ export async function verifyAgentRunHistory(browser, base, runId) {
     const { pathname } = new URL(request.url());
     if (pathname.startsWith('/api/')) requests.push(pathname);
   });
-  const row = page.locator('tr[data-action="agent-run"][data-id="' + runId + '"] button').first();
+  const row = page.getByRole('button', { name: '执行记录验收', exact: true });
   const back = page.getByRole('button', { name: '返回执行记录', exact: false });
   const path = '/#module=agents&view=agents&agentTab=runs&ontology=ops';
-  async function assertTokenAlignment(edge) {
+  async function assertTokenAlignment() {
     const header = page.getByRole('columnheader', { name: 'Token（万）', exact: true });
-    const { headerEdge, valueEdges } = await header.evaluate((cell, edge) => {
+    const { headerEdge, valueEdges } = await header.evaluate(cell => {
       const textEdge = element => {
         const range = document.createRange();
         range.selectNodeContents(element);
-        return range.getBoundingClientRect()[edge];
+        return range.getBoundingClientRect().right;
       };
       const rows = cell.closest('table').tBodies[0].rows;
       return {
         headerEdge: textEdge(cell),
         valueEdges: Array.from(rows, row => textEdge(row.cells[cell.cellIndex])),
       };
-    }, edge);
-    const side = edge === 'left' ? '左' : '右';
+    });
     assert.ok(
       valueEdges.length && valueEdges.every(value => Math.abs(value - headerEdge) < 1),
-      `Token 表头与数值沿${side}边缘对齐`
+      'Token 表头与数值沿右边缘对齐'
     );
   }
   try {
-    await page.goto(base + path);
+    await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects'),
+      page.goto(base + path),
+    ]);
     await row.waitFor();
-    await assertTokenAlignment('right');
+    assert.equal(await row.getAttribute('data-id'), runId);
+    await assertTokenAlignment();
     assert.ok(!requests.includes('/api/bootstrap'), '进入执行记录只读任务所需的数据');
     requests.length = 0;
     await row.click();
     const bars = page.locator('.rh-track .rh-hit rect');
     await bars.first().waitFor();
-    await assertTokenAlignment('left');
+    await assertTokenAlignment();
     assert.deepEqual(requests, ['/api/agent/run'], '从列表进入详情只取该任务');
     async function positions() {
       return bars.evaluateAll(nodes =>
@@ -119,8 +122,11 @@ export async function verifyAgentRunHistory(browser, base, runId) {
     assert.ok(await row.isVisible(), '离开详情后，迟到的答复不能重新打开它');
     requests.length = 0;
     await page.getByRole('tab', { name: 'Agent 清单' }).click();
-    await page.getByRole('button', { name: '发起任务' }).click();
-    await page.locator('#agent-task-dialog[open]').waitFor();
+    const manager = page.getByRole('row').filter({
+      has: page.locator('[data-action="agent-detail"][data-id="ontology-manager"]'),
+    });
+    await manager.getByRole('button', { name: '发起任务' }).click();
+    await page.getByRole('dialog', { name: '提炼业务知识' }).waitFor();
     assert.ok(
       !requests.includes('/api/bootstrap'),
       '从记录查看 Agent 清单和任务入口无需加载整座本体'

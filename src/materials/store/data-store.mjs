@@ -273,16 +273,27 @@ export class DataStore {
     const key = originalDocumentKey(source);
     const known = this.findIdentity(source.identity);
     if (!key) {
-      if (source.kind === 'chat' && source.chatId && source.url) {
-        return (
-          known ||
-          this.sources().find(
-            row => row.kind === 'chat' && row.chatId === source.chatId && row.url === source.url
-          ) ||
-          null
+      if (known) return known;
+      if (
+        source.meetingId &&
+        source.tenant === 'default' &&
+        this.sources().some(
+          row => row.meetingId === source.meetingId && row.tenant && row.tenant !== 'default'
+        )
+      ) {
+        throw new AppError(
+          '这场会议已按具体租户登记。请在本机配置 larkTenant，重启资料服务后重试。',
+          409
         );
       }
-      return known;
+      if (source.kind === 'chat' && source.chatId && source.url) {
+        return (
+          this.sources().find(
+            row => row.kind === 'chat' && row.chatId === source.chatId && row.url === source.url
+          ) || null
+        );
+      }
+      return null;
     }
     if (known && originalDocumentKey(known) === key) return known;
     // Pre-upgrade sources retain their independently referenced id and identity.

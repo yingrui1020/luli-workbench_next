@@ -226,6 +226,8 @@ try {
     requestId: randomUUID(),
     expectedGeneration: list.generation,
     confirmSourceScope: true,
+    // The claim combines evidence from all three sources in one extraction task.
+    concurrencyMode: 'single',
     materialSelection: chosen,
     instruction: '核对本届纸灯展首轮验收的范围、标牌和登记情况。',
   };
@@ -346,7 +348,7 @@ try {
   assert.ok(!JSON.stringify(original.items).includes(newText));
   console.log('重启后，三处原文与外部工具读取的依据一致，新版文档可单独阅读。');
   browser = await chromium.launch({
-    channel: 'chrome',
+    channel: process.env.LULI_BROWSER_CHANNEL,
     headless: true,
     args: ['--disable-background-networking'],
   });

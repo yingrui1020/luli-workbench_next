@@ -64,6 +64,39 @@ test('open-source default works with zero tenant config, extracts URL subdomain,
   });
 });
 
+test('an upgrade with the fallback tenant cannot split an existing meeting history', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'luli-meeting-upgrade-'));
+  const url = 'https://applink.feishu.cn/client/vctab/open?meetingId=12345678901234';
+  let original;
+  await withLarkEnv({ LULI_LARK_TENANT: 'legacycorp' }, async () => {
+    const store = new DataStore(root);
+    try {
+      const { source } = new SourceRegistry(store).register({ url });
+      original = store.saveSource(source, { source, blocks: [{ id: 'speech', text: '虚构发言' }] });
+    } finally {
+      store.close();
+    }
+  });
+  await withLarkEnv({}, async () => {
+    const store = new DataStore(root);
+    try {
+      const registry = new SourceRegistry(store);
+      assert.match(registry.preview([url])[0].error, /larkTenant/);
+      assert.throws(() => registry.register({ url }), /larkTenant/);
+      assert.equal(store.sources().length, 1);
+      applyLarkConfig({ larkTenant: 'legacycorp' });
+      const existing = registry.register({ url });
+      assert.equal(existing.created, false);
+      assert.equal(existing.source.id, original.id);
+      assert.equal(existing.source.snapshotId, original.snapshotId);
+      process.env.LULI_LARK_TENANT = 'anothercorp';
+      assert.equal(registry.register({ url }).created, true);
+    } finally {
+      store.close();
+    }
+  });
+});
+
 test('configured tenant and custom private domains preserve legacy identities across JS and Python', async () => {
   await withLarkEnv({}, async () => {
     applyLarkConfig({ larkTenant: 'legacycorp', larkDomains: ['lark.private.example'] });

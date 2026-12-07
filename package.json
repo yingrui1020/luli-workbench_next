@@ -54,6 +54,7 @@
     "@tiptap/starter-kit": "3.34.0",
     "esbuild": "0.28.2",
     "marked": "17.0.6",
+    "playwright": "1.62.1",
     "prettier": "^3.10.1"
   }
 }

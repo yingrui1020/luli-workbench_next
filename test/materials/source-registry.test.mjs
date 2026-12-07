@@ -93,7 +93,7 @@ test('a user can confirm only exact references found in the registered host on t
 
 test('a bare chat ID and its platform links share one identity and preserve existing settings and history', () => {
   const { data, registry } = setup(),
-    chatId = 'oc_2f92bae60d27d63ebc355cf052ea26bc';
+    chatId = 'oc_fixture_lantern_chat';
   try {
     const parsed = identifySource('  ' + chatId + '\n');
     assert.equal(parsed.kind, 'chat');

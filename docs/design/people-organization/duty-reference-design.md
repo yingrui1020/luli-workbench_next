@@ -1,6 +1,6 @@
 # 组织与分工按需引用方案
 
-[公司组织](duty-reference-demo.html#company) · [项目分工](duty-reference-demo.html#project-list) · [待核对](duty-reference-demo.html#review) · [项目说明](duty-reference-demo.html#project) · [知识详情](duty-reference-demo.html#knowledge)
+[公司组织与项目分工](README.md#页面规则) · [引用与核对的验收路径](#验收路径)
 
 业务同事在看活动、项目或知识时，可以直接查到相关分工。名册维护者在人员管理里更新名单和来源。普通项目可以先在项目说明里引用人员，等到多人反复查找、需要按职责搜索或追溯历史时，再使用结构化名册。
 

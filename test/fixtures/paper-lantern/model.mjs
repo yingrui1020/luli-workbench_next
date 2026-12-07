@@ -138,17 +138,18 @@ for await (const line of reader) {
         {
           id: 'gpt-6.1-sol',
           isDefault: true,
-          supportedReasoningEfforts: [{ reasoningEffort: 'max' }],
+          supportedReasoningEfforts: [{ reasoningEffort: 'high' }, { reasoningEffort: 'max' }],
         },
       ],
       nextCursor: null,
       version: 'fixture-local',
     });
   else if (msg.method === 'config/read') answer(msg.id, { config: {} });
+  else if (msg.method === 'thread/name/set') answer(msg.id, {});
   else if (msg.method === 'thread/start') {
     role = msg.params.dynamicTools.some(t => t.name === 'submit_review') ? 'review' : 'extract';
     sessionId = 'fixture-' + role + '-' + randomUUID();
-    answer(msg.id, { thread: { id: sessionId }, model: msg.params.model, reasoningEffort: 'max' });
+    answer(msg.id, { thread: { id: sessionId }, model: msg.params.model });
   } else if (msg.method === 'turn/start') {
     const id = randomUUID();
     answer(msg.id, { turn: { id } });

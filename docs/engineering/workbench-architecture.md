@@ -48,10 +48,10 @@
 
 | 变更 | 可重复的检查 | 通过条件 |
 | --- | --- | --- |
-| 选择资料、目录分页或搜索 | `node --test test/saved-version-selection.test.mjs test/ontology-extraction.test.mjs` | 41 份虚构文档各保存 5 版。翻一页 20 条，只返回 20 条明细并检查 20 次关联。指定 3 版，只返回并核对这 3 条。逐页顺序、空分类、筛选总数、群聊时段、旧版与重试结果均可对照 |
-| 启动路径、客户端或跨模块读取 | `node --test test/architecture-boundaries.test.mjs`，并运行 `npm run build` | 错误目录在建库前被拦住。资料服务可以独立读原文，正式页面与演示页面均可加载共用模块。“已引用”能查到来自项目和知识的依据 |
+| 选择资料、目录分页或搜索 | `node --test test/materials/saved-version-selection.test.mjs test/workbench/ontology-extraction.test.mjs` | 41 份虚构文档各保存 5 版。翻一页 20 条，只返回 20 条明细并检查 20 次关联。指定 3 版，只返回并核对这 3 条。逐页顺序、空分类、筛选总数、群聊时段、旧版与重试结果均可对照 |
+| 启动路径、客户端或跨模块读取 | `node --test test/architecture/architecture-boundaries.test.mjs`，并运行 `npm run build` | 错误目录在建库前被拦住。资料服务可以独立读原文，工作台和独立资料页都能加载共用模块。“已引用”能查到来自项目和知识的依据 |
 | 提炼、审查、采纳或原文跳转 | `npm run check:knowledge-evidence` | 在空项目列表中，用纸灯展的说明文档、验收会议和登记群聊提炼一条知识。审查与采纳分开。更新标牌说明并重启后，页面和外部工具都能读到引用时的原句，浏览器可返回原来的知识列表 |
 
-读取量按两项服务之间实际传输的明细和工作台关联检查次数计量。资料库内的分类计数另行计时。浏览整页时资料库仍读取版本编号和保存时间进行排序，文字筛选还需核对候选的标题和摘要。临时库上的耗时只用于同一负载下复查。[读取量与顺序测试](../../test/saved-version-selection.test.mjs)
+读取量按两项服务之间实际传输的明细和工作台关联检查次数计量。资料库内的分类计数另行计时。浏览整页时资料库仍读取版本编号和保存时间进行排序，文字筛选还需核对候选的标题和摘要。临时库上的耗时只用于同一负载下复查。[读取量与顺序测试](../../test/materials/saved-version-selection.test.mjs)
 
-纸灯展的三份原文、更新后的文档和时段外的群消息都保存在测试目录。浏览器验收使用固定模型应答，走正式的任务、审查、发布和阅读接口。正式工作台启动时只加载本机业务库。[虚构样例](../../test/fixtures/paper-lantern/materials.mjs) · [验收命令说明](../../README.md#检查与构建)
+纸灯展的三份原文、更新后的文档和时段外的群消息都保存在测试目录。浏览器验收使用固定模型应答，走正式的任务、审查、发布和阅读接口。正式工作台启动时只加载本机业务库。[虚构样例](../../test/fixtures/paper-lantern/materials.mjs) · [验收命令说明](../../README.md#检查构建与验收)

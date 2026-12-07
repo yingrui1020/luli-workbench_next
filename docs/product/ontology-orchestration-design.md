@@ -4,7 +4,7 @@
 
 本方案承接本体日常增量提炼、多资料并发编排、四级分流以及与资料中心更新的步骤化松耦合衔接，遵循[产品与业务规则](workbench-product-rules.md)、[通用设计规范](../design/workbench-design-system.md)、[工作台架构与模块边界](../engineering/workbench-architecture.md)与[工程与协作规范](../engineering/project-conventions.md)。
 
-- 交互 Demo：`http://127.0.0.1:55806/ontology-orchestration-demo.html`（使用虚构「纸灯展与春季市集」示例数据，对应文件 [ontology-orchestration-demo.html](../design/ontology-orchestration-demo.html)）
+工作台入口为「Agent → Agent 管理 → 执行记录」。[本体持续更新与执行记录](ontology-agent-release.md)说明如何查看各步骤及独立审查意见。
 
 ---
 

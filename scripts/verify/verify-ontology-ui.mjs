@@ -171,11 +171,11 @@ write({
 const repo = new AgentRepository(store),
   run = repo.createRun({ ontologyId: 'ops', sourceIds: [source.id], refresh: false });
 repo.read(run.id, source.id, source.snapshotId, 'block', ['block']);
-write(
+const proposalId = write(
   { action: 'upsert', record: { id: 'fact', text: '待核对的建议口径', evidence } },
   'agent',
   run.id
-);
+).proposalIds[0];
 repo.updateRun(run.id, { status: 'stopped' });
 const historyRun = repo.saveReplay({
   runId: randomUUID(),
@@ -203,7 +203,9 @@ async function start() {
   child = spawn(process.execPath, ['server.mjs'], {
     cwd: new URL('../..', import.meta.url),
     env: {
-      ...process.env,
+      PATH: process.env.PATH,
+      HOME: root,
+      LULI_CONFIG_FILE: join(root, 'local.config.json'),
       LULI_AUTOMATION_DISABLED: '1',
       LULI_DATA_ROOT: root,
       PORT: String(port),
@@ -227,7 +229,7 @@ async function stop() {
 }
 try {
   await start();
-  browser = await chromium.launch({ headless: true, channel: 'chrome' });
+  browser = await chromium.launch({ headless: true, channel: process.env.LULI_BROWSER_CHANNEL });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } }),
     errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -443,7 +445,7 @@ try {
     page.evaluate(() =>
       performance
         .getEntriesByType('resource')
-        .some(entry => new URL(entry.name).pathname === '/exploration-view.mjs')
+        .some(entry => new URL(entry.name).pathname === '/ontology/exploration-view.mjs')
     );
   assert.equal(await graphRequested(), false, '指南页无需加载关系图');
   await verifyNavigationSteps();
@@ -711,12 +713,13 @@ try {
     await page.locator('#filter-ruleFilter').inputValue(),
     'role:responsible_for:concept'
   );
-  await openSection('review');
+  const reviewUrl = base + '/#module=ontology&ontology=ops&view=review&id=' + proposalId;
+  await page.goto(reviewUrl);
   await action('amend-proposal').click();
   await modal.locator('[name="reason"]').fill('保留处理草稿');
   await modal.locator('[data-action="close"]').first().click();
   await openSection('guide');
-  await openSection('review');
+  await page.goto(reviewUrl);
   await action('amend-proposal').click();
   assert.equal(await modal.locator('[name="reason"]').inputValue(), '保留处理草稿');
   await modal.locator('[name="body:fact"]').fill('经核对的新建议');
@@ -740,8 +743,10 @@ try {
   assert.equal(await modal.locator('[name="reason"]').inputValue(), '继续保留原口径');
   await modal.locator('[type="submit"]').click();
   await modal.waitFor({ state: 'hidden' });
-  await section('review').waitFor();
-  assert.equal(await section('review').locator('.badge').count(), 0);
+  await page.getByText('目前没有待确认的建议。', { exact: true }).waitFor();
+  const reviewed = await (await fetch(base + '/api/bootstrap')).json();
+  assert.equal(reviewed.proposals.find(p => p.id === proposalId)?.state, 'dismissed');
+  assert.equal(reviewed.claims.find(c => c.id === 'fact').text, '让价率按当前口径计算。');
   await openSection('library');
   await tab('知识探索').click();
   await action('new-entity').click();

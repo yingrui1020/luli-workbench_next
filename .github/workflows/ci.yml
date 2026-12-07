@@ -9,6 +9,7 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -25,3 +26,8 @@ jobs:
       - run: npm run format:check
       - run: npm run build
       - run: npm run check
+      - run: npx playwright install --with-deps chromium
+      - name: Verify knowledge against its original sources
+        run: npm run check:knowledge-evidence
+      - name: Verify workbench browser flows
+        run: npm run check:ontology-ui

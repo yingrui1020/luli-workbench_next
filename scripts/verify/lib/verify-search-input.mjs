@@ -123,7 +123,10 @@ export async function verifySearchInput(browser, base) {
       if (word === '共享')
         await page.getByRole('link', { name: '共享手工人员', exact: true }).waitFor();
       if (hash.endsWith('kind=document')) {
-        await page.getByRole('link', { name: '验收原文', exact: true }).waitFor();
+        await page
+          .getByRole('link', { name: '验收原文', exact: true })
+          .and(page.locator('a:not([href*="section="])'))
+          .waitFor();
         const reset = page
           .locator('#catalog-search')
           .getByRole('button', { name: '重置', exact: true });
@@ -184,17 +187,16 @@ export async function verifySearchInput(browser, base) {
     await dialog.locator('[data-action=close]').first().click();
 
     await route('module=agents&view=agents');
-    await page.locator('[data-action=agent-launch]').click();
-    const task = page.locator('#agent-task-dialog[open]');
-    await task.locator('[value=overview]').check();
+    await page.getByRole('button', { name: '提炼业务知识', exact: true }).click();
+    const task = page.locator('#modal[open]');
     const loadKnowledge = await holdRequest('**/api/workspace/knowledge-options?*');
-    await task.getByRole('button', { name: '下一步' }).click();
+    await task.locator('[name=taskType]').selectOption('maintenance');
     const instruction = task.locator('[name=instruction]');
     await compose(instruction, 'zhengli', '整理', async () => {
       loadKnowledge();
-      await task.locator('[type=submit]:enabled').waitFor();
+      await task.locator('[data-knowledge-select=fact]').waitFor();
     });
-    await task.getByRole('button', { name: '关闭发起任务' }).click();
+    await task.getByRole('button', { name: '关闭对话框' }).click();
 
     // Let a refresh that was already in flight finish while the IME owns the field.
     const bootstrap = '**/api/workspace?*';

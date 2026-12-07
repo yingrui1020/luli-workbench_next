@@ -22,13 +22,17 @@ const RULES = [
       /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9]{26,}|github_pat_[A-Za-z0-9_]{24,}|glpat-[\w-]{18,}|sk-(?:proj-|svcacct-|ant-)?[A-Za-z0-9_-]{24,}|(?:AKIA|ASIA)[A-Z0-9]{16})/,
   },
   {
+    label: '疑似飞书群、消息或用户标识（示例请使用虚构值）',
+    pattern: /\b(?:oc|om|ou)_[a-f0-9]{32}\b/i,
+  },
+  {
     label: '内部业务示例词',
     pattern: /大促运营|美国大促运营/,
   },
 ];
 
-const tracked = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' })
-  .split('\n')
+const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' })
+  .split('\0')
   .filter(Boolean);
 
 const failures = [];
@@ -38,13 +42,13 @@ for (const file of tracked) {
     failures.push(`${file}: 不应纳入公开版本库的私有或系统文件`);
     continue;
   }
-  if (file === 'scripts/check-open-source.mjs' || file === 'scripts/checks/check-open-source.mjs')
-    continue;
+  if (file === 'scripts/checks/check-open-source.mjs') continue;
   if (SKIP_EXTS.has(extname(file).toLowerCase())) continue;
   let content;
   try {
     content = readFileSync(resolve(root, file), 'utf8');
   } catch {
+    failures.push(`${file}: 无法读取待检查文件`);
     continue;
   }
   for (const rule of RULES) {

@@ -1,6 +1,6 @@
 # 项目模块设计
 
-本文件维护工作台「项目」模块的产品结构、时间轴规则与交互约定。交互样例见[项目工作区 Demo](project-workspace-demo.html)，全局产品原则见[产品与业务规则](../product/workbench-product-rules.md)。
+本文件维护工作台「项目」模块的产品结构、时间轴规则与交互约定。正式工作台的「项目 → 项目列表」是使用入口，全局产品原则见[产品与业务规则](../product/workbench-product-rules.md)。
 
 ## 项目状态与入口
 

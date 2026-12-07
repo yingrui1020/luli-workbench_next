@@ -15,6 +15,9 @@ npm ci
 npm run check         # syntax, design contract, code health, open-source hygiene, Node & Python tests
 npm run build         # design spec, browser static allowlists, code health, open-source hygiene
 npm run format:check  # Prettier check
+npx playwright install chromium
+npm run check:knowledge-evidence
+npm run check:ontology-ui
 ```
 
 Format code before opening a pull request:
