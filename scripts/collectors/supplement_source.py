@@ -1,0 +1,314 @@
+"""Independent, immutable image/comment captures. Text recognition never implies diagram understanding."""
+import concurrent.futures, datetime, hashlib, json, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.parse
+from capture_source import run, ReadError
+from parse_sources import normalize
+from lark_identity import is_lark_host
+import xml.etree.ElementTree as ET
+
+DOCUMENT_ATTACHMENT_LIMIT = 80 * 1024 * 1024
+VIDEO_NAME = re.compile(r'\.(?:mp4|mov|m4v|webm|mkv|avi|wmv|mpeg|mpg)(?:\.zip)?$', re.I)
+
+def original_file_link(source, component):
+    url = urllib.parse.urlsplit(source.get('url', ''))
+    anchor = component.get('containerBlockId') or component.get('sourceBlockId')
+    if (url.scheme != 'https' or not is_lark_host(url.hostname)
+            or url.username or url.password or not re.fullmatch(r'/(?:docx|wiki)/[\w-]+/?', url.path)
+            or not re.fullmatch(r'[\w-]+', anchor or '')):
+        return None
+    return urllib.parse.urlunsplit((url.scheme, url.netloc, url.path, '', anchor))
+
+def retain_large_file(result, size, link):
+    if size is None or size <= DOCUMENT_ATTACHMENT_LIMIT:
+        return False
+    result['sourceSize'] = size
+    if link and (VIDEO_NAME.search(result.get('name') or '') or (result.get('mime') or '').startswith('video/')):
+        result.update(representation='source_link', sourceLink=link)
+        return True
+    raise RuntimeError(f'附件原件为 {size} 字节，超过单文件 80 MiB 归档上限')
+
+def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+def reply_text(reply):
+    out=[]
+    for e in (reply.get('content') or {}).get('elements') or []:
+        t=e.get('type');v=e.get(t) or {}
+        if t=='text_run':out.append(v.get('text',''))
+        elif t=='person':out.append('@'+v.get('name',v.get('user_name',v.get('user_id',''))))
+        elif t=='docs_link':out.append(v.get('title',v.get('url','')))
+    return ''.join(out)
+def comment_block(thread):
+    if (thread.get('relation') or {}).get('content_deleted'):return None
+    try:
+        values=json.loads((thread.get('relation') or {}).get('relation','{}'))
+        return next((v.get('positionInfo',{}).get('blockID') for v in values.values() if v.get('positionInfo',{}).get('blockID')),None)
+    except Exception:return None
+
+def read_comment_page(args):
+    for wait in (2,8,20):
+        try:return run(args)
+        except ReadError as error:
+            failure=error.safe_error
+            if str(failure.get('code')) not in ('99991400','429') and failure.get('subtype')!='rate_limit':raise
+            time.sleep(wait)
+    return run(args)
+
+def comments(kind,token):
+    threads={};original=[];errors=[]
+    for whole,solved in [(False,False),(True,False),(False,True),(True,True)]:
+        params={'file_token':token,'file_type':kind,'is_solved':solved,'is_whole':whole,'page_size':100,'user_id_type':'open_id'}
+        if kind=='docx':params['need_relation']=True
+        seen=set()
+        try:
+            while True:
+                result=read_comment_page(['drive','file.comments','list','--params',json.dumps(params)]);response=result['data']
+                original.append({'params':dict(params),'response':result.get('original',result)})
+                rows=response.get('items')
+                if 'items' in response and rows is None and response.get('has_more') is False:rows=[]
+                if not isinstance(rows,list):raise RuntimeError('评论分页列表缺失')
+                for t in rows:
+                    t=json.loads(json.dumps(t));replies=(t.get('reply_list') or {}).get('replies') or []
+                    completion_known=isinstance(t.get('has_more'),bool) or isinstance((t.get('reply_list') or {}).get('has_more'),bool)
+                    # Some platform versions omit reply pagination flags on comment rows.
+                    # Read the authoritative replies endpoint instead of guessing completeness.
+                    if not completion_known or t.get('has_more') or (t.get('reply_list') or {}).get('has_more'):
+                        rp={'file_token':token,'file_type':kind,'comment_id':t['comment_id'],'page_size':100,'user_id_type':'open_id'};rs=set();all_replies={}
+                        while True:
+                            result=read_comment_page(['drive','file.comment.replys','list','--params',json.dumps(rp)]);page=result['data']
+                            original.append({'comment_id':t['comment_id'],'params':dict(rp),'replyPage':result.get('original',result)})
+                            replies_page=page.get('items')
+                            if 'items' in page and replies_page is None and page.get('has_more') is False:replies_page=[]
+                            if not isinstance(replies_page,list):raise RuntimeError('评论回复分页列表缺失')
+                            for reply in replies_page:all_replies[reply['reply_id']]=reply
+                            if page.get('has_more') is False:break
+                            if page.get('has_more') is not True:raise RuntimeError('评论回复分页完整性字段缺失')
+                            pt=page.get('page_token');
+                            if not pt or pt in rs:raise RuntimeError('评论回复分页中断')
+                            rs.add(pt);rp['page_token']=pt
+                        replies=list(all_replies.values())
+                    replies=json.loads(json.dumps(replies))
+                    for reply in replies:reply['text']=reply_text(reply)
+                    t['reply_list']={'replies':replies};t['blockId']=comment_block(t);threads[t['comment_id']]=t
+                if response.get('has_more') is False:break
+                if response.get('has_more') is not True:raise RuntimeError('评论分页完整性字段缺失')
+                pt=response.get('page_token')
+                if not pt or pt in seen:raise RuntimeError('评论分页中断')
+                seen.add(pt);params['page_token']=pt
+        except Exception as e:errors.append(str(e))
+    return list(threads.values()),original,errors
+
+def media_one(c,assets):
+    m={**c,'capturedAt':now()};token=c.get('token') or c.get('src')
+    if not token or not re.fullmatch(r'[A-Za-z0-9_-]+',token):return {**m,'error':'图片缺少可读取标识'}
+    try:
+        with tempfile.TemporaryDirectory(prefix='luli-media-') as tmp:
+            from collect_archive import CliReadError,cli_result,resource_path
+            def fetch(action,filename,extra=()):
+                return cli_result(['docs',action,'--token',token,'--output',filename,*extra],tmp,timeout=90)['data']
+            if c['type']=='whiteboard':
+                response=fetch('+media-download','asset',['--type','whiteboard'])
+            else:
+                try:
+                    response=fetch('+media-preview','preview')
+                except (CliReadError,subprocess.TimeoutExpired) as error:
+                    failure=getattr(error,'safe_error',{})
+                    if not isinstance(error,subprocess.TimeoutExpired) and not (
+                        str(failure.get('code')) in ('500','502','503','504') or failure.get('subtype')=='server_error'
+                    ):raise
+                    response=fetch('+media-download','original')
+            path=resource_path(response['saved_path'],pathlib.Path(tmp))
+            data=path.read_bytes();mime=response.get('content_type','').split(';')[0]
+            if data.startswith(b'\x89PNG\r\n\x1a\n'):mime='image/png'
+            elif data.startswith(b'\xff\xd8\xff'):mime='image/jpeg'
+            elif data.startswith((b'GIF87a',b'GIF89a')):mime='image/gif'
+            elif data.startswith(b'RIFF') and data[8:12]==b'WEBP':mime='image/webp'
+            extensions={'image/png':'.png','image/jpeg':'.jpg','image/webp':'.webp','image/gif':'.gif'}
+            if mime not in extensions:raise RuntimeError('该图片格式尚不能在本地阅读')
+            digest=hashlib.sha256(data).hexdigest();name=digest+extensions[mime];dest=assets/name
+            if not dest.exists():dest.write_bytes(data);dest.chmod(0o400)
+            m.update(asset=name,mime=mime,size=len(data),version=digest)
+            binary=pathlib.Path(__file__).with_name('image-ocr')
+            if binary.exists():
+                result=subprocess.run([str(binary),str(dest)],capture_output=True,text=True,timeout=120)
+                try:
+                    ocr=json.loads(result.stdout)
+                    if ocr.get('ok'):m['ocr']={'method':'macOS Vision','capturedAt':now(),'lines':ocr.get('lines',[]),'assetVersion':digest}
+                    else:m['ocrError']='文字识别失败，可查看原图'
+                except Exception:m['ocrError']='文字识别失败，可查看原图'
+            return m
+    except Exception as e:return {**m,'error':str(e)[:200]}
+
+def capture_document_file(source, component, previous, assets):
+    declared_size = component.get('declaredSize')
+    same_token = previous.get('token') == component.get('token')
+    matching_size = (declared_size is None or previous.get('size') == declared_size
+                     or previous.get('representation') == 'platform_preview')
+    if same_token and previous.get('asset') and matching_size:
+        return {**previous, **component}
+    result = {**component, 'capturedAt': now()}
+    try:
+        token = component.get('token')
+        if not re.fullmatch('[a-zA-Z0-9_-]+', token or ''):
+            raise RuntimeError('附件标识缺失')
+        link = original_file_link(source, component)
+        if link:
+            result['sourceLink'] = link
+        # A measured size belongs to the same immutable Feishu file only.
+        known_size = previous.get('sourceSize') if same_token and declared_size is None else declared_size
+        if retain_large_file(result, known_size, link):
+            return result
+        from collect_archive import cli_result, resource_path
+        with tempfile.TemporaryDirectory(prefix='luli-doc-attachment-') as tmp:
+            directory = pathlib.Path(tmp)
+            try:
+                info = cli_result(['docs', '+media-download', '--token', token, '--output', 'attachment'], directory)['data']
+            except Exception as error:
+                if str(getattr(error, 'safe_error', {}).get('code')) != '403':
+                    raise
+                info = cli_result(['docs', '+media-preview', '--token', token, '--output', 'attachment-preview'], directory)['data']
+                result['representation'] = 'platform_preview'
+            path = resource_path(info['saved_path'], directory)
+            size = path.stat().st_size
+            preview = result.get('representation') == 'platform_preview'
+            if not size or (not preview and declared_size is not None and size != declared_size):
+                raise RuntimeError('下载文件为空或大小与飞书原件不符')
+            if preview and size > DOCUMENT_ATTACHMENT_LIMIT:
+                raise RuntimeError('平台预览超过单文件 80 MiB 归档上限')
+            if not preview and retain_large_file(result, size, link):
+                return result
+            digest = hashlib.sha256()
+            with path.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            checksum = digest.hexdigest()
+            dest = assets / (checksum + '.bin')
+            if not dest.exists():
+                shutil.copyfile(path, dest)
+                dest.chmod(0o400)
+            result.update(asset=dest.name, size=size, version=checksum,
+                          mime=info.get('content_type') or component.get('mime') or 'application/octet-stream')
+    except Exception as error:
+        result.update(archiveState='pending', error=str(error)[:400])
+    return result
+
+def acquire_files(normalized, data_root, parts):
+    all_components = normalized.get('components', [])
+    for component in all_components:
+        if component.get('nativeBlock', {}).get('block_type') == 23:
+            component['type'] = 'file'
+    coverage = normalized['source'].setdefault('coverage', {})
+    unread = coverage.setdefault('unread', {})
+    unread.pop('file', None)
+    remaining = sum(c['type'] == 'source' for c in all_components)
+    if remaining:
+        unread['source'] = remaining
+    else:
+        unread.pop('source', None)
+    if 'attachments' not in parts:
+        return
+    components = [c for c in all_components if c['type'] == 'file']
+    previous = {row.get('id'): row for row in normalized.get('attachments', [])}
+    # Older snapshots can already contain the platform size in their saved XML.
+    xml = normalized.get('original', {}).get('xml')
+    if xml and any(c.get('declaredSize') is None for c in components):
+        from native_docx import file_metadata
+        sources = {e.get('id'): e for e in ET.fromstring('<root>' + xml + '</root>').iter('source')}
+        for component in components:
+            if component.get('declaredSize') is None:
+                key = component.get('sourceBlockId') or component['id']
+                component.update(file_metadata(component, sources.get(key)))
+    assets = pathlib.Path(data_root) / 'raw' / 'assets'
+    assets.mkdir(parents=True, exist_ok=True)
+    files = [capture_document_file(normalized['source'], c, previous.get(c['id'], {}), assets)
+             for c in components]
+    old_rows = []
+    if normalized.get('documentRepresentation') != 'native-current-v1':
+        # Legacy representations can include attachments outside the component table.
+        current = {c['id'] for c in components}
+        old_rows = [row for row in normalized.get('attachments', []) if row.get('id') not in current]
+    normalized['attachments'] = old_rows + files
+    linked = sum(row.get('representation') == 'source_link' for row in files)
+    if linked:
+        coverage['linkedVideoAttachments'] = linked
+    else:
+        coverage.pop('linkedVideoAttachments', None)
+    failed = sum(not row.get('asset') and row.get('representation') != 'source_link' for row in files)
+    if failed:
+        unread['file'] = failed
+
+def enrich(source,normalized,data_root,parts=None,reuse_comments=False,*,defer_attachments=False):
+    parts=set(parts) if parts is not None else {'body','comments','images','attachments'}
+    assets=pathlib.Path(data_root)/'raw'/'assets';assets.mkdir(parents=True,exist_ok=True)
+    path=urllib.parse.urlparse(source['url']).path.strip('/').split('/');kind,token=path[:2]
+    if kind=='wiki':
+        node=run(['wiki','+node-get','--node-token',source['url']])['data'];kind=node['obj_type'];token=node['obj_token']
+    if source.get('nativeToken') and (source['nativeToken'] != token or source.get('nativeKind') != {'sheets':'sheet','base':'bitable'}.get(kind,kind)):
+        raise RuntimeError('补采时原入口指向已变更，停止采集')
+
+    if kind=='sheets':kind='sheet'
+    prior_comment_coverage=normalized.get('source',{}).get('coverage',{}).get('commentsRead',{})
+    if reuse_comments:
+        threads=normalized.get('comments',[]);original=normalized.get('original',{}).get('comments',{}).get('responses',[]);errors=[] if prior_comment_coverage.get('complete') is True else [prior_comment_coverage.get('error') or '此前评论未完整获取']
+    else:threads,original,errors=comments(kind,token) if 'comments' in parts else ([],[],[])
+    xml=normalized.get('original',{}).get('xml','')
+    if xml and normalized.get('documentRepresentation')!='native-current-v1':
+        parsed=normalize(source,xml);known={c.get('id') for c in normalized.get('components',[])}
+        normalized.setdefault('components',[]).extend(c for c in parsed['components'] if c.get('id') not in known)
+    comps=[c for c in normalized.get('components',[]) if c.get('type') in ('img','image','whiteboard')] if 'images' in parts else []
+    # Comments can carry images independently from document body images.
+    for t in threads if 'images' in parts else []:
+        for reply in (t.get('reply_list') or {}).get('replies') or []:
+            for i,token in enumerate((reply.get('extra') or {}).get('image_list') or []):
+                if isinstance(token,str):comps.append({'type':'img','id':f"comment-image-{reply['reply_id']}-{i}",'token':token,'heading':'评论图片','commentId':t['comment_id'],'replyId':reply['reply_id']})
+    old={m.get('id'):m for m in normalized.get('media',[]) if m.get('asset') and (assets/m['asset']).exists()}
+    def reuse_or_capture(component):
+        previous=old.get(component.get('id'))
+        if not previous or (previous.get('token') or previous.get('src'))!=(component.get('token') or component.get('src')):return media_one(component,assets)
+        result={**previous,**component}
+        if '\ufffd' in json.dumps(result.get('ocr',{}),ensure_ascii=False):
+            binary=pathlib.Path(__file__).with_name('image-ocr');result.pop('ocr',None)
+            if binary.exists():
+                try:
+                    response=subprocess.run([str(binary),str(assets/result['asset'])],capture_output=True,text=True,timeout=120);ocr=json.loads(response.stdout)
+                    if ocr.get('ok'):result['ocr']={'method':'macOS Vision','capturedAt':now(),'lines':ocr.get('lines',[]),'assetVersion':result['asset'].split('.')[0]}
+                except Exception:result['ocrError']='文字识别待重试，可查看原图'
+        return result
+    unique={}
+    for c in comps:unique[c.get('id') or c.get('token') or c.get('src')]=c
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        media=list(pool.map(reuse_or_capture,unique.values()))
+    normalized['media']=media;normalized['comments']=threads
+    if not reuse_comments:normalized.setdefault('original',{})['comments']={'capturedAt':now(),'scope':'all','responses':original}
+    blocks=[b for b in normalized['blocks'] if b.get('type') not in ('image-ocr','comment')]
+    for m in media:
+        lines=m.get('ocr',{}).get('lines',[])
+        if lines:blocks.append({'id':'ocr-'+m['id'],'type':'image-ocr','heading':m.get('heading','图片'),'text':'\n'.join(l['text'] for l in lines),'originBlock':m['id'],'asset':m['asset']})
+    for t in threads:
+        text='\n'.join(r.get('text','') for r in (t.get('reply_list') or {}).get('replies') or [])
+        if text:blocks.append({'id':'comment-'+t['comment_id'],'type':'comment','heading':'评论 / '+(t.get('quote') or ''),'text':text,'originBlock':t.get('blockId'),'commentId':t['comment_id']})
+    if xml:
+        existing={b['id'] for b in blocks};order={e.get('id'):i for i,e in enumerate(ET.fromstring('<root>'+xml+'</root>').iter()) if e.get('id')}
+        for m in media:
+            if m['id'] not in existing and not m.get('commentId'):
+                blocks.append({'id':m['id'],'type':'image','heading':m.get('heading',''),'text':'[图片] '+m.get('heading',''),'asset':m.get('asset'),**{key:m[key] for key in ('table','cellId','tableRow','tableColumn') if key in m}})
+        if normalized.get('layout',{}).get('blockOrder'):order={block:i for i,block in enumerate(normalized['layout']['blockOrder'])}
+        original_blocks=[b for b in blocks if b['id'] in order]
+        original_blocks.sort(key=lambda b:order[b['id']])
+        blocks=original_blocks+[b for b in blocks if b['id'] not in order]
+    normalized['blocks']=blocks
+    coverage=dict(source.get('coverage',{}));unread=dict(coverage.get('unread',{}))
+    for tag in ('image','img','whiteboard'):unread.pop(tag,None)
+    for m in media:
+        if not m.get('asset'):unread[m['type']]=unread.get(m['type'],0)+1
+    coverage.update(blocks=len(blocks),unread=unread,comments='已读取' if not errors else '部分缺失',media={'total':len(media),'saved':sum(bool(m.get('asset')) for m in media),'ocr':sum(bool(m.get('ocr')) for m in media),'capturedAt':now()},commentsRead={'count':len(threads),'replies':sum(len((t.get('reply_list') or {}).get('replies') or []) for t in threads),'complete':not errors,'scope':'all','capturedAt':now(),'error':'；'.join(errors)})
+    if reuse_comments:coverage['commentsRead']={**prior_comment_coverage,'reused':True}
+    if 'comments' not in parts:
+        coverage['comments']='未配置获取';coverage['commentsRead']={'requested':False}
+        normalized['original'].pop('comments',None)
+    coverage['requestedParts']=sorted(parts)
+    if 'images' not in parts:coverage['media']['requested']=False
+    source={**source,'coverage':coverage,'supplementedAt':now()};normalized['source']=source
+    if not defer_attachments:acquire_files(normalized,data_root,parts)
+    return {'source':source,'normalized':normalized}
+if __name__=='__main__':
+    try:
+        d=json.loads(sys.stdin.read());print(json.dumps({'ok':True,**enrich(d['source'],d['normalized'],d['dataRoot'])},ensure_ascii=False))
+    except Exception as e:print(json.dumps({'ok':False,'error':str(e)[:400]},ensure_ascii=False));sys.exit(1)

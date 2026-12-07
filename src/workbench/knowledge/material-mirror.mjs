@@ -1,0 +1,406 @@
+import {
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+  renameSync,
+  existsSync,
+  unlinkSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { AppError, sha } from '../../shared/storage-utils.mjs';
+import { projectSnapshot } from '../../materials/store/material-read-scope.mjs';
+import { selectedChatAssets } from '../../shared/chat-assets.mjs';
+
+const digest = /^[a-f0-9]{64}$/;
+function atomic(path, value) {
+  const temporary = path + '.' + randomUUID() + '.pending';
+  writeFileSync(temporary, value, { flag: 'wx', mode: 0o600 });
+  renameSync(temporary, path);
+}
+
+/** Consumer-owned cache. The shared database and collection cursors stay private
+ * to the data service; cached immutable bytes keep existing citations readable. */
+export class MaterialMirror {
+  constructor(root, client) {
+    this.root = join(root, 'material-cache');
+    this.rawRoot = join(this.root, 'raw');
+    this.client = client;
+    this.readOnly = true;
+    this.cache = new Map();
+    this.remote = true;
+    mkdirSync(this.rawRoot, { recursive: true, mode: 0o700 });
+    this.stateFile = join(this.root, 'catalog.json');
+    this.state = existsSync(this.stateFile)
+      ? JSON.parse(readFileSync(this.stateFile, 'utf8'))
+      : { schemaVersion: 1, manifest: null, sources: {}, aliases: {}, versions: {} };
+    if (this.state.schemaVersion !== 1) throw new AppError('本体资料缓存版本不兼容', 500);
+  }
+  removeSources(sources, cutoff, cursor) {
+    const next = structuredClone(this.state),
+      hashes = new Set(),
+      assets = new Set(),
+      kept = new Set();
+    next.removals ||= {};
+    for (const source of sources) {
+      const id = source.id,
+        versions = [
+          ...new Set([...(next.versions[id] || []).map(v => v.snapshotId), ...source.versions]),
+        ];
+      next.removals[id] = { cutoff, cursor, blocked: true };
+      delete next.sources[id];
+      delete next.versions[id];
+      for (const hash of versions) if (/^[a-f0-9]{64}$/.test(hash)) hashes.add(hash);
+    }
+    const removed = new Set(sources.map(s => s.id));
+    if (next.manifest)
+      for (const key of ['sources', 'versions', 'excludedVersions'])
+        if (next.manifest[key])
+          next.manifest[key] = next.manifest[key].filter(
+            item => !removed.has(item.sourceId || item.id)
+          );
+    const collect = (hash, target) => {
+      const path = join(this.rawRoot, hash + '.json');
+      if (!existsSync(path)) return;
+      const snap = JSON.parse(readFileSync(path, 'utf8'));
+      for (const item of [
+        ...(snap.media || []),
+        ...(snap.attachments || []),
+        ...(snap.blocks || []),
+      ])
+        if (/^[a-f0-9]{64}\\.[a-z0-9]+$/.test(item.asset || '')) target.add(item.asset);
+    };
+    for (const hash of hashes) collect(hash, assets);
+    if (assets.size)
+      for (const entries of Object.values(next.versions))
+        for (const v of entries) collect(v.snapshotId, kept);
+    atomic(this.stateFile, JSON.stringify(next));
+    this.state = next;
+    for (const hash of hashes) {
+      this.cache.delete(hash);
+      const path = join(this.rawRoot, hash + '.json');
+      if (existsSync(path)) unlinkSync(path);
+    }
+    for (const asset of assets)
+      if (!kept.has(asset)) {
+        const path = join(this.root, 'assets', asset);
+        if (existsSync(path)) unlinkSync(path);
+      }
+  }
+  releaseSources(ids) {
+    const next = structuredClone(this.state);
+    for (const id of ids) if (next.removals?.[id]) next.removals[id].blocked = false;
+    atomic(this.stateFile, JSON.stringify(next));
+    this.state = next;
+  }
+  assertCurrentManifest(manifest) {
+    for (const source of manifest.sources) {
+      const fence = this.state.removals?.[source.id];
+      if (
+        fence &&
+        (fence.cursor
+          ? manifest.cursor < fence.cursor
+          : (Date.parse(manifest.createdAt) || 0) <= fence.cutoff)
+      )
+        throw new AppError('资料清单已失效，请刷新后重试', 409);
+    }
+  }
+  resolveId(id) {
+    return typeof id === 'string' ? this.state.aliases[id] || id : null;
+  }
+  sameSource(a, b) {
+    return this.resolveId(a) === this.resolveId(b);
+  }
+  getSource(id) {
+    const value = this.state.sources[this.resolveId(id)];
+    return value ? structuredClone({ ...value, consumerAllowed: this.isActive(value.id) }) : null;
+  }
+  isActive(id) {
+    return !!this.state.manifest?.sources.some(source => source.id === this.resolveId(id));
+  }
+  permitsCitation(evidence) {
+    const id = this.resolveId(evidence.sourceId);
+    return (
+      this.isActive(id) &&
+      !(this.state.manifest.excludedVersions || []).some(
+        version => version.sourceId === id && version.snapshotId === evidence.snapshotId
+      ) &&
+      this.canReadEvidence(evidence)
+    );
+  }
+  readableSnapshot(sourceId, snapshotId) {
+    const id = this.resolveId(sourceId),
+      manifest = this.state.manifest;
+    const source = this.state.sources[id],
+      policy = manifest?.readPolicies?.[id];
+    if (!source || !policy || this.state.removals?.[id]?.blocked)
+      throw new AppError('当前无法核实这条原始依据的读取范围，请刷新资料连接', 403);
+    if (!(this.state.versions[id] || []).some(version => version.snapshotId === snapshotId))
+      throw new AppError('原文不属于指定来源', 404);
+    if (this.citationState !== this.state) {
+      this.citationState = this.state;
+      this.citationScopes = new Map();
+    }
+    const key = id + '~' + snapshotId;
+    let scope = this.citationScopes.get(key);
+    if (!scope) {
+      const raw = this.readSnapshot(snapshotId);
+      if (!this.sameSource(raw.source?.id, id)) throw new AppError('历史引用来源身份不一致', 422);
+      const snapshot = projectSnapshot(source, raw, policy);
+      const blocks = new Set((snapshot.blocks || []).map(row => row.id));
+      const assets = source.kind === 'chat' ? selectedChatAssets(snapshot, [...blocks]) : snapshot;
+      scope = {
+        snapshot,
+        blocks,
+        files: new Set([...(assets.media || []), ...(assets.attachments || [])].map(row => row.id)),
+        people: new Set((snapshot.people || []).map(person => person.openId)),
+      };
+      this.citationScopes.set(key, scope);
+    }
+    return scope.snapshot;
+  }
+  canReadEvidence(evidence) {
+    const id = this.resolveId(evidence.sourceId);
+    if (!evidence.snapshotId)
+      return Boolean(
+        this.state.manifest?.readPolicies?.[id] && !this.state.removals?.[id]?.blocked
+      );
+    try {
+      this.readableSnapshot(id, evidence.snapshotId);
+    } catch {
+      return false;
+    }
+    const scope = this.citationScopes.get(id + '~' + evidence.snapshotId);
+    return (
+      [...(evidence.blockIds || []), evidence.blockId]
+        .filter(Boolean)
+        .every(id => scope.blocks.has(id)) &&
+      [
+        ...(evidence.imageIds || []),
+        evidence.mediaId,
+        evidence.imageId,
+        evidence.attachmentId,
+        evidence.assetId,
+      ]
+        .filter(Boolean)
+        .every(id => scope.files.has(id)) &&
+      (!evidence.appearanceId || scope.people.has(evidence.appearanceId))
+    );
+  }
+  sources() {
+    return (this.state.manifest?.sources || []).map(source => this.getSource(source.id));
+  }
+  versions(id) {
+    return structuredClone(this.state.versions[this.resolveId(id)] || []);
+  }
+  selectedVersions(id, manifest = this.state.manifest) {
+    return structuredClone(
+      (manifest?.versions || []).filter(version => version.sourceId === this.resolveId(id))
+    );
+  }
+  jobs() {
+    return [];
+  }
+  readSnapshot(id) {
+    if (!digest.test(id || '')) throw new AppError('快照编号无效');
+    if (!this.cache.has(id)) {
+      const path = join(this.rawRoot, id + '.json');
+      if (!existsSync(path)) throw new AppError('此原文尚未通过资料接口读取，请刷新资料连接', 409);
+      const raw = readFileSync(path, 'utf8');
+      if (sha(raw) !== id) throw new AppError('本体资料缓存校验失败', 500);
+      this.cache.set(id, JSON.parse(raw));
+    }
+    return this.cache.get(id);
+  }
+  async refresh({
+    requestId = 'consumer-' + randomUUID(),
+    sourceIds,
+    ranges,
+    records,
+    adopt = true,
+    authority,
+  } = {}) {
+    const manifest = await this.client.request('/v1/consumer/manifest', {
+      requestId,
+      ...(sourceIds ? { sourceIds } : {}),
+      ...(ranges ? { ranges } : {}),
+      ...(records ? { records } : {}),
+    });
+    return this.cacheManifest(manifest, { adopt, authority });
+  }
+  async cacheManifest(manifest, { adopt = true, authority } = {}) {
+    if (
+      authority &&
+      (!adopt ||
+        authority.cursor !== manifest.cursor ||
+        typeof authority.batch !== 'string' ||
+        !Array.isArray(authority.entries))
+    )
+      throw new AppError('资料目录与本体清单不属于同一批次', 409);
+    if (
+      manifest.schemaVersion !== 1 ||
+      !Array.isArray(manifest.sources) ||
+      !Array.isArray(manifest.versions) ||
+      !Number.isSafeInteger(manifest.cursor)
+    )
+      throw new AppError('资料服务未返回有效版本清单', 502);
+    this.assertCurrentManifest(manifest);
+    const fresh = manifest.sources.filter(s => this.state.removals?.[s.id]?.blocked);
+    if (fresh.length) this.releaseSources(fresh.map(s => s.id));
+    for (const source of manifest.sources) {
+      await this.prefetch(source.id, source.snapshotId, manifest.id);
+      const snapshot = this.readSnapshot(source.snapshotId);
+      if (
+        snapshot.source?.id !== source.id &&
+        !this.sameSource(snapshot.source?.id, source.id) &&
+        !(manifest.aliases || []).some(
+          alias => alias.id === snapshot.source?.id && alias.sourceId === source.id
+        )
+      )
+        throw new AppError('来源当前版本的原文身份不一致', 422);
+    }
+    for (const version of manifest.versions) {
+      if (
+        !manifest.sources.some(source => source.id === version.sourceId) ||
+        !digest.test(version.snapshotId) ||
+        !Array.isArray(version.blockIds)
+      )
+        throw new AppError('资料版本清单与来源不匹配', 422);
+      await this.prefetch(version.sourceId, version.snapshotId, manifest.id);
+      const snapshot = this.readSnapshot(version.snapshotId);
+      if (
+        !this.sameSource(snapshot.source?.id, version.sourceId) &&
+        snapshot.source?.id !== version.sourceId &&
+        !(manifest.aliases || []).some(
+          alias => alias.id === snapshot.source?.id && alias.sourceId === version.sourceId
+        )
+      )
+        throw new AppError('原文与资料来源身份不一致', 422);
+      const blockIds = new Set(snapshot.blocks.map(block => block.id));
+      if (version.blockIds.some(id => !blockIds.has(id)))
+        throw new AppError('资料清单包含不存在的原文位置', 422);
+    }
+    this.assertCurrentManifest(manifest);
+    const next = structuredClone(this.state);
+    adopt = adopt && (!this.state.manifest || manifest.cursor >= this.state.manifest.cursor);
+    for (const source of manifest.sources)
+      if (adopt || !next.sources[source.id]) next.sources[source.id] = source;
+    for (const alias of manifest.aliases || []) next.aliases[alias.id] = alias.sourceId;
+    for (const version of manifest.versions) {
+      const versions = (next.versions[version.sourceId] ||= []);
+      if (!versions.some(row => row.snapshotId === version.snapshotId))
+        versions.push({ snapshotId: version.snapshotId, capturedAt: version.capturedAt });
+      versions.sort((a, b) => (Date.parse(b.capturedAt) || 0) - (Date.parse(a.capturedAt) || 0));
+    }
+    for (const source of manifest.sources) {
+      const versions = (next.versions[source.id] ||= []);
+      if (!versions.some(version => version.snapshotId === source.snapshotId))
+        versions.unshift({ snapshotId: source.snapshotId, capturedAt: source.capturedAt });
+    }
+    if (authority) {
+      next.sources = Object.fromEntries(authority.entries.map(e => [e.source.id, e.source]));
+      next.versions = Object.fromEntries(authority.entries.map(e => [e.source.id, e.versions]));
+      next.aliases = Object.fromEntries(authority.aliases.map(e => [e.id, e.sourceId]));
+      next.materialIds = Object.fromEntries(
+        authority.entries.map(e => [e.source.id, e.materialId])
+      );
+      next.catalogBatch = authority.batch;
+    }
+    if (adopt) next.manifest = manifest;
+    atomic(this.stateFile, JSON.stringify(next));
+    this.state = next;
+    return structuredClone(manifest);
+  }
+  async prefetch(sourceId, snapshotId, manifestId = null) {
+    if (!digest.test(snapshotId || '')) throw new AppError('快照编号无效');
+    if (existsSync(join(this.rawRoot, snapshotId + '.json'))) {
+      this.readSnapshot(snapshotId);
+      return;
+    }
+    let raw;
+    if (manifestId) {
+      const result = await this.client.request(
+        '/v1/consumer/snapshot?' + new URLSearchParams({ manifestId, sourceId, snapshotId })
+      );
+      raw = result.raw;
+    } else throw new AppError('首次读取原文须提供冻结的资料清单', 403);
+    if (typeof raw !== 'string' || sha(raw) !== snapshotId)
+      throw new AppError('资料服务返回的原文字节校验失败', 422);
+    if (this.state.removals?.[this.resolveId(sourceId)]?.blocked)
+      throw new AppError('来源已删除', 404);
+    JSON.parse(raw);
+    atomic(join(this.rawRoot, snapshotId + '.json'), raw);
+  }
+  async changes(after = this.state.manifest?.cursor || 0) {
+    return this.client.request('/v1/changes?' + new URLSearchParams({ after, limit: 100 }));
+  }
+  async prefetchCitation(sourceId, snapshotId) {
+    if (!digest.test(snapshotId || '')) throw new AppError('快照编号无效');
+    if (this.state.removals?.[this.resolveId(sourceId)]?.blocked)
+      throw new AppError('来源已删除', 404);
+    if (
+      existsSync(join(this.rawRoot, snapshotId + '.json')) &&
+      this.versions(sourceId).some(v => v.snapshotId === snapshotId)
+    ) {
+      this.readSnapshot(snapshotId);
+      return;
+    }
+    const value = await this.client.request(
+      '/v1/consumer/citation?' + new URLSearchParams({ sourceId, snapshotId })
+    );
+    if (
+      value.snapshotId !== snapshotId ||
+      value.sourceId !== value.source?.id ||
+      typeof value.raw !== 'string' ||
+      sha(value.raw) !== snapshotId
+    )
+      throw new AppError('历史引用原文字节校验失败', 422);
+    const snapshot = JSON.parse(value.raw);
+    if (
+      snapshot.source?.id !== value.sourceId &&
+      snapshot.source?.id !== sourceId &&
+      !this.sameSource(snapshot.source?.id, value.sourceId)
+    )
+      throw new AppError('历史引用来源身份不一致', 422);
+    if (this.state.removals?.[this.resolveId(sourceId)]?.blocked)
+      throw new AppError('来源已删除', 404);
+    atomic(join(this.rawRoot, snapshotId + '.json'), value.raw);
+    const next = structuredClone(this.state);
+    if (!next.sources[value.sourceId]) next.sources[value.sourceId] = value.source;
+    next.aliases[sourceId] = value.sourceId;
+    const versions = (next.versions[value.sourceId] ||= []);
+    if (!versions.some(version => version.snapshotId === snapshotId))
+      versions.push({ snapshotId, capturedAt: snapshot.source?.capturedAt || null });
+    atomic(this.stateFile, JSON.stringify(next));
+    this.state = next;
+  }
+  async asset(sourceId, snapshotId, asset) {
+    if (!/^[a-f0-9]{64}\.[a-z0-9]+$/.test(asset || '')) throw new AppError('附件编号无效');
+    const snapshot = this.readableSnapshot(sourceId, snapshotId);
+    const media = [...(snapshot.media || []), ...(snapshot.attachments || [])].find(
+      item =>
+        item.asset === asset && this.canReadEvidence({ sourceId, snapshotId, mediaId: item.id })
+    );
+    if (!media) throw new AppError('附件不属于指定资料版本', 404);
+    const root = join(this.root, 'assets'),
+      path = join(root, asset);
+    if (existsSync(path)) {
+      const bytes = readFileSync(path);
+      if (sha(bytes) !== asset.slice(0, 64)) throw new AppError('本体附件缓存校验失败', 500);
+      return { bytes, mime: media.mime || 'application/octet-stream' };
+    }
+    const result = await this.client.file(
+      '/v1/material/asset?' + new URLSearchParams({ id: sourceId, snapshotId, asset })
+    );
+    if (sha(result.bytes) !== asset.slice(0, 64)) throw new AppError('资料附件字节校验失败', 422);
+    if (!this.canReadEvidence({ sourceId, snapshotId, mediaId: media.id }))
+      throw new AppError('附件已移出当前可读取范围', 403);
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    atomic(path, result.bytes);
+    return result;
+  }
+  saveSource() {
+    throw new AppError('本体不能写入共享原文，请通过资料服务采集', 403);
+  }
+  close() {}
+}

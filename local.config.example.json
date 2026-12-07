@@ -1,0 +1,13 @@
+{
+  "dataRoot": "/path/to/luli-ontology-data",
+  "port": 55815,
+  "ontologyConcurrency": 8,
+  "larkTenant": "default",
+  "larkDomains": [],
+  "dataService": {
+    "root": "/path/to/luli-materials-data",
+    "port": 55816,
+    "url": "http://127.0.0.1:55816",
+    "importLegacy": false
+  }
+}

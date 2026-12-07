@@ -1,0 +1,402 @@
+/* Geometry uses graph coordinates. Only the left pane is panned and zoomed. */
+.relation-stage {
+  position: absolute;
+  inset: 0;
+  isolation: isolate;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+  background: var(--table-heading);
+  color: var(--text);
+}
+.relation-stage:focus-visible {
+  outline-offset: -2px;
+}
+.relation-stage .viewport {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  scrollbar-width: thin;
+}
+.relation-stage .paper {
+  position: relative;
+  overflow: clip;
+  width: 100%;
+  height: 100%;
+}
+.relation-stage .world,
+.relation-stage .layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+}
+.relation-stage .ink {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+.relation-stage .ink path {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.relation-stage .under {
+  stroke: var(--table-heading);
+  stroke-width: 4px;
+}
+.relation-stage .stroke {
+  stroke: color-mix(in srgb, var(--primary) 65%, var(--surface));
+  stroke-width: 1.35px;
+}
+.relation-stage .trace.branch .stroke,
+.relation-stage .trace.lit .stroke {
+  stroke: var(--primary);
+  stroke-width: 2.6px;
+}
+.relation-stage .trace.quiet {
+  opacity: 0.32;
+}
+.relation-stage .edge-hit {
+  pointer-events: stroke;
+  stroke: transparent;
+  stroke-width: 15px;
+  cursor: pointer;
+}
+.relation-stage .edge-hit:focus-visible {
+  outline: none;
+  stroke: var(--primary);
+  stroke-width: 2.4px;
+}
+.relation-stage .edge-hit.moving {
+  pointer-events: none;
+}
+.relation-stage .node {
+  position: absolute;
+  max-width: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-control);
+  color: var(--text);
+  background: var(--surface);
+  font: 500 var(--body-font)/18px var(--font);
+  white-space: nowrap;
+  cursor: grab;
+  touch-action: none;
+}
+.relation-stage .node.org {
+  color: var(--selection-text);
+  background: var(--primary-soft);
+  border-color: color-mix(in srgb, var(--primary) 55%, var(--surface));
+  font-weight: 650;
+}
+.relation-stage .node.role {
+  color: var(--success);
+  background: var(--success-soft);
+  border-color: color-mix(in srgb, var(--success) 45%, var(--surface));
+  border-radius: 14px;
+  font-weight: 650;
+}
+.relation-stage .node.topic {
+  color: color-mix(in srgb, var(--warning) 55%, var(--text));
+  border-color: color-mix(in srgb, var(--warning) 40%, var(--border));
+}
+.relation-stage .node.person {
+  font-size: var(--item-font);
+  border-color: var(--border);
+  border-radius: 20px;
+}
+.relation-stage .node.seed {
+  color: var(--surface);
+  background: var(--primary);
+  border-color: var(--primary-hover);
+  border-radius: var(--radius-panel);
+  font-size: 17px;
+  font-weight: 650;
+}
+.relation-stage .node.active,
+.relation-stage .node:focus-visible,
+.relation-stage .node.endpoint {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.relation-stage .node:hover {
+  border-color: var(--primary);
+}
+.relation-stage .name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.relation-stage .mark,
+.relation-stage .seed-dot,
+.relation-stage .avatar,
+.relation-stage .toggle {
+  flex: none;
+}
+.relation-stage .mark,
+.relation-stage .seed-dot {
+  width: 9px;
+  height: 9px;
+  box-sizing: border-box;
+}
+.relation-stage .mark.org,
+.relation-stage .seed-dot {
+  background: currentColor;
+  border-radius: 2px;
+}
+.relation-stage .mark.role {
+  width: 13px;
+  border: 1.5px solid currentColor;
+  border-radius: 6px;
+}
+.relation-stage .mark.topic {
+  border: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+.relation-stage .avatar,
+.relation-stage .toggle {
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+}
+.relation-stage .avatar {
+  width: 19px;
+  height: 19px;
+  background: var(--primary-soft);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1;
+}
+.relation-stage .toggle {
+  width: 17px;
+  height: 17px;
+  box-sizing: border-box;
+  border: 1px solid currentColor;
+  color: var(--primary);
+  background: var(--surface);
+  font: 600 14px/1 var(--font);
+  cursor: pointer;
+}
+.relation-stage [aria-expanded='true'] .toggle {
+  background: var(--primary);
+  color: var(--surface);
+}
+.relation-stage .pin-mark {
+  position: absolute;
+  top: -7px;
+  left: -6px;
+  width: 17px;
+  height: 17px;
+  padding: 2px;
+  box-sizing: border-box;
+  border: 1px solid var(--surface);
+  border-radius: 50%;
+  background: var(--primary);
+  color: var(--surface);
+  display: none;
+  pointer-events: none;
+}
+.relation-stage .is-pinned .pin-mark {
+  display: block;
+}
+.relation-stage .pin-mark svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5px;
+}
+.relation-stage.panning,
+.relation-stage.panning * {
+  cursor: grabbing;
+}
+.relation-stage .dragging {
+  z-index: 2;
+  box-shadow: var(--shadow);
+}
+.relation-stage .tip {
+  position: absolute;
+  z-index: 4;
+  max-width: min(330px, 92%);
+  padding: 8px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+  overflow-wrap: anywhere;
+}
+.relation-stage .tip strong,
+.relation-stage .tip span {
+  display: block;
+}
+.relation-stage .tip span {
+  margin-top: 3px;
+  font-size: var(--list-support-font);
+  color: var(--text-muted);
+}
+.relation-stage .world[data-compact='yes'] .node {
+  padding-inline: 3px;
+  gap: 4px;
+}
+.relation-stage .world[data-compact='yes'] .name {
+  line-height: 1.1;
+}
+.relation-stage .world[data-compact='yes'] .avatar {
+  width: 14px;
+  height: 14px;
+  font-size: 10px;
+}
+.relation-stage .world[data-compact='yes'] .mark,
+.relation-stage .world[data-compact='yes'] .seed-dot {
+  width: 8px;
+  height: 8px;
+}
+.relation-stage .world[data-small='yes'] .avatar {
+  display: none;
+}
+
+.exploration-search-row {
+  position: relative;
+  z-index: 15;
+  flex: none;
+}
+.exploration-search-row .graph-search-anchor {
+  width: auto;
+  max-width: 100%;
+}
+.exploration-search-row .graph-search-results {
+  z-index: 16;
+}
+#workspace-panel:has(> .exploration-search-row:first-child) {
+  padding-top: 0;
+}
+.graph-workspace:has(.graph-stage-row) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.graph-workspace .graph-stage-row {
+  min-height: 0;
+  position: relative;
+}
+.graph-workspace .network-stage {
+  min-height: 0;
+  min-width: 0;
+}
+.graph-workspace > .toolbar {
+  padding-block: 7px;
+}
+.graph-workspace .graph-caption {
+  padding-block: 8px;
+}
+.graph-workspace .graph-footer {
+  min-height: 33px;
+  padding-block: 5px;
+}
+.graph-footer > span:last-child {
+  white-space: nowrap;
+}
+.graph-workspace .exploration-inspector .preview-toolbar {
+  min-height: 46px;
+}
+.graph-workspace .inspector-content {
+  scrollbar-gutter: stable;
+}
+[data-graph-zoom] {
+  font-size: var(--list-support-font);
+  color: var(--text-muted);
+  min-width: 32px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+[data-graph-zoom]:empty {
+  display: none;
+}
+.graph-controls .head-actions {
+  flex-wrap: wrap;
+}
+.graph-workspace .graph-settings-panel {
+  z-index: 16;
+}
+@media (min-width: 721px) {
+  .workbench-shell:not(.knowledge-expanded) .graph-workspace .graph-stage-row {
+    height: clamp(240px, 51dvh, 510px);
+    min-height: 0;
+    flex: none;
+  }
+  .knowledge-expanded:has(.graph-stage-row) .main-shell,
+  .knowledge-expanded:has(.graph-stage-row) #main-content,
+  .knowledge-expanded:has(.graph-stage-row) #ontology-module,
+  .knowledge-expanded:has(.graph-stage-row) #workspace-panel {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1;
+  }
+  .knowledge-expanded:has(.graph-stage-row) .main-shell {
+    height: 100dvh;
+  }
+  .knowledge-expanded .graph-workspace:has(.graph-stage-row),
+  .knowledge-expanded .graph-stage-row {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+  }
+  #app .knowledge-expanded #main-content:has(.graph-stage-row),
+  #app .knowledge-expanded #ontology-module:has(.graph-stage-row),
+  #app .knowledge-expanded #workspace-panel:has(.graph-stage-row),
+  #app .knowledge-expanded .graph-workspace:has(.graph-stage-row) {
+    align-self: stretch;
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    margin-inline: 0;
+  }
+  .knowledge-expanded .graph-workspace:has(.graph-stage-row) > :not(.graph-stage-row) {
+    flex: none;
+  }
+}
+@media (max-width: 1000px) {
+  .graph-controls,
+  .graph-visible-types {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 720px) {
+  .exploration-search-row .list-actions {
+    margin-left: 0;
+    justify-content: flex-start;
+  }
+  .graph-workspace .graph-stage-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(260px, 42dvh) minmax(210px, 32dvh);
+    height: auto;
+  }
+  .graph-workspace .exploration-inspector {
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+  .graph-workspace .graph-footer,
+  .graph-controls-left {
+    flex-wrap: wrap;
+  }
+}

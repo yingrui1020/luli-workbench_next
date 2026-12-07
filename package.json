@@ -1,0 +1,59 @@
+{
+  "name": "luli-workbench",
+  "version": "0.5.0",
+  "description": "Local-first, AI-native workbench for verifiable knowledge ontologies, immutable material archiving, people/organization rosters, and goal-based project tracking.",
+  "license": "MIT",
+  "homepage": "https://github.com/yingrui881020/luli-workbench_next#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yingrui881020/luli-workbench_next.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yingrui881020/luli-workbench_next/issues"
+  },
+  "keywords": [
+    "ai-native",
+    "knowledge-graph",
+    "ontology",
+    "mcp",
+    "local-first",
+    "workbench"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "start:data": "node data-server.mjs",
+    "check": "node scripts/checks/check-syntax.mjs && node scripts/checks/check-design.mjs && node scripts/checks/check-code-health.mjs && node scripts/checks/check-open-source.mjs && node --test \"test/**/*.test.mjs\" && python3 -B -m unittest discover -s test/collectors -p \"*_test.py\"",
+    "build": "node scripts/checks/check-design.mjs && node scripts/checks/check-controls.mjs && node scripts/checks/check-code-health.mjs && node scripts/checks/check-open-source.mjs",
+    "build:network": "node scripts/build/build-network.mjs",
+    "build:markdown": "node scripts/build/build-markdown.mjs",
+    "check:syntax": "node scripts/checks/check-syntax.mjs",
+    "check:design": "node scripts/checks/check-design.mjs",
+    "check:controls": "node scripts/checks/check-controls.mjs",
+    "check:health": "node scripts/checks/check-code-health.mjs",
+    "check:opensource": "node scripts/checks/check-open-source.mjs",
+    "format": "prettier --write \"*.mjs\" \"src/**/*.mjs\" \"public/**/*.mjs\" \"public/**/*.css\" \"scripts/**/*.mjs\" \"test/**/*.mjs\"",
+    "format:check": "prettier --check \"*.mjs\" \"src/**/*.mjs\" \"public/**/*.mjs\" \"public/**/*.css\" \"scripts/**/*.mjs\" \"test/**/*.mjs\"",
+    "check:knowledge-evidence": "node scripts/verify/verify-knowledge-evidence.mjs",
+    "check:ontology-ui": "node scripts/verify/verify-ontology-ui.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "cytoscape": "3.34.4",
+    "cytoscape-fcose": "2.2.0",
+    "sharp": "0.34.5",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@tiptap/core": "3.34.0",
+    "@tiptap/extension-table": "3.34.0",
+    "@tiptap/markdown": "3.34.0",
+    "@tiptap/starter-kit": "3.34.0",
+    "esbuild": "0.28.2",
+    "marked": "17.0.6",
+    "prettier": "^3.10.1"
+  }
+}

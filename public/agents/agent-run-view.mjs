@@ -1,0 +1,1388 @@
+import {
+  escape as e,
+  button as b,
+  icon,
+  searchInput,
+  trapDialogFocus,
+  mountTooltips,
+} from '../core/ui.mjs';
+import {
+  chart,
+  wan,
+  duration,
+  stamp,
+  roundLabel,
+  collect,
+  batchTimelineView,
+  tokenBreakdown,
+  mountBatchTimelineTooltip,
+} from './agent-run-chart.mjs';
+import { renderReadingMarkdown } from '../core/reading-markdown.mjs';
+
+import {
+  agentDirectory,
+  agentIdentity,
+  activeRunStatus,
+  runStatus,
+} from '../materials/material-sync-ui.mjs';
+import { routeHash } from '../core/workbench-route.mjs';
+
+const sources = [
+  ['all', '全部'],
+  ['followup', '采集管理步骤 2'],
+  ['manual_batch', '手工批量'],
+  ['single', '单资料'],
+];
+const statuses = [
+  ['all', '全部'],
+  ['decision', '需我确认'],
+  ['publish', '待发布'],
+  ['system', '系统异常'],
+  ['running', '进行中'],
+  ['completed', '已完成'],
+  ['stopped', '已停止'],
+];
+const verbs = {
+  create: '新建',
+  update: '更新',
+  evidence: '补证',
+  skip: '跳过',
+  unknown: '处理方式未记录',
+};
+const states = {
+  adopted: '已发布',
+  accepted: '已发布',
+  pending: '尚未发布',
+  dismissed: '未采纳',
+  superseded: '已由后续建议替代',
+  skipped: '已跳过',
+};
+const verdicts = {
+  passed: '审查通过',
+  changes_requested: '要求返工',
+  needs_human: '待业务确认',
+  running: '审查中',
+  error: '审查未完成',
+  not_applicable: '无候选',
+};
+const outcomes = {
+  completed: '执行完成',
+  interrupted: '执行中断',
+  failed: '执行失败',
+  running: '执行中',
+};
+const dat = (name, id) => 'data-' + name + '="' + e(id) + '"';
+const paneState = new Map(),
+  filters = new Map();
+function panel(id) {
+  if (!paneState.has(id)) paneState.set(id, { selected: null, fold: false, expanded: true });
+  return paneState.get(id);
+}
+export function historyFilter(ontology) {
+  if (!filters.has(ontology))
+    filters.set(ontology, { text: '', source: 'all', status: 'all', page: 0, scroll: 0 });
+  return filters.get(ontology);
+}
+const selector = (id, options, current, label) =>
+  '<label>' +
+  label +
+  '<select id="' +
+  id +
+  '">' +
+  options
+    .map(
+      ([k, v]) =>
+        '<option value="' +
+        e(k) +
+        '" ' +
+        (current === k ? 'selected' : '') +
+        '>' +
+        e(v) +
+        '</option>'
+    )
+    .join('') +
+  '</select></label>';
+function role(name, review = false) {
+  return `<span class="rh-role ${review ? 'rh-role-review' : ''}">${icon(review ? 'shield' : 'agent')}${e(name || '执行 Agent 未记录')}</span>`;
+}
+const gauge = (n, key, fmt) => {
+  const s = collect(n, key);
+  return (s.partial ? '已记录 ' : '') + fmt(s.value);
+};
+const tokenHeading = 'Token（万）';
+const numericHeadings = new Set(['Agent 并发数', '耗时', '模型用时', tokenHeading]);
+const table = (headings, body, name = '') =>
+  `<div class="rh-table-wrap"><table class="rh-table ${name}"><thead><tr>${headings
+    .map(
+      label =>
+        `<th scope="col"${numericHeadings.has(label) ? ' class="rh-number"' : ''}>${label}</th>`
+    )
+    .join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+const sourceButton = s =>
+  s?.id
+    ? b(
+        e(s.title || s.id),
+        'agent-source',
+        dat('id', s.id) + ' ' + dat('snapshot', s.snapshotId || ''),
+        'content-link'
+      )
+    : '';
+function resolveAgentIdentity(state, value, live = false) {
+  const item = agentDirectory(state.data).find(agent => agent.id === value.id);
+  if (live && item) return item;
+  return { ...item, ...value, name: value.name || item?.name || 'Agent 未记录' };
+}
+
+function list(state, tools, extra) {
+  const f = historyFilter(state.ontology);
+  const query = f.text.trim().toLocaleLowerCase();
+  const matchingStatus = (actual, wanted, row = {}) =>
+    wanted === 'all' ||
+    (wanted === 'decision' && (row.decisionCount || 0) > 0) ||
+    (wanted === 'publish' && (row.publishCount || 0) > 0) ||
+    (wanted === 'system' && (row.systemCount || 0) > 0) ||
+    actual === wanted ||
+    (wanted === 'running' &&
+      (activeRunStatus(actual) || ['执行中', '进行中', '审查中', '排队中'].includes(actual))) ||
+    (wanted === 'completed' && ['partial', '已发布', '已完成', '部分完成'].includes(actual)) ||
+    (wanted === 'stopped' &&
+      ['waiting', '已停止', '已暂停', '已取消', '连接中断'].includes(actual));
+  const batchRows = (state.batchIndex || [])
+    .filter(
+      batch =>
+        (f.source === 'all' || batch.triggerType === f.source) &&
+        matchingStatus(batch.status, f.status, batch) &&
+        [batch.title, batch.triggerLabel].some(value => value?.toLocaleLowerCase().includes(query))
+    )
+    .map(batch => ({ ...batch, batch: true }));
+  const legacyRows = (state.runIndex || []).filter(
+    run =>
+      ['all', 'single'].includes(f.source) &&
+      matchingStatus(run.status, f.status, run) &&
+      [run.title, ...(run.sources || []).map(source => source.title)].some(value =>
+        value?.toLocaleLowerCase().includes(query)
+      )
+  );
+  const rows = [...batchRows, ...legacyRows].sort(
+    (a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0)
+  );
+  const pages = Math.max(1, Math.ceil(rows.length / 20));
+  f.page = Math.min(f.page, pages - 1);
+  const body = rows
+    .slice(f.page * 20, f.page * 20 + 20)
+    .map(row => {
+      const action = row.batch ? 'agent-batch' : 'agent-run';
+      const attrs = dat('id', row.id);
+      const live = activeRunStatus(row.status);
+      const participants = row.agentIds || [
+        { id: 'ontology-manager', name: row.agent, model: row.model, effort: row.effort },
+        ...(row.reviewer
+          ? [
+              {
+                id: 'independent-reviewer',
+                name: typeof row.reviewer === 'string' ? row.reviewer : '独立审查员',
+                model: row.reviewModel,
+                effort: row.reviewEffort,
+              },
+            ]
+          : []),
+      ];
+      const progress =
+        live && row.totalCount != null ? `进行中（${row.doneCount ?? 0}/${row.totalCount}）` : null;
+      return `<tr><td>${b(e(row.title || '执行记录'), action, attrs, 'content-link')}</td>
+      <td>${e(row.triggerLabel || (row.replay ? '隔离回放' : '单次运行'))}</td>
+      <td><div class="agent-identity-group">${participants
+        .map(person => agentIdentity(resolveAgentIdentity(state, person, live), { usage: person }))
+        .join('')}</div></td>
+      <td class="rh-number">${e(row.concurrency ?? (row.batch ? '—' : 1))}</td>
+      <td>${runStatus(row.status, progress)}</td><td>${e(stamp(row.createdAt))}</td>
+      <td class="rh-number">${duration(row.durationMs)}</td><td class="rh-number">${wan(row.totalTokens ?? row.totals?.tokens)}</td>
+      <td class="rh-actions">${
+        row.firstDecisionId
+          ? b(
+              '去确认',
+              'history-issue',
+              dat('id', row.firstDecisionId) + ' data-type="decision"',
+              'inline-action is-warning'
+            )
+          : ''
+      }${
+        row.firstPublishId
+          ? b(
+              '去发布',
+              'history-issue',
+              dat('id', row.firstPublishId) + ' data-type="publish"',
+              'inline-action is-success'
+            )
+          : ''
+      }${
+        row.firstSystemId
+          ? b(
+              '异常详情',
+              'history-issue',
+              dat('id', row.firstSystemId) + ' data-type="system"',
+              'inline-action danger'
+            )
+          : ''
+      }${b('详情', action, attrs, 'inline-action')}
+        ${row.batch && live ? b('停止', 'history-stop-batch', attrs, 'inline-action danger') : ''}</td></tr>`;
+    })
+    .join('');
+  const openDecisions = state.runIssues?.decisions || [];
+  const openPublishables = state.runIssues?.publishables || [];
+  const openSystems = state.runIssues?.systems || [];
+  const policy = state.publicationPolicy || state.data?.publicationPolicy || null;
+  const policyPill = policy
+    ? b(
+        policy.enabled ? '自动发布：已开启' : '自动发布：已关闭',
+        'agent-detail',
+        'data-id="independent-reviewer" title="点击配置审查后自动发布规则"',
+        'inline-action rh-policy-link'
+      )
+    : '';
+  const quickSweep = openDecisions.length
+    ? b(
+        `连续处理待确认（${openDecisions.length}）`,
+        'history-issue',
+        dat('id', openDecisions[0].id) + ' data-type="decision"',
+        'secondary'
+      )
+    : '';
+  const quickPublish = openPublishables.length
+    ? b(
+        `待发布（${openPublishables.length}）`,
+        'history-issue',
+        dat('id', openPublishables[0].id) + ' data-type="publish"',
+        'secondary'
+      )
+    : '';
+  const statusOptions = statuses.map(([k, label]) => [
+    k,
+    k === 'decision' && openDecisions.length
+      ? `${label}（${openDecisions.length}）`
+      : k === 'publish' && openPublishables.length
+        ? `${label}（${openPublishables.length}）`
+        : k === 'system' && openSystems.length
+          ? `${label}（${openSystems.length}）`
+          : label,
+  ]);
+  const ontologies =
+    state.data.ontologies || state.data.records?.filter(r => r.kind === 'ontology') || [];
+  return `<div class="workspace-body"><div class="rh-toolbar workspace-filter list-filter-row"><div class="rh-filter-controls">
+    ${searchInput({ id: 'history-search', value: f.text, placeholder: '搜索任务批次' })}
+    ${selector(
+      'agent-run-ontology',
+      ontologies.map(r => [r.id, r.name]),
+      state.ontology,
+      '本体'
+    )}
+    ${selector('history-source', sources, f.source, '触发来源')}${selector('history-status', statusOptions, f.status, '状态')}
+    ${policyPill}
+    </div><div class="head-actions">${quickSweep}${quickPublish}${tools || ''}</div></div>
+    <section class="rh-paper rh-list">${table(
+      [
+        '任务批次',
+        '触发来源',
+        '参与 Agent',
+        'Agent 并发数',
+        '状态',
+        '发起时间',
+        '耗时',
+        tokenHeading,
+        '操作',
+      ],
+      body ||
+        '<tr><td colspan="9" class="empty">' +
+          (query || f.source !== 'all' || f.status !== 'all'
+            ? '没有匹配的执行记录'
+            : '还没有执行记录') +
+          '</td></tr>'
+    )}
+    ${pages > 1 ? `<div class="pagination"><span>${rows.length} 项</span><div class="pagination-controls">${b('上一页', 'history-page', 'data-step="-1" ' + (!f.page ? 'disabled' : ''))}第 ${f.page + 1} / ${pages} 页${b('下一页', 'history-page', 'data-step="1" ' + (f.page + 1 === pages ? 'disabled' : ''))}</div></div>` : ''}</section>${extra || ''}</div>`;
+}
+
+function formatSystemIssueForAi(issue) {
+  const lines = [
+    '请帮我排查陆离工作台系统异常：',
+    `- 任务 ID：${issue.runId || ''}`,
+    ...(issue.batchId ? [`- 批次 ID：${issue.batchId}`] : []),
+    `- 标题：${issue.title || '系统异常'}`,
+    `- 状态：${issue.phase || '任务暂停'}`,
+    `- 说明：${issue.summary || ''}`,
+    ...(issue.lastSaveError ? [`- 系统提示：${issue.lastSaveError}`] : []),
+  ];
+  return lines.join('\n');
+}
+
+function issueStrip(issues = []) {
+  if (!issues?.length) return '';
+  return `<div class="rh-issue-strip">${issues
+    .map(issue => {
+      const isSys = issue.type === 'system';
+      const isPub = issue.type === 'publish';
+      const label = isSys
+        ? '系统异常 · 交给 AI 排查'
+        : isPub
+          ? '待发布 · 审查已通过'
+          : '需业务确认';
+      const text = isSys
+        ? issue.summary || issue.title
+        : isPub
+          ? `${issue.title || '待发布候选'}（已通过审查 ${issue.recordIds?.length || 0} 项，等待确认发布）`
+          : issue.description;
+      const idChip =
+        isSys && issue.runId
+          ? `<code class="rh-issue-id" title="完整任务 ID：${e(issue.runId)}">ID ${e(issue.runId)}</code>`
+          : '';
+      const btn = isSys
+        ? `<div class="rh-issue-actions">${b(
+            '复制 ID 给 AI',
+            'history-issue-copy',
+            dat('id', issue.id),
+            'secondary'
+          )}${b(
+            '详情',
+            'history-issue',
+            dat('id', issue.id) + ' data-type="system"',
+            'inline-action'
+          )}</div>`
+        : isPub
+          ? b('去发布', 'history-issue', dat('id', issue.id) + ' data-type="publish"', 'primary')
+          : b('去确认', 'history-issue', dat('id', issue.id) + ' data-type="decision"', 'primary');
+      const tone = isSys ? 'is-error' : isPub ? 'is-success' : 'is-warning';
+      return `<div class="rh-issue-line ${tone}"><div class="rh-issue-text"><span class="badge ${tone}">${label}</span><span>${e(text)}</span>${idChip}</div>${btn}</div>`;
+    })
+    .join('')}</div>`;
+}
+
+function unarchivedNotesView(notes = []) {
+  if (!notes?.length) return '';
+  return `<section class="rh-paper rh-batch-panel rh-notes-panel"><div class="rh-panel-head"><h3>未收录资料说明</h3><span class="small muted">仅作范围备注，不阻塞发布</span></div><ul class="rh-notes-list">${notes
+    .map(note => `<li>${e(note)}</li>`)
+    .join('')}</ul></section>`;
+}
+
+function entries(r, state, title = '逐条处理结果') {
+  const names = new Map((r.sources || []).map(s => [s.id, s.title]));
+  const items = r.items || [];
+  return `<section class="rh-section"><h3>${title}${items.length ? ' · ' + items.length + ' 项' : ''}</h3>${
+    items.length
+      ? items
+          .map(it => {
+            const a = it.after,
+              refs = it.evidence || a?.evidence || [];
+            const linked = (state.data?.records || []).some(k => k.id === it.id);
+            const overview =
+              (state.data?.records || []).find(k => k.id === state.ontology)?.overview || '';
+            return `<details class="notice-row"><summary>${e(verbs[it.kind] || verbs.unknown)}　${e(it.name)}　<span class="muted">${e(states[it.state] || '状态未记录')}</span></summary>
+      ${it.before ? '<p><b>原有内容</b>　' + e(it.before.text || it.before.name) + '</p>' : it.kind === 'update' || it.kind === 'evidence' ? '<p class="scope">旧版本正文未记录</p>' : ''}
+      ${a ? '<p><b>本次内容</b>　' + e(a.text || a.name) + '</p>' : ''}
+      ${it.reason ? '<p>' + e(it.reason) + '</p>' : ''}${(it.issues || []).map(i => '<p>返工原因　' + e(i) + '</p>').join('')}
+      ${refs.map(ev => '<p>' + b(e(names.get(ev.sourceId) || ev.sourceId || '引用原文'), 'evidence', dat('source', ev.sourceId) + ' ' + dat('snapshot', ev.snapshotId) + ' ' + dat('block', ev.blockId || '') + ' ' + dat('image', ev.imageId || ev.mediaId || ''), 'content-link') + '　' + e(ev.quote || ev.excerpt || '') + '</p>').join('')}
+      ${it.state === 'pending' && it.proposalId ? b('查看候选及依据', 'agent-proposal', dat('id', it.proposalId), 'inline-action') : ''}
+      ${it.state === 'adopted' && linked ? b('查看已发布知识', 'open-record', dat('id', it.id), 'inline-action') : ''}
+      ${it.state === 'adopted' && overview.includes('knowledge:' + it.id + ')') ? b('查看引用综述', 'history-overview', '', 'inline-action') : ''}</details>`;
+          })
+          .join('')
+      : '<p class="scope">没有已归档的逐条处理结果。</p>'
+  }</section>`;
+}
+
+function historyHref(ontology, id, batch = false) {
+  return e(
+    routeHash({
+      module: 'agents',
+      view: 'agents',
+      agentTab: 'runs',
+      ontology,
+      id,
+      batch: batch ? '1' : undefined,
+    })
+  );
+}
+
+function detailToolbar(upstream = '', stop = '') {
+  const back = b('← 返回执行记录', 'history-back', '', 'inline-action');
+  const refresh = b(
+    icon('refresh') + '<span>刷新进度</span>',
+    'agent-refresh-progress',
+    'id="history-refresh"'
+  );
+  return `<div class="rh-back rh-heading"><div class="head-actions">${back}${upstream}</div>
+    <div class="head-actions"><span id="history-refresh-status" class="small muted" role="status"></span>${refresh}${stop}</div></div>`;
+}
+
+function taskActions(raw, ontology) {
+  const r = raw.history;
+  if (raw.replay || r.status === '已发布') return '';
+  const id = dat('id', r.id);
+  if (activeRunStatus(raw.status))
+    return b('补充要求', 'agent-instruct', id) + b('停止', 'agent-stop', id);
+  const questions = raw.hasOpenQuestions
+    ? `<a class="content-link" href="${e(routeHash({ module: 'ontology', view: 'review', ontology }))}">去待确认填写答复</a>`
+    : '';
+  if (raw.reviewProgress?.checkpoint) return questions + b('指定修订条目', 'agent-directed', id);
+  return questions || b(raw.status === 'completed' ? '再次执行' : '继续执行', 'agent-continue', id);
+}
+
+function detail(state, raw) {
+  const idx = state.runIndex || [],
+    r = raw.history;
+  if (!r) return '<p class="scope">正在读取执行记录…</p>';
+  const meta = idx.find(i => i.id === r.id);
+  const view = { ...r, title: meta?.title || r.title, group: meta?.group || r.group };
+  const p = panel(r.id),
+    rounds = [
+      ...new Set([
+        ...Array.from({ length: r.roundCount }, (_, i) => i + 1),
+        ...r.calls.map(c => c.round),
+      ]),
+    ];
+  if (!rounds.includes(p.selected)) p.selected = rounds[0];
+  const rows = rounds
+    .map(n => {
+      const calls = r.calls.filter(c => c.round === n),
+        audits = calls.filter(c => c.stage === 'review'),
+        last = audits.at(-1);
+      const starts = calls.map(c => c.start).filter(Number.isFinite),
+        ends = calls.map(c => c.end).filter(Number.isFinite);
+      const endpoints =
+        starts.length || ends.length
+          ? (starts.length < calls.length || ends.length < calls.length ? '已记录 ' : '') +
+            stamp(starts.length ? Math.min(...starts) : null) +
+            ' – ' +
+            stamp(ends.length ? Math.max(...ends) : null)
+          : '时间未记录';
+      return `<tr data-action="history-round" data-round="${n}" class="${n === p.selected ? 'selected' : ''}"><td>${b(roundLabel(n), 'history-round', dat('round', n) + ' aria-pressed="' + (n === p.selected) + '"', 'inline-action')}</td><td>${e(verdicts[last?.review?.verdict] || (!audits.length ? '无独立审查记录' : '结论未记录'))}</td><td>${e(endpoints)}</td><td class="rh-number">${gauge(calls, 'duration', duration)}</td><td class="rh-number">${gauge(calls, 'tokens', wan)}</td><td>${[
+        false,
+        true,
+      ]
+        .map(review => {
+          const group = calls.filter(c => (c.stage === 'review') === review);
+          return group.length
+            ? b(
+                review ? '审查记录' : '执行记录',
+                'history-call',
+                dat('key', group[0].key),
+                'inline-action'
+              )
+            : '';
+        })
+        .join(' ')}</td></tr>`;
+    })
+    .join('');
+  const parentLink = raw.batchId
+    ? `<a class="content-link" href="${historyHref(state.ontology, raw.batchId, true)}">查看所属批次</a>`
+    : '';
+  const ontologyName =
+    (state.data?.ontologies || state.data?.records || []).find(o => o.id === state.ontology)
+      ?.name ||
+    state.ontology ||
+    '当前本体';
+  const overview = [
+    ['目标本体', ontologyName],
+    [
+      '参与 Agent',
+      [r.agent || '本体管理 Agent', r.reviewer ? '独立审查员' : ''].filter(Boolean).join('、'),
+    ],
+    ['轮次与调用', `${r.roundCount} 轮 · ${r.calls.length} 次调用`],
+    ['发起时间', stamp(r.createdAt)],
+    ['模型用时', gauge(r.calls, 'duration', duration)],
+    [
+      '总 Token（万）',
+      `${r.partial && r.totals.tokens != null ? '已记录 ' : ''}${wan(r.totals.tokens)}`,
+    ],
+  ];
+  const unarchived = (
+    raw.unarchivedNotes?.length
+      ? raw.unarchivedNotes
+      : (raw.gaps || []).map(g => (typeof g === 'string' ? g : g?.description || g?.reason))
+  ).filter(Boolean);
+  const actions = raw.issues?.length ? '' : taskActions(raw, state.ontology);
+  return `<div class="workspace-body rh-batch-detail">${detailToolbar(parentLink)}
+    <section class="rh-paper rh-batch-panel" aria-label="任务概览"><div class="rh-heading rh-panel-head">
+      <h2>${e(view.title)}</h2><div class="head-actions">${runStatus(raw.status || r.status, r.replay ? '隔离回放 · 只读' : r.status)}${actions}</div></div>
+      <dl class="rh-meta-strip">${overview.map(([label, value]) => `<div>${field(label, e(value ?? '未记录'))}</div>`).join('')}</dl>
+      ${r.sources.length ? `<details class="rh-sources"><summary>来源资料（${r.sources.length}） · ${e(r.sources[0].title)}</summary>${r.sources.map(s => '<p>' + sourceButton(s) + '</p>').join('')}</details>` : ''}
+      ${raw.knowledgeTargets?.length ? '<details class="rh-sources"><summary>本次核对知识（' + raw.knowledgeTargets.length + '）</summary>' + raw.knowledgeTargets.map(k => '<p>' + b(e(k.name), 'open-record', dat('id', k.id), 'content-link') + '</p>').join('') + '</details>' : ''}
+      ${issueStrip(raw.issues)}
+      ${r.result ? '<details class="rh-sources"><summary>任务结果</summary><p class="prose">' + e(r.result) + '</p></details>' : ''}
+      ${raw.error ? '<p class="form-error">' + e(raw.error) + '</p>' : ''}</section>
+    <section class="rh-paper rh-batch-panel"><div class="rh-panel-head"><h3>每轮执行与用量</h3></div>${table(['轮次', '审查结果', '起止时间（北京时间）', '模型用时', tokenHeading, '记录'], rows || '<tr><td colspan="6">尚无已记录的调用</td></tr>')}</section>
+    <section class="rh-paper rh-batch-panel">${chart(view, idx, rounds, p.selected, p.fold)}</section>
+    <section class="rh-paper rh-batch-panel">${entries(r, state, '逐条产出结果')}${raw.taskType === 'overview' && r.items?.some(i => i.state === 'adopted') ? b('查看已发布综述', 'history-overview', '', 'content-link') : ''}</section>
+    ${unarchivedNotesView(unarchived)}
+    ${r.unassigned?.length ? '<section class="rh-paper rh-batch-panel"><details><summary>未关联到调用的历史消息（' + r.unassigned.length + '）</summary>' + messages(r.unassigned, r.agent) + '</details></section>' : ''}
+    ${raw.replay ? '<section class="rh-paper rh-batch-panel"><details><summary>回放原始记录</summary><div class="wb-md-prose">' + renderReadingMarkdown(raw.body, { prefix: 'agent-replay' }) + '</div></details></section>' : ''}</div>`;
+}
+const batchRows = batch => {
+  const { prep, step2Runs, wrap, overview } = batch?.steps || {};
+  return [
+    ...(prep
+      ? [{ ...prep, key: prep.key || 'prep', kind: 'prep', badge: '步骤 1', title: '准备工作' }]
+      : []),
+    ...(step2Runs || []),
+    ...(wrap
+      ? [{ ...wrap, key: wrap.key || 'wrap', kind: 'wrap', badge: '步骤 3', title: '结果汇总' }]
+      : []),
+    ...(overview || []),
+  ];
+};
+
+function batchAgent(state, batch, row) {
+  const participant = batch.agentIds?.find(agent => agent.id === row.agentId);
+  return resolveAgentIdentity(
+    state,
+    { ...participant, id: row.agentId, name: row.call?.actor || participant?.name },
+    activeRunStatus(batch.status)
+  );
+}
+
+const asText = value => {
+  if (value == null || value === '') return '';
+  if (typeof value !== 'object') return String(value);
+  return JSON.stringify(value, null, 2);
+};
+const titleWithVersion = row => [row.title, row.version].filter(Boolean).join(' · ');
+const clip = (value, tooltip = value) =>
+  `<span class="rh-clip"${tooltip ? ` title="${e(tooltip)}" data-tip="${e(tooltip)}"` : ''}>${e(value || '—')}</span>`;
+const field = (label, value) => `<dt>${label}</dt><dd>${value ?? '未记录'}</dd>`;
+
+function partialOutcome(batch) {
+  if (batch.status !== 'partial') return '';
+  const tasks = (batch.incompleteTasks || []).map(task => {
+    const gaps = task.gaps || [];
+    const link = task.runId
+      ? `<a class="content-link" href="${historyHref(batch.ontologyId, task.runId)}">${task.taskType === 'extract' ? '打开这次提炼任务' : '打开任务详情'}</a>`
+      : '';
+    return `<div><strong>${e(task.title)}</strong> · ${task.phase ? e(task.phase) : runStatus(task.status)}
+      ${task.summary ? `<p>${e(task.summary)}</p>` : ''}
+      ${gaps.length ? `<details><summary>资料缺口（${gaps.length} 项）</summary><ul>${gaps.map(gap => '<li>' + e(gap) + '</li>').join('')}</ul></details>` : ''}${link}</div>`;
+  });
+  const fallback =
+    batch.incompleteTasks &&
+    batch.steps?.step2Runs?.some(run => run.kind === 'execute' && run.runId)
+      ? '批次结束时有任务未完成。点击执行步骤中的任务名称，可以查看最新进度。'
+      : '批次结束时有任务未完成。历史记录中未保存具体原因。';
+  return `<section class="rh-outcome"><h3>部分完成原因</h3>${tasks.join('') || '<p>' + fallback + '</p>'}</section>`;
+}
+
+function batchDetail(state, batch) {
+  const options = panel(batch.id);
+  const runs = batchRows(batch);
+  const { prep, wrap, overview: overviewRows } = batch.steps || {};
+  const step2Runs = batch.steps?.step2Runs || [];
+  const active = activeRunStatus(batch.status);
+  const count = batch.concurrency ?? 1;
+  const syncLink = batch.syncRunId
+    ? `<a class="content-link" href="${e(routeHash({ module: 'materials', view: 'collection', id: batch.syncRunId }))}">查看上游采集运行记录</a>`
+    : '';
+  const stepsTokens = collect(step2Runs, 'tokens');
+  const incompleteStep = batch.incompleteTasks?.some(task =>
+    step2Runs.some(row => row.runId === task.runId)
+  );
+  const step2Status = step2Runs.some(item => activeRunStatus(item.status))
+    ? 'running'
+    : incompleteStep
+      ? 'partial'
+      : step2Runs.length && step2Runs.every(item => item.status === 'completed')
+        ? 'completed'
+        : active
+          ? 'pending'
+          : batch.status;
+  const step2Progress =
+    step2Status === 'running' && batch.totalCount != null
+      ? `进行中（${batch.doneCount ?? 0}/${batch.totalCount}）`
+      : null;
+  const starts = step2Runs.map(run => run.call?.start).filter(Number.isFinite);
+  const ends = step2Runs.map(run => run.call?.end).filter(Number.isFinite);
+  const span = batch.timeline?.parallelSpan;
+  const step2Duration = span
+    ? span.end - span.start
+    : starts.length && ends.length
+      ? Math.max(...ends) - Math.min(...starts)
+      : null;
+  const row = (run, sub = false) => {
+    const model = { model: run.model || run.call?.model, effort: run.effort || run.call?.effort };
+    const data = dat('key', run.key);
+    const canOpen = run.runId || run.call;
+    const canStop = sub && activeRunStatus(run.status) && run.runId;
+    const title =
+      run.kind === 'execute' && run.runId
+        ? `<a class="content-link rh-clip" href="${historyHref(batch.ontologyId, run.runId)}" title="${e(titleWithVersion(run))}" data-tip="${e(titleWithVersion(run))}">${e(run.title || '任务详情')}</a>`
+        : clip(run.title, titleWithVersion(run));
+    return `<tr class="${sub ? 'is-step-sub' : 'is-step-parent'}" ${dat('step', run.key)}><td><div class="rh-step-title">
+      <span class="badge ${run.kind === 'review' ? 'is-success' : run.kind === 'execute' ? 'is-primary' : ''}">${e(run.badge || '执行')}</span>
+      ${title}</div></td>
+      <td>${agentIdentity(batchAgent(state, batch, run), { usage: model, configure: !sub && !!agentDirectory(state.data).find(agent => agent.id === run.agentId) })}</td>
+      <td>${runStatus(run.kind === 'review' && run.status === 'running' ? 'reviewing' : run.status)}</td><td>${clip(asText(run.summary))}</td>
+      <td class="rh-number">${duration(run.durationMs)}</td><td class="rh-number">${wan(run.tokens)}</td>
+      <td class="rh-actions">${canOpen ? b('详情', 'history-batch-call', data + ' data-tab="info"', 'inline-action') : ''}
+        ${run.call ? b('会话记录', 'history-batch-call', data + ' data-tab="codex"', 'inline-action') : ''}
+        ${canStop ? b('停止', 'history-stop-lane', dat('id', batch.id) + ' ' + dat('run-id', run.runId), 'inline-action danger') : ''}</td></tr>`;
+  };
+  const step = `<tr class="is-step-parent"><td><div class="rh-step-title"><span class="badge">步骤 ${prep ? 2 : 1}</span>
+    ${b(`${count > 1 ? '并发执行与核验' : '知识提炼与审查'} <span aria-hidden="true">${options.expanded ? '▾' : '▸'}</span>`, 'history-steps-toggle', `aria-expanded="${options.expanded}"`, 'inline-action rh-step-toggle')}</div></td>
+    <td class="small muted">${step2Runs.length} 次 Agent 执行</td><td>${runStatus(step2Status, step2Progress)}</td>
+    <td>Agent 并发数：${e(count)}</td><td class="rh-number">${duration(step2Duration)}</td>
+    <td class="rh-number">${wan(stepsTokens.value)}</td><td class="rh-actions">${
+      step2Status === 'running'
+        ? b('停止全部', 'history-stop-batch', dat('id', batch.id), 'inline-action danger')
+        : '—'
+    }</td></tr>`;
+  const overview = [
+    [
+      '目标本体',
+      (state.data.ontologies || state.data.records || []).find(o => o.id === batch.ontologyId)
+        ?.name || batch.ontologyId,
+    ],
+    ['触发来源', batch.triggerLabel],
+    ['Agent 并发数', count],
+    ['发起时间', stamp(batch.createdAt)],
+    ['总耗时', duration(batch.durationMs)],
+    ['总 Token（万）', wan(batch.totalTokens)],
+  ];
+  const stop = active ? b('停止整批', 'history-stop-batch', dat('id', batch.id), 'danger') : '';
+  const batchSources = batch.sources || [];
+  const batchOutput = batch.items?.length
+    ? `<section class="rh-paper rh-batch-panel">${entries(
+        { items: batch.items, sources: batchSources },
+        state,
+        '逐条产出结果'
+      )}</section>`
+    : '';
+  return `<div class="workspace-body rh-batch-detail">${detailToolbar(syncLink, stop)}
+    <section class="rh-paper rh-batch-panel" aria-label="批次概览"><div class="rh-heading rh-panel-head">
+      <h2>${e(batch.title || '任务批次')}</h2>${runStatus(batch.status)}</div>
+      <dl class="rh-meta-strip">${overview.map(([label, value]) => `<div>${field(label, e(value ?? '未记录'))}</div>`).join('')}</dl>
+      ${batchSources.length ? `<details class="rh-sources"><summary>来源资料（${batchSources.length}） · ${e(batchSources[0].title)}</summary>${batchSources.map(s => '<p>' + sourceButton(s) + '</p>').join('')}</details>` : ''}
+      ${issueStrip(batch.issues)}${batch.issues?.length ? '' : partialOutcome(batch)}</section>
+    <section class="rh-paper rh-batch-panel"><div class="rh-panel-head"><h3>执行步骤</h3></div>
+      ${table(
+        ['步骤 / 任务', '执行 Agent', '动作状态', '处理摘要', '耗时', tokenHeading, '操作'],
+        (prep ? row(runs[0]) : '') +
+          step +
+          (options.expanded ? step2Runs.map(run => row(run, true)).join('') : '') +
+          (wrap ? row(runs.find(item => item.kind === 'wrap')) : '') +
+          (overviewRows || []).map((ov, idx) => row(ov, idx > 0)).join(''),
+        'rh-steps-table'
+      )}</section>
+    ${batchTimelineView(batch, options.fold)}${batchOutput}${unarchivedNotesView(batch.unarchivedNotes)}</div>`;
+}
+
+export function historyView(state, tools, extra) {
+  if (!state.id)
+    return state.runIndex === null && !state.batchIndex
+      ? '<p class="scope" role="status">正在读取执行记录…</p>'
+      : list(state, tools, extra);
+  if (state.batchDetail?.id === state.id) return batchDetail(state, state.batchDetail);
+  if (state.agentDetail?.id === state.id) return detail(state, state.agentDetail);
+  return (
+    '<div class="workspace-body"><div class="rh-back">' +
+    b('← 返回执行记录', 'history-back', '', 'inline-action') +
+    '</div><p class="scope" role="status">正在读取任务详情…</p></div>'
+  );
+}
+function messages(list, actor) {
+  return list.length
+    ? list
+        .map(
+          m =>
+            `<article class="notice-row"><strong>${e(m.type === 'message' ? actor : m.type === 'instruction' ? '用户' : '系统事件')}</strong>　<time>${stamp(m.createdAt)}</time><p class="prose">${e(m.text)}</p></article>`
+        )
+        .join('')
+    : '<p class="scope">这次调用没有保存会话正文。</p>';
+}
+function drawer(run, call, dialog, tab = 'summary') {
+  const targets = run.calls.filter(
+    c => c.round === call.round && (c.stage === 'review') === (call.stage === 'review')
+  );
+  const q = call.review,
+    review = call.stage === 'review';
+  const field = (key, value) => '<dt>' + key + '</dt><dd>' + e(value ?? '未记录') + '</dd>';
+  dialog.dataset.key = call.key;
+  dialog.innerHTML = `<div class="rh-drawer-head"><div>${role(call.actor, review)}<h2 id="rh-drawer-title">${roundLabel(call.round)} · ${review ? '审查记录' : '执行记录'}</h2></div>${b('关闭', 'history-close')}</div>
+    ${
+      targets.length > 1
+        ? selector(
+            'history-call-select',
+            targets.map((c, i) => [
+              c.key,
+              c.phase + ' · ' + (c.start != null ? stamp(c.start) : '调用 ' + (i + 1)),
+            ]),
+            call.key,
+            '本轮调用'
+          )
+        : ''
+    }
+    <div class="view-segments" role="tablist" aria-label="记录详情">${[
+      ['summary', '信息汇总'],
+      ['messages', '会话记录'],
+    ]
+      .map(([key, label]) =>
+        b(
+          label,
+          'history-drawer-tab',
+          dat('tab', key) +
+            ' id="history-tab-' +
+            key +
+            '" role="tab" aria-selected="' +
+            (tab === key) +
+            '" aria-controls="history-pane" tabindex="' +
+            (tab === key ? 0 : -1) +
+            '"',
+          'view-segment ' + (tab === key ? 'active' : '')
+        )
+      )
+      .join('')}</div>
+    <div id="history-pane" role="tabpanel" aria-labelledby="history-tab-${tab}">${
+      tab === 'messages'
+        ? messages(call.messages || [], call.actor)
+        : `
+    <dl class="rh-fields">${field('结果', review ? verdicts[q?.verdict] || '审查结论未记录' : outcomes[call.outcome] || '执行结果未单独记录')}${q?.summary ? field('审查意见', q.summary) : call.result ? field('执行结果', call.result) : ''}
+    ${(q?.findings || []).map(f => field('审查问题', f.description)).join('')}${field('执行模型', call.model)}${field('会话 ID', call.thread)}${call.thread ? '<dt></dt><dd>' + b('复制会话 ID', 'agent-copy-session', dat('id', call.thread), 'inline-action') + '</dd>' : ''}${field('开始时间', stamp(call.start))}${field('结束时间', stamp(call.end))}${field('模型用时', duration(call.duration))}${field('Token（万）', wan(call.tokens))}${field('输入（万）', wan(call.input))}${field('其中缓存命中（万）', wan(call.cached))}${field('输出（万）', wan(call.output))}</dl>`
+    }</div>`;
+}
+function batchArtifacts(row) {
+  const listText = item =>
+    typeof item === 'object' && item
+      ? [item.title || item.category || item.label, item.disposition, item.note || item.detail]
+          .filter(Boolean)
+          .join(' · ') || asText(item)
+      : asText(item);
+  const section = (title, content) =>
+    `<section class="rh-drawer-section"><h3>${title}</h3>${content}</section>`;
+  const listed = (title, items) =>
+    items?.length
+      ? section(title, `<ul>${items.map(item => `<li>${e(listText(item))}</li>`).join('')}</ul>`)
+      : '';
+  const diff = row.diffPreview;
+  return [
+    row.summary ? section('本步产物', `<p class="prose">${e(asText(row.summary))}</p>`) : '',
+    listed('未派发（跳过与暂缓）明细', row.decisions),
+    listed('汇总收口结果', row.summaryItems),
+    listed('上下文输入', row.contextItems),
+    diff
+      ? section(
+          '改动前后原文对照',
+          `<div class="rh-sides"><div><strong>旧版</strong><blockquote>${e(asText(diff.before) || '未记录')}</blockquote></div>
+      <div><strong>新版</strong><blockquote>${e(asText(diff.after) || '未记录')}</blockquote></div></div>`
+        )
+      : '',
+    row.records?.length
+      ? section(
+          '逐条处理结果',
+          table(
+            ['操作', '知识名称', '状态'],
+            row.records
+              .map(
+                record =>
+                  `<tr><td><span class="badge">${e(record.verb || verbs[record.kind] || '—')}</span></td>
+        <td>${e(record.name || record.title || '未命名')}${record.reason ? `<small>${e(record.reason)}</small>` : ''}</td>
+        <td>${e(states[record.state] || record.state || '未记录')}</td></tr>`
+              )
+              .join('')
+          )
+        )
+      : '',
+  ].join('');
+}
+
+function codexTurns(call) {
+  const names = {
+    prompt: '工作台唤起 Codex',
+    tool: '工具调用',
+    reply: 'Codex 回复',
+    instruction: '用户补充要求',
+    system: '系统事件',
+  };
+  const turns = call.turns?.length
+    ? call.turns
+    : (call.messages || []).map(message => ({
+        kind:
+          message.type === 'message'
+            ? 'reply'
+            : message.type === 'instruction'
+              ? 'instruction'
+              : 'system',
+        createdAt: message.createdAt,
+        body: message.text,
+      }));
+  return turns.length
+    ? `<div class="rh-codex-stream">${turns
+        .map(turn => {
+          const label = names[turn.kind] || '会话记录';
+          const time = turn.time || stamp(turn.createdAt, true);
+          const actor =
+            turn.actor && turn.actor !== label
+              ? `<span class="small muted">${e(turn.actor)}</span>`
+              : '';
+          const body = `<div class="rh-turn-body">${e(asText(turn.body) || turn.summary || '正文未记录')}</div>`;
+          return turn.kind === 'tool'
+            ? `<details class="rh-codex-turn is-tool"><summary><strong>${label}</strong>${actor}
+          <span>${e(turn.summary || '')}</span><time>${e(time)}</time></summary>${body}</details>`
+            : `<article class="rh-codex-turn ${turn.kind === 'prompt' ? 'is-prompt' : ''}"><header>
+          <strong>${label}</strong>${actor}<time>${e(time)}</time></header>${body}</article>`;
+        })
+        .join('')}</div>`
+    : '<p class="scope">这次调用没有保存会话正文。</p>';
+}
+
+export function batchRunDrawerView(row, agent, tab = 'info', call = row.call) {
+  const thread = call?.thread || call?.threadId;
+  const copy = thread
+    ? b('复制会话 ID', 'agent-copy-session', dat('id', thread), 'inline-action')
+    : '';
+  const tabs = [
+    ['info', '信息与结果'],
+    ['codex', 'Codex 会话记录'],
+  ]
+    .map(([key, label]) =>
+      b(
+        label,
+        'history-drawer-tab',
+        dat('tab', key) +
+          ` id="history-tab-${key}" role="tab" aria-selected="${tab === key}" aria-controls="history-pane" tabindex="${tab === key ? 0 : -1}"`,
+        'view-segment ' + (tab === key ? 'active' : '')
+      )
+    )
+    .join('');
+  const pair = [call?.model || row.model, call?.effort || row.effort]
+    .map(value => e(value || '未记录'))
+    .join(' · ');
+  const code = thread ? `<code>${e(thread)}</code>` : '未记录';
+  const facts = [
+    ['执行 Agent', agentIdentity(agent)],
+    ['任务版本', e(row.version || '未记录')],
+    ['实际模型与强度', pair],
+    ['Codex 会话 ID', code + ' ' + copy],
+    [
+      '起止时间 / 耗时',
+      call
+        ? `${stamp(call.start)} – ${stamp(call.end, true)} · ${duration(call.duration ?? call.durationMs ?? row.durationMs)}`
+        : '未记录',
+    ],
+    ['Token 细项（万）', e(tokenBreakdown(call || {}, row.tokens))],
+    ['调用结论', runStatus(call?.outcome || row.status)],
+  ];
+  return `<div class="rh-drawer-head"><h2 id="rh-drawer-title">${e(row.title || '执行详情')}</h2>${b('关闭', 'history-close')}</div>
+    <div class="view-segments" role="tablist" aria-label="执行详情">${tabs}</div>
+    <div id="history-pane" role="tabpanel" aria-labelledby="history-tab-${tab}">
+      ${
+        tab === 'codex'
+          ? call
+            ? `<div class="rh-codex-meta">${agentIdentity(agent)}<span>${pair}</span><span>会话 ID ${code}</span>${copy}</div>
+        ${codexTurns(call)}`
+            : '<p class="scope">该步骤尚未发起 Codex 会话。</p>'
+          : `<dl class="rh-fields">${facts.map(([key, value]) => field(key, value)).join('')}</dl>${batchArtifacts(row)}`
+      }
+    </div><footer class="rh-drawer-footer"><span class="small muted">单次 Agent 执行记录</span>${b('关闭', 'history-close', '', 'primary')}</footer>`;
+}
+
+function callForSegment(row, key) {
+  if (!key) return row?.call;
+  return (
+    row?.calls?.find(call => call.key === key || call.id === key) ||
+    (row?.call?.key === key || row?.call?.id === key ? row.call : null)
+  );
+}
+
+function issueDrawerView(issue, queue = []) {
+  const isSys = issue.type === 'system';
+  const isPub = issue.type === 'publish';
+  const pos = queue.findIndex(item => item.id === issue.id);
+  const prev = pos > 0 ? queue[pos - 1] : null;
+  const next = pos >= 0 && pos < queue.length - 1 ? queue[pos + 1] : null;
+  const nav =
+    queue.length > 1 && pos >= 0
+      ? `<div class="head-actions"><span class="small muted">第 ${pos + 1} / ${queue.length} 项</span>${
+          prev
+            ? b(
+                '上一项',
+                'history-issue',
+                dat('id', prev.id) + ' data-type="' + e(issue.type) + '"',
+                'inline-action'
+              )
+            : ''
+        }${
+          next
+            ? b(
+                '下一项',
+                'history-issue',
+                dat('id', next.id) + ' data-type="' + e(issue.type) + '"',
+                'inline-action'
+              )
+            : ''
+        }</div>`
+      : `<span class="small muted">${isSys ? '复制 ID 给 AI 排查' : isPub ? '审查通过后发布' : '确认后自动续跑发布'}</span>`;
+  if (isPub) {
+    const records = (issue.records || [])
+      .map(
+        rec =>
+          `<div class="notice-row"><strong>${e(rec.name || rec.id)}</strong>${rec.text ? `<p>${e(rec.text)}</p>` : ''}${rec.evidenceCount ? `<p class="small muted">${rec.evidenceCount} 处原文依据</p>` : ''}</div>`
+      )
+      .join('');
+    const subtitle = issue.automaticEnabled
+      ? '本批涉及受保护或人工维护内容，需你确认后发布'
+      : '已通过独立审查，确认后将写入正式知识库';
+    return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">确认发布 · ${e(issue.title || '待发布候选')}</h2><p class="small muted">${subtitle}</p></div>${b('关闭', 'history-close')}</div>
+      <div class="rh-issue-drawer-body">
+        ${issue.summary ? `<p>${e(issue.summary)}</p>` : ''}
+        ${issue.targetChanged ? '<p class="form-error">相关对象已有更新，请刷新核对后再发布。</p>' : ''}
+        <section class="rh-drawer-section"><h3>通过审查的条目（${issue.recordIds?.length || 0} / ${issue.totalCount || issue.recordIds?.length || 0}）</h3>${records || '<p class="muted">暂无条目预览</p>'}</section>
+        <p id="rh-issue-error" class="form-error" role="alert"></p>
+      </div>
+      <footer class="rh-drawer-footer">${nav}<div class="head-actions">${b(
+        '不采纳',
+        'history-publish-dismiss',
+        dat('id', issue.id),
+        'secondary'
+      )}${b(
+        next ? '确认发布并看下一批' : '确认发布',
+        'history-publish-accept',
+        dat('id', issue.id) + (issue.targetChanged ? ' disabled' : ''),
+        'primary'
+      )}</div></footer>`;
+  }
+  if (isSys) {
+    return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">${e(issue.title || '系统异常')}</h2><p class="small muted">系统异常无需手动重试，复制下方任务 ID 发给 AI 排查即可</p></div>${b('关闭', 'history-close')}</div>
+      <div class="rh-issue-drawer-body">
+        <dl class="rh-fields">
+          <div><dt>任务 ID</dt><dd><code class="rh-issue-id">${e(issue.runId || '—')}</code></dd></div>
+          ${issue.batchId ? `<div><dt>批次 ID</dt><dd><code class="rh-issue-id">${e(issue.batchId)}</code></dd></div>` : ''}
+          ${field('异常阶段', issue.phase || '任务暂停')}
+          ${field('异常说明', issue.summary)}
+          ${issue.maintenanceNote ? field('维护说明', issue.maintenanceNote) : ''}
+        </dl>
+        ${issue.lastSaveError ? `<details class="rh-drawer-section"><summary>系统错误详情</summary><p><code>${e(issue.lastSaveError)}</code></p></details>` : ''}
+        <section class="rh-drawer-section"><h3>发给 AI 的排查信息</h3><pre class="rh-issue-copybox">${e(formatSystemIssueForAi(issue))}</pre></section>
+      </div>
+      <footer class="rh-drawer-footer">${nav}<div class="head-actions">${b(
+        '忽略此提示',
+        'history-issue-dismiss',
+        dat('run-id', issue.runId),
+        'secondary'
+      )}${b('复制异常信息给 AI', 'history-issue-copy', dat('id', issue.id), 'primary')}</div></footer>`;
+  }
+  const refs = (issue.sources || [])
+    .map(
+      ref =>
+        `<div class="notice-row"><strong>${e(ref.sourceTitle || '引用资料')}</strong><p class="scope">${ref.imageId ? '所引图片' : ref.blockId ? '所引段落' : '已保存版本'}</p><blockquote>${e(ref.quote || '可点击下方查看原始位置。')}</blockquote>${b(
+          '查看原文',
+          'evidence',
+          dat('source', ref.sourceId) +
+            ' ' +
+            dat('snapshot', ref.snapshotId) +
+            ' ' +
+            dat('block', ref.blockId || '') +
+            ' ' +
+            dat('image', ref.imageId || ''),
+          'content-link'
+        )}</div>`
+    )
+    .join('');
+  const options = (issue.options || [])
+    .map(
+      (opt, idx) =>
+        `<label class="rh-option-card"><input type="radio" name="rh-issue-choice" value="${e(opt.label)}" ${idx === 0 ? 'checked' : ''}><span><strong>${e(opt.label)}</strong>${opt.description ? `<small>${e(opt.description)}</small>` : ''}</span></label>`
+    )
+    .join('');
+  return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">需业务确认</h2><p class="small muted">提交确认后将自动修订、复审并发布</p></div>${b('关闭', 'history-close')}</div>
+    <div class="rh-issue-drawer-body">
+      <div class="review-reading">${renderReadingMarkdown(issue.description)}</div>
+      ${refs ? `<section class="rh-drawer-section"><h3>原文依据</h3>${refs}</section>` : ''}
+      ${options ? `<section class="rh-drawer-section"><h3>快捷选项</h3><div class="rh-option-list">${options}</div></section>` : ''}
+      <label class="field"><span>${options ? '补充说明（可选）' : '业务答复'}</span><textarea id="rh-issue-answer" maxlength="4000" placeholder="${options ? '如需补充口径可填写，不填可直接按所选提交' : '请填写你的业务确认结论'}"></textarea></label>
+      <p id="rh-issue-error" class="form-error" role="alert"></p>
+    </div>
+    <footer class="rh-drawer-footer">${nav}<div class="head-actions">${b('取消', 'history-close', '', 'secondary')}${b(
+      next ? '提交并看下一项' : '提交并继续发布',
+      'history-issue-submit',
+      dat('id', issue.id) +
+        ' ' +
+        dat('version', issue.version) +
+        ' ' +
+        dat('ontology', issue.ontologyId || ''),
+      'primary'
+    )}</div></footer>`;
+}
+
+export function createHistoryController({ state, go, render, reload, control, root, api, toast }) {
+  let dialog = null,
+    opener = null,
+    batchPane = null,
+    searchTimer;
+  const tip = document.createElement('div');
+  tip.id = 'agent-history-tooltip';
+  tip.className = 'wb-hint-tip';
+  tip.setAttribute('role', 'tooltip');
+  tip.hidden = true;
+  document.body.append(tip);
+  const hideModel = mountTooltips(root, tip);
+  const hideSegment = mountBatchTimelineTooltip(root, segment => {
+    const batch = state.batchDetail;
+    const row = batchRows(batch).find(row => row.key === segment.runKey);
+    return {
+      row,
+      call: callForSegment(row, segment.callKey),
+      name: row && batchAgent(state, batch, row).name,
+    };
+  });
+  function close() {
+    clearTimeout(searchTimer);
+    hideModel();
+    hideSegment();
+    if (dialog?.open) dialog.close();
+    batchPane = null;
+  }
+  function current() {
+    return state.agentDetail?.history;
+  }
+  function localRender() {
+    const part = document.querySelector('#agent-panel-runs');
+    if (!part) return;
+    const focus = document.activeElement,
+      selection = focus?.selectionStart;
+    hideModel();
+    hideSegment();
+    render();
+    if (focus?.id) {
+      const next = document.getElementById(focus.id);
+      next?.focus({ preventScroll: true });
+      if (next?.type === 'search' && selection != null)
+        next.setSelectionRange(selection, selection);
+    }
+  }
+  document.addEventListener('input', event => {
+    if (event.target.id !== 'history-search' || event.isComposing) return;
+    const f = historyFilter(state.ontology);
+    f.text = event.target.value;
+    f.page = 0;
+    clearTimeout(searchTimer);
+    const ontology = state.ontology;
+    searchTimer = setTimeout(() => {
+      if (
+        state.view === 'agents' &&
+        state.agentTab === 'runs' &&
+        !state.id &&
+        state.ontology === ontology
+      )
+        reload();
+    }, 220);
+  });
+  document.addEventListener('change', event => {
+    const id = event.target.id;
+    if (id === 'history-call-select' && dialog?.open) {
+      const r = current();
+      drawer(
+        r,
+        r.calls.find(c => c.key === event.target.value),
+        dialog
+      );
+      dialog.querySelector('#history-call-select').focus();
+      return;
+    }
+    if (id === 'history-fold' && state.id) {
+      panel(state.id).fold = event.target.checked;
+      localRender();
+    }
+    if (['history-source', 'history-status'].includes(id)) {
+      const f = historyFilter(state.ontology);
+      f[id === 'history-source' ? 'source' : 'status'] = event.target.value;
+      f.page = 0;
+      clearTimeout(searchTimer);
+      reload();
+    }
+  });
+  document.addEventListener('keydown', event => {
+    const bar = event.target.closest?.('.rh-hit [role="button"], .rh-seg[role="button"]');
+    if (bar && ['Enter', ' '].includes(event.key)) {
+      event.preventDefault();
+      bar.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    }
+  });
+  async function handle(action, node) {
+    if (['agent-run', 'agent-batch'].includes(action) && !state.id && state.view === 'agents')
+      historyFilter(state.ontology).scroll = window.scrollY;
+    if (!action.startsWith('history-')) return false;
+    const r = current(),
+      d = node.dataset;
+    if (action === 'history-page') {
+      historyFilter(state.ontology).page += Number(d.step);
+      localRender();
+    }
+    if (action === 'history-back') {
+      const y = historyFilter(state.ontology).scroll;
+      go('agents', '', { agentTab: 'runs' });
+      window.scrollTo(0, y);
+    }
+    if (action === 'history-overview') go('guide', '', { subview: 'summary' });
+    if (action === 'history-round') {
+      panel(r.id).selected = Number(d.round);
+      const target = node.closest('tr');
+      for (const tr of target.parentElement.rows) {
+        const selected = tr === target;
+        tr.classList.toggle('selected', selected);
+        tr.querySelector('[aria-pressed]')?.setAttribute('aria-pressed', String(selected));
+      }
+      for (const lane of document.querySelectorAll('[data-lane]'))
+        lane.classList.toggle('selected', Number(lane.dataset.lane) === Number(d.round));
+    }
+    if (action === 'history-steps-toggle') {
+      const options = panel(state.id);
+      options.expanded = !options.expanded;
+      localRender();
+      root.querySelector('[data-action="history-steps-toggle"]')?.focus();
+    }
+    if (action === 'history-stop-batch' || action === 'history-stop-lane') {
+      node.disabled = true;
+      try {
+        await control({
+          id: d.id,
+          action: d.runId ? 'stop_lane' : 'stop',
+          ...(d.runId ? { runId: d.runId } : {}),
+        });
+      } finally {
+        node.disabled = false;
+      }
+    }
+    if (action === 'history-issue') {
+      const pool = [
+        ...(state.batchDetail?.issues || []),
+        ...(state.agentDetail?.issues || []),
+        ...(state.runIssues?.decisions || []),
+        ...(state.runIssues?.publishables || []),
+        ...(state.runIssues?.systems || []),
+      ];
+      const byId = new Map(pool.map(item => [item.id, item]));
+      const issue = byId.get(d.id);
+      if (!issue) return true;
+      const queue = [...byId.values()].filter(item => item.type === issue.type);
+      opener = node;
+      if (!dialog) {
+        dialog = document.createElement('dialog');
+        dialog.className = 'rh-drawer';
+        dialog.setAttribute('aria-labelledby', 'rh-drawer-title');
+        document.body.append(dialog);
+        dialog.addEventListener(
+          'close',
+          () => opener?.isConnected && opener.focus({ preventScroll: true })
+        );
+      }
+      batchPane = null;
+      dialog.classList.add('rh-batch-drawer');
+      dialog.innerHTML = issueDrawerView(issue, queue);
+      if (!dialog.open) dialog.showModal();
+      return true;
+    }
+    if (action === 'history-issue-submit' && dialog?.open && api) {
+      const choice = dialog.querySelector('input[name="rh-issue-choice"]:checked')?.value?.trim();
+      const note = dialog.querySelector('#rh-issue-answer')?.value?.trim() || '';
+      const answer = [choice, note].filter(Boolean).join('。');
+      const errBox = dialog.querySelector('#rh-issue-error');
+      if (!answer) {
+        if (errBox) errBox.textContent = '请选择一项或填写业务答复';
+        dialog.querySelector('#rh-issue-answer')?.focus();
+        return true;
+      }
+      node.disabled = true;
+      if (errBox) errBox.textContent = '';
+      try {
+        const result = await api('/api/agent/questions/answer', {
+          ontologyId: d.ontology || state.ontology,
+          id: d.id,
+          version: d.version,
+          answer,
+        });
+        const remaining = (state.runIssues?.decisions || []).filter(item => item.id !== d.id);
+        toast?.(`答复已保存，已安排 ${result.followups?.length || 1} 个任务继续处理。`);
+        await reload();
+        if (remaining.length) {
+          const next = (state.runIssues?.decisions || []).find(item => item.id === remaining[0].id);
+          if (next) {
+            dialog.innerHTML = issueDrawerView(next, state.runIssues?.decisions || []);
+            return true;
+          }
+        }
+        close();
+      } catch (err) {
+        if (errBox) errBox.textContent = err.message || '提交失败';
+      } finally {
+        node.disabled = false;
+      }
+      return true;
+    }
+    if (
+      (action === 'history-publish-accept' || action === 'history-publish-dismiss') &&
+      dialog?.open &&
+      api
+    ) {
+      const pool = [
+        ...(state.batchDetail?.issues || []),
+        ...(state.agentDetail?.issues || []),
+        ...(state.runIssues?.publishables || []),
+      ];
+      const issue = pool.find(item => item.id === d.id && item.type === 'publish');
+      if (!issue) return true;
+      const errBox = dialog.querySelector('#rh-issue-error');
+      node.disabled = true;
+      if (errBox) errBox.textContent = '';
+      try {
+        const expectedGeneration = state.data?.publication?.generation;
+        if (action === 'history-publish-accept') {
+          await api('/api/command', {
+            action: 'publishReviewed',
+            ontologyId: issue.ontologyId || state.ontology,
+            proposals: [
+              {
+                id: issue.proposalId,
+                expectedHash: issue.expectedHash,
+                recordIds: issue.recordIds,
+              },
+            ],
+            expectedGeneration,
+            operationId: crypto.randomUUID(),
+          });
+          toast?.(`已发布 ${issue.recordIds?.length || 1} 项到正式知识库`);
+        } else {
+          await api('/api/command', {
+            action: 'review',
+            proposalId: issue.proposalId,
+            expectedHash: issue.expectedHash,
+            decision: 'dismissed',
+            reason: '在执行记录中不采纳发布',
+            expectedGeneration,
+            operationId: crypto.randomUUID(),
+          });
+          toast?.('已保存不采纳的决定');
+        }
+        const remaining = (state.runIssues?.publishables || []).filter(item => item.id !== d.id);
+        await reload();
+        if (remaining.length) {
+          const next = (state.runIssues?.publishables || []).find(
+            item => item.id === remaining[0].id
+          );
+          if (next) {
+            dialog.innerHTML = issueDrawerView(next, state.runIssues?.publishables || []);
+            return true;
+          }
+        }
+        close();
+      } catch (err) {
+        if (errBox) errBox.textContent = err.message || '发布未完成';
+      } finally {
+        node.disabled = false;
+      }
+      return true;
+    }
+    if (action === 'history-issue-copy') {
+      const pool = [
+        ...(state.runIssues?.systems || []),
+        ...(state.batchDetail?.issues || []),
+        ...(state.runDetail?.issues || []),
+      ];
+      const issue = pool.find(item => item.id === d.id);
+      if (!issue) return true;
+      const text = formatSystemIssueForAi(issue);
+      try {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+        else {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.append(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        toast?.('已复制任务 ID 与异常说明，可直接发给 AI 排查');
+      } catch {
+        toast?.('复制失败，请手动选中抽屉中的排查信息复制');
+      }
+      return true;
+    }
+    if (action === 'history-issue-dismiss' && api) {
+      node.disabled = true;
+      try {
+        await api('/api/agent/control', { id: d.runId, action: 'dismiss-issue' });
+        toast?.('已忽略该异常提示');
+        await reload();
+        close();
+      } finally {
+        node.disabled = false;
+      }
+      return true;
+    }
+    if (action === 'history-call' || action === 'history-batch-call') {
+      const isBatch = action === 'history-batch-call';
+      const batch = state.batchDetail;
+      const row = isBatch
+        ? batchRows(batch).find(row => row.key === d.key)
+        : r?.calls.find(call => call.key === d.key);
+      if (!row) return true;
+      hideSegment();
+      opener = node;
+      if (!dialog) {
+        dialog = document.createElement('dialog');
+        dialog.className = 'rh-drawer';
+        dialog.setAttribute('aria-labelledby', 'rh-drawer-title');
+        document.body.append(dialog);
+        dialog.addEventListener('keydown', event => {
+          const tab = event.target.closest('[role="tab"]');
+          if (tab && ['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) {
+            event.preventDefault();
+            const tabs = [...dialog.querySelectorAll('[role="tab"]')];
+            const target =
+              event.key === 'Home'
+                ? tabs[0]
+                : event.key === 'End'
+                  ? tabs.at(-1)
+                  : tabs[
+                      (tabs.indexOf(tab) + (event.key === 'ArrowRight' ? 1 : tabs.length - 1)) %
+                        tabs.length
+                    ];
+            target?.click();
+          }
+          trapDialogFocus(dialog, event);
+        });
+        dialog.addEventListener(
+          'close',
+          () => opener?.isConnected && opener.focus({ preventScroll: true })
+        );
+      }
+      if (isBatch) {
+        const call = callForSegment(row, d.call) || row.call;
+        batchPane = { row, agent: batchAgent(state, batch, row), call };
+        dialog.classList.add('rh-batch-drawer');
+        dialog.innerHTML = batchRunDrawerView(row, batchPane.agent, d.tab || 'info', call);
+      } else {
+        batchPane = null;
+        dialog.classList.remove('rh-batch-drawer');
+        drawer(r, row, dialog);
+      }
+      if (!dialog.open) dialog.showModal();
+      dialog.querySelector('[data-action="history-close"]').focus();
+    }
+    if (action === 'history-close') close();
+    if (action === 'history-drawer-tab' && dialog?.open) {
+      if (batchPane)
+        dialog.innerHTML = batchRunDrawerView(
+          batchPane.row,
+          batchPane.agent,
+          d.tab,
+          batchPane.call
+        );
+      else
+        drawer(
+          r,
+          r.calls.find(c => c.key === dialog.dataset.key),
+          dialog,
+          d.tab
+        );
+      dialog.querySelector('[aria-selected="true"]').focus();
+    }
+    return true;
+  }
+  return { handle, close };
+}

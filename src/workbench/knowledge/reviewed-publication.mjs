@@ -1,0 +1,275 @@
+import { directoryPolicyVersion } from '../../people/organization-scope.mjs';
+import { AppError } from '../../shared/storage-utils.mjs';
+import { TASK_CONTRACTS } from '../agents/agent-contracts.mjs';
+import { reviewedOverviewBaseline } from '../agents/agent-review-flow.mjs';
+
+import { overviewRunId } from './published-topic-catalog.mjs';
+import { priorTopics } from './overview-topics.mjs';
+
+const overviewInstruction =
+  '先总览后分项，客观说明已收录的业务事项、适用范围及查证去向。分页 read_overview_knowledge(view=full)，用 save_overview_topics 分批登记每条知识所属事项。用 submit_overview 提交精简正文和少量知识引用。';
+
+export function changedOverviewIds(store, ontologyId, since, through, overview) {
+  const records = new Map(store.snapshot.records.map(r => [r.id, r]));
+  const cited = new Set([
+    ...Object.keys(overview?.overviewMeta?.basis?.records || {}),
+    ...[
+      ...(overview?.overviewQuestions || []),
+      ...priorTopics(store.db, overviewRunId(overview)),
+    ].flatMap(g => g.claimIds),
+  ]);
+  return store.db
+    .prepare(
+      'SELECT DISTINCT record_id AS id FROM audit WHERE generation>? AND generation<=? ORDER BY record_id'
+    )
+    .all(since, through)
+    .map(r => r.id)
+    .filter(
+      id =>
+        cited.has(id) ||
+        (records.get(id)?.kind === 'claim' && records.get(id).ontologyId === ontologyId)
+    );
+}
+
+export class ReviewedPublication {
+  constructor(store, agent) {
+    this.store = store;
+    this.agent = agent;
+    this.last = new Map();
+  }
+  overviewInstruction(ontologyId, policy) {
+    const prior = this.store.snapshot.records.find(r => r.id === ontologyId);
+    if (!prior?.overview || !policy.covered) return overviewInstruction;
+    const changed = changedOverviewIds(this.store, ontologyId, policy.covered, policy.dirty, prior);
+    const read =
+      changed.length && changed.length <= 32
+        ? '用 read_published_brief 的 claimIds 分批查看这些变化 ' + JSON.stringify(changed)
+        : '用 read_published_brief(changesOnly=true) 按 nextOffset 读完本轮变更；不可用条目只返回编号';
+    if (
+      overviewRunId(prior) &&
+      !prior.overviewMeta?.humanModified &&
+      !reviewedOverviewBaseline(this.store.db, prior, TASK_CONTRACTS.overview.version)
+    )
+      return (
+        overviewInstruction +
+        ' 原综述尚未按本版读者查证要求验收。' +
+        read +
+        '。据此更新知识，同时逐分项核对整篇原稿的业务范围、关键差异和读者查法，保留已核实内容。'
+      );
+    return (
+      '根据知识变化更新现有综述。先读完整原综述。' +
+      read +
+      '。只调整受影响的业务范围、关键差异和知识引用。用 read_overview_knowledge(view=full,changesOnly=true) 核对新增和变化的知识，并用 save_overview_topics 登记事项。仅新增已有事项的日常明细时，沿用原正文并提交同文候选供独立核对。撤回或失效时复核相关叙述和引用。'
+    );
+  }
+  sync(ontologyId) {
+    const { store, agent } = this;
+    const policy = store.publicationPolicy(ontologyId);
+    if ((!policy?.enabled && !policy?.overviewEnabled) || store.sourceRemovalBusy) return;
+    const changes = store.db
+      .prepare(
+        "SELECT count(*) AS n,max(updated_at) AS changed FROM proposals WHERE ontology=? AND state='pending'"
+      )
+      .get(ontologyId);
+    const runs = store.db
+      .prepare(
+        "SELECT count(*) AS n,max(updated_at) AS changed FROM agent_runs WHERE ontology=? AND status IN ('partial','completed','stopped','interrupted','failed')"
+      )
+      .get(ontologyId);
+    const signature = JSON.stringify([
+      store.publication().generation,
+      changes,
+      runs,
+      policy.epoch,
+      policy.dirty,
+      policy.scheduled,
+      store.data.state?.manifest?.cursor,
+      agent.repo.definition().version,
+    ]);
+    let error = policy.error;
+    if (this.last.get(ontologyId) !== signature) {
+      this.last.set(ontologyId, signature);
+      error = null;
+      const publish = choices => {
+        if (!choices.length) return;
+        try {
+          store.autoPublishReviewed(ontologyId, choices);
+        } catch (e) {
+          if (choices.length === 1) {
+            error = e.message;
+            return;
+          }
+          const cut = Math.ceil(choices.length / 2);
+          publish(choices.slice(0, cut));
+          publish(choices.slice(cut));
+        }
+      };
+      const rechecks = [];
+      const plan = store.automaticPublicationPlan(ontologyId, id => rechecks.push(id));
+      for (let i = 0; i < plan.length; i += 500) publish(plan.slice(i, i + 500));
+      for (const id of rechecks) {
+        const run = agent.repo.getRun(id);
+        if (!agent.repo.definition().enabled || run.directoryRecheck === directoryPolicyVersion)
+          continue;
+        agent.repo.updateRun(id, {
+          status: 'queued',
+          reviewReady: true,
+          directoryRecheck: directoryPolicyVersion,
+          attempt: run.attempt + 1,
+          queuedAt: new Date().toISOString(),
+          phase: '按新的分工规则复审原候选',
+        });
+        agent.repo.log(id, 'review', '沿用原任务的候选与资料，重新核对业务知识和名册的分工范围。');
+        queueMicrotask(() => agent.pump());
+      }
+    }
+    if (error !== policy.error)
+      store.db
+        .prepare('UPDATE reviewed_publication SET error=? WHERE ontology=?')
+        .run(error, ontologyId);
+    const next = store.publicationPolicy(ontologyId);
+    if (!next.overviewEnabled || store.overviewAwaitingConfirmation(ontologyId)) return;
+    if (next.covered && next.overview_run && next.covered < next.scheduled) {
+      const noChange = store.db
+        .prepare(
+          `SELECT 1 FROM agent_runs WHERE id=? AND status IN ('completed','partial')
+        AND json_extract(payload,'$.qualityReview.verdict')='not_applicable' AND json_extract(payload,'$.contract.version')>=3
+        AND json_array_length(payload,'$.changes')=0 AND json_array_length(payload,'$.gaps')=0`
+        )
+        .get(next.overview_run);
+      if (noChange) {
+        store.db
+          .prepare('UPDATE reviewed_publication SET covered=scheduled WHERE ontology=?')
+          .run(ontologyId);
+        next.covered = next.scheduled;
+      }
+    }
+    if (next.overview_run && next.dirty === next.scheduled && agent.repo.definition().enabled) {
+      const interrupted = store.db
+        .prepare(
+          "SELECT status,json_extract(payload,'$.publicationRecovery') recovered FROM agent_runs WHERE id=?"
+        )
+        .get(next.overview_run);
+      if (interrupted?.status === 'interrupted' && !interrupted.recovered) {
+        const run = agent.repo.getRun(next.overview_run);
+        if (run.trigger === 'publication' && !run.revokedMaterial && !run.archivedAt) {
+          agent.repo.updateRun(run.id, {
+            status: 'queued',
+            publicationRecovery: true,
+            queuedAt: new Date().toISOString(),
+            phase: '恢复未完成的综述任务',
+          });
+          queueMicrotask(() => agent.pump());
+        }
+      }
+    }
+    if (next.dirty > next.scheduled && agent.repo.definition().enabled) {
+      // Briefly coalesce decisions already in flight with the new edition.
+      const decision = store.db
+        .prepare(
+          "SELECT 1 FROM agent_runs WHERE ontology=? AND status IN ('queued','reading','running') AND json_extract(payload,'$.decisionParent') IS NOT NULL AND updated_at>? AND created_at>? LIMIT 1"
+        )
+        .get(
+          ontologyId,
+          new Date(Date.now() - 10 * 60000).toISOString(),
+          new Date(Date.now() - 30 * 60000).toISOString()
+        );
+      if (decision) return;
+      const previous = next.overview_run && agent.repo.getRun(next.overview_run);
+      if (!previous || !['queued', 'reading', 'running'].includes(previous.status)) {
+        const run = agent.create(
+          {
+            ontologyId,
+            taskType: 'overview',
+            sourceIds: [],
+            refresh: false,
+            instruction: this.overviewInstruction(ontologyId, next),
+          },
+          {
+            trigger: 'publication',
+            requestKey: 'published-overview-' + ontologyId + '-' + next.epoch + '-' + next.dirty,
+            publishedGeneration: next.dirty,
+            overviewSince: next.covered,
+          }
+        );
+        store.db
+          .prepare('UPDATE reviewed_publication SET scheduled=?,overview_run=? WHERE ontology=?')
+          .run(next.dirty, run.id, ontologyId);
+      }
+    }
+  }
+  triggerOverview(ontologyId, { batchId = null } = {}) {
+    const { store, agent } = this;
+    const next = store.publicationPolicy(ontologyId);
+    if (!next || store.overviewAwaitingConfirmation(ontologyId) || !agent.repo.definition().enabled)
+      return null;
+    if (next.dirty <= next.covered) return null;
+    const previous = next.overview_run && agent.repo.getRun(next.overview_run);
+    if (previous && ['queued', 'reading', 'running'].includes(previous.status)) return previous.id;
+    const run = agent.create(
+      {
+        ontologyId,
+        taskType: 'overview',
+        sourceIds: [],
+        refresh: false,
+        instruction: this.overviewInstruction(ontologyId, next),
+      },
+      {
+        trigger: 'publication',
+        requestKey:
+          'published-overview-' +
+          ontologyId +
+          '-' +
+          next.epoch +
+          '-' +
+          next.dirty +
+          (batchId ? '-' + batchId.slice(0, 8) : ''),
+        publishedGeneration: next.dirty,
+        overviewSince: next.covered,
+        ...(batchId && { overviewBatchId: batchId }),
+      }
+    );
+    store.db
+      .prepare('UPDATE reviewed_publication SET scheduled=?,overview_run=? WHERE ontology=?')
+      .run(next.dirty, run.id, ontologyId);
+    queueMicrotask(() => agent.pump());
+    return run.id;
+  }
+  tick() {
+    for (const { ontology } of this.store.db
+      .prepare('SELECT ontology FROM reviewed_publication WHERE enabled=1 OR overview_enabled=1')
+      .all()) {
+      try {
+        this.sync(ontology);
+      } catch (error) {
+        this.store.db
+          .prepare('UPDATE reviewed_publication SET error=? WHERE ontology=?')
+          .run(error.message, ontology);
+      }
+    }
+  }
+  configure(ontologyId, enabled, generation, overviewEnabled) {
+    if (this.store.publication().generation !== generation)
+      throw new AppError('工作台已更新，请刷新后再设置', 409);
+    const policy = this.store.setPublicationPolicy(ontologyId, enabled, overviewEnabled);
+    if (enabled) {
+      const parents = this.store.db
+        .prepare(
+          "SELECT id,json_extract(payload,'$.reviewDecisions') decisions FROM agent_runs WHERE ontology=? AND status='partial' AND json_array_length(payload,'$.reviewDecisions')>0 AND coalesce(json_extract(payload,'$.archivedAt'),'')='' AND coalesce(json_extract(payload,'$.revokedMaterial'),0)=0"
+        )
+        .all(ontologyId);
+      for (const parent of parents)
+        for (const decision of JSON.parse(parent.decisions)) {
+          try {
+            this.agent.reviewDecision(parent.id, decision.key);
+          } catch (error) {
+            this.agent.repo.log(parent.id, 'decision-review-held', error.message, {
+              key: decision.key,
+            });
+          }
+        }
+    }
+    this.last.delete(ontologyId);
+    return policy;
+  }
+}

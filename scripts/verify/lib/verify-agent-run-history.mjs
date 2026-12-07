@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+
+export async function verifyAgentRunHistory(browser, base, runId) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
+  const errors = [],
+    requests = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('request', request => {
+    const { pathname } = new URL(request.url());
+    if (pathname.startsWith('/api/')) requests.push(pathname);
+  });
+  const row = page.locator('tr[data-action="agent-run"][data-id="' + runId + '"] button').first();
+  const back = page.getByRole('button', { name: '返回执行记录', exact: false });
+  const path = '/#module=agents&view=agents&agentTab=runs&ontology=ops';
+  async function assertTokenAlignment(edge) {
+    const header = page.getByRole('columnheader', { name: 'Token（万）', exact: true });
+    const { headerEdge, valueEdges } = await header.evaluate((cell, edge) => {
+      const textEdge = element => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        return range.getBoundingClientRect()[edge];
+      };
+      const rows = cell.closest('table').tBodies[0].rows;
+      return {
+        headerEdge: textEdge(cell),
+        valueEdges: Array.from(rows, row => textEdge(row.cells[cell.cellIndex])),
+      };
+    }, edge);
+    const side = edge === 'left' ? '左' : '右';
+    assert.ok(
+      valueEdges.length && valueEdges.every(value => Math.abs(value - headerEdge) < 1),
+      `Token 表头与数值沿${side}边缘对齐`
+    );
+  }
+  try {
+    await page.goto(base + path);
+    await row.waitFor();
+    await assertTokenAlignment('right');
+    assert.ok(!requests.includes('/api/bootstrap'), '进入执行记录只读任务所需的数据');
+    requests.length = 0;
+    await row.click();
+    const bars = page.locator('.rh-track .rh-hit rect');
+    await bars.first().waitFor();
+    await assertTokenAlignment('left');
+    assert.deepEqual(requests, ['/api/agent/run'], '从列表进入详情只取该任务');
+    async function positions() {
+      return bars.evaluateAll(nodes =>
+        nodes.map(node => {
+          const track = node.closest('.rh-track').getBoundingClientRect(),
+            bar = node.getBoundingClientRect();
+          return {
+            start: (bar.left - track.left) / track.width,
+            width: bar.width / track.width,
+            clickable:
+              document.elementFromPoint(bar.left + bar.width / 2, bar.top + bar.height / 2) ===
+              node,
+          };
+        })
+      );
+    }
+    const box = page.locator('#history-fold'),
+      check = await box.boundingBox();
+    assert.equal(check.width, 16);
+    assert.equal(check.height, 16);
+    const textLines = await box.evaluate(el => {
+      const range = document.createRange();
+      range.selectNodeContents(el.parentNode.lastChild);
+      return range.getClientRects().length;
+    });
+    assert.equal(textLines, 1, '等待时间标签保持一行');
+    await bars.first().scrollIntoViewIfNeeded();
+    const [execution, review] = await positions();
+    assert.ok(execution.clickable && review.clickable);
+    assert.ok(
+      Math.abs(execution.width - 0.5) < 0.003 &&
+        Math.abs(review.start - 0.75) < 0.003 &&
+        Math.abs(review.width - 0.25) < 0.003,
+      '时间条及点击范围应按真实时长占满轨道'
+    );
+    await bars.nth(1).focus();
+    await page.keyboard.press('Enter');
+    const dialog = page.locator('.rh-drawer[open]');
+    await dialog.getByRole('heading', { name: '第 1 轮 · 审查记录' }).waitFor();
+    await dialog.getByRole('tab', { name: '会话记录' }).click();
+    await page.keyboard.press('Escape');
+    await box.check();
+    const folded = await positions();
+    assert.ok(
+      Math.abs(folded[0].width - 2 / 3) < 0.003 && Math.abs(folded[1].start - 2 / 3) < 0.003
+    );
+    await back.click();
+    await row.waitFor();
+    const entered = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    await page.route(
+      '**/api/agent/run?*',
+      async route => {
+        entered.resolve();
+        await release.promise;
+        await route.continue();
+      },
+      { times: 1 }
+    );
+    const finished = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/agent/run'
+    );
+    await row.click();
+    await entered.promise;
+    try {
+      await back.click();
+      await row.waitFor();
+    } finally {
+      release.resolve();
+    }
+    await (await finished).finished();
+    await page.evaluate(
+      () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    );
+    assert.ok(await row.isVisible(), '离开详情后，迟到的答复不能重新打开它');
+    requests.length = 0;
+    await page.getByRole('tab', { name: 'Agent 清单' }).click();
+    await page.getByRole('button', { name: '发起任务' }).click();
+    await page.locator('#agent-task-dialog[open]').waitFor();
+    assert.ok(
+      !requests.includes('/api/bootstrap'),
+      '从记录查看 Agent 清单和任务入口无需加载整座本体'
+    );
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+}

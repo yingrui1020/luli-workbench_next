@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/swift "$(dirname "$0")/ocr.swift" "$@"
