@@ -142,22 +142,7 @@ async function reconcileMaterials() {
   if (sources.syncing || store.sourceRemovalBusy) return;
   sources.syncing = true;
   try {
-    const manifest = await sources.synchronize();
-    if (
-      archiveConfig?.ontologyId &&
-      store.snapshot.records.some(
-        record =>
-          record.kind === 'ontology' &&
-          record.id === archiveConfig.ontologyId &&
-          record.constructionMode !== 'manual'
-      )
-    ) {
-      for (const source of manifest?.sources || [])
-        if (source.collection?.collectorId === archiveConfig.collectorId)
-          store.linkSource(archiveConfig.ontologyId, source.id, {
-            archiveOnly: archiveConfig.analyze !== true,
-          });
-    }
+    await sources.synchronize();
     await followProjects();
   } catch (error) {
     sources.lastError = error.message;
