@@ -35,9 +35,11 @@ flowchart LR
 - **Python `>= 3.10`**（用于本地文档、群聊、会议采集与解析脚本）
 - 可选：[`lark-cli`](https://github.com/larksuite/cli)（用于本地飞书／Lark 资料采集）、Codex CLI（用于本体知识提炼与独立审查 Agent）
 
-### 2. 安装依赖
+### 2. 获取代码并安装依赖
 
 ```bash
+git clone https://github.com/yingrui1020/luli-workbench_next.git
+cd luli-workbench_next
 npm ci
 ```
 

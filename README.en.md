@@ -35,9 +35,11 @@ flowchart LR
 - **Python `>= 3.10`** (for local document/chat/meeting collectors)
 - Optional: [`lark-cli`](https://github.com/larksuite/cli) for local Feishu/Lark collection; Codex CLI for Agent extraction & independent review.
 
-### 2. Install Dependencies
+### 2. Clone the Repository and Install Dependencies
 
 ```bash
+git clone https://github.com/yingrui1020/luli-workbench_next.git
+cd luli-workbench_next
 npm ci
 ```
 

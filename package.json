@@ -3,13 +3,13 @@
   "version": "0.5.0",
   "description": "Local-first, AI-native workbench for verifiable knowledge ontologies, immutable material archiving, people/organization rosters, and goal-based project tracking.",
   "license": "MIT",
-  "homepage": "https://github.com/yingrui881020/luli-workbench_next#readme",
+  "homepage": "https://github.com/yingrui1020/luli-workbench_next#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/yingrui881020/luli-workbench_next.git"
+    "url": "https://github.com/yingrui1020/luli-workbench_next.git"
   },
   "bugs": {
-    "url": "https://github.com/yingrui881020/luli-workbench_next/issues"
+    "url": "https://github.com/yingrui1020/luli-workbench_next/issues"
   },
   "keywords": [
     "ai-native",
