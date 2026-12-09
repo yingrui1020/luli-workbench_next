@@ -16,6 +16,7 @@ import { ProjectAgent } from './src/workbench/projects/project-agent.mjs';
 import { OrganizationRosterAgent } from './src/people/organization-roster-agent.mjs';
 import { MaterialOrganizerAgent } from './src/materials/organization/material-organizer-agent.mjs';
 import { AgentModelService } from './src/workbench/agents/agent-model-service.mjs';
+import { configureCodexProviders } from './src/clients/codex-client.mjs';
 import http from 'node:http';
 import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -57,8 +58,13 @@ import { ontologySourceContent } from './src/workbench/knowledge/ontology-source
 
 const here = dirname(fileURLToPath(import.meta.url));
 const configFile = resolve(process.env.LULI_CONFIG_FILE || join(here, 'local.config.json'));
+const configRoot = dirname(configFile);
 const local = existsSync(configFile) ? JSON.parse(readFileSync(configFile, 'utf8')) : {};
 applyLarkConfig(local);
+const isolatedDataRoot = Boolean(process.env.LULI_DATA_ROOT && !process.env.LULI_CONFIG_FILE);
+if (!isolatedDataRoot && Array.isArray(local.modelProviders)) {
+  configureCodexProviders(local.modelProviders, { baseDir: configRoot });
+}
 const root = dataDirectory(process.env.LULI_DATA_ROOT || local.dataRoot, here);
 const materialConsumption =
   process.env.LULI_MATERIAL_CONSUMPTION_DISABLED !== undefined

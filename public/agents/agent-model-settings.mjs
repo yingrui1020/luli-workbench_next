@@ -51,6 +51,27 @@ const options = (values, current) =>
         `<option value="${e(value)}" ${value === current ? 'selected' : ''}>${e(value)}</option>`
     )
     .join('');
+const modelOptionLabel = item => (item?.name && item.name !== item.id ? item.name : item.id);
+function modelSelectOptions(models = [], current = '') {
+  const list = Array.isArray(models) ? models : [];
+  const groups = new Map();
+  for (const item of list) {
+    const group = item?.providerLabel || '';
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(item);
+  }
+  const renderItem = item =>
+    `<option value="${e(item.id)}" ${item.id === current ? 'selected' : ''}>${e(modelOptionLabel(item))}</option>`;
+  if (groups.size > 1) {
+    return [...groups.entries()]
+      .map(
+        ([label, items]) =>
+          `<optgroup label="${e(label || '默认来源')}">${items.map(renderItem).join('')}</optgroup>`
+      )
+      .join('');
+  }
+  return list.map(renderItem).join('');
+}
 export const pairSupported = (catalog, value) =>
   !!catalog?.models?.some(
     model => model.id === value?.model && model.efforts.includes(value?.effort)
@@ -62,7 +83,7 @@ export function modelFields(role, value, catalog, { override = false, disabled =
   const unavailable = !model
     ? `<option value="${e(value.model)}" selected>${e(value.model)}（${catalog ? '当前不可用' : '尚未验证'}）</option>`
     : '';
-  return `<div class="agent-model-fields"><label class="field"><span>模型</span><select id="${prefix}-${role}-model" aria-label="${label}模型" data-model-role="${role}" data-model-field="model" ${disabled ? 'disabled' : ''}>${unavailable}${options(catalog?.models?.map(item => item.id) || [], value.model)}</select></label><label class="field"><span>推理强度</span><select id="${prefix}-${role}-effort" aria-label="${label}推理强度" data-model-role="${role}" data-model-field="effort" ${disabled ? 'disabled' : ''}>${!model?.efforts.includes(value.effort) ? `<option value="${e(value.effort)}" selected>${value.effort ? e(value.effort) + '（尚未验证或不支持）' : '请选择'}</option>` : ''}${options(model?.efforts || [], value.effort)}</select>${!value.effort ? '<small class="form-error">该模型不支持原推理强度，请重新选择。</small>' : ''}</label></div>`;
+  return `<div class="agent-model-fields"><label class="field"><span>模型</span><select id="${prefix}-${role}-model" aria-label="${label}模型" data-model-role="${role}" data-model-field="model" ${disabled ? 'disabled' : ''}>${unavailable}${modelSelectOptions(catalog?.models || [], value.model)}</select></label><label class="field"><span>推理强度</span><select id="${prefix}-${role}-effort" aria-label="${label}推理强度" data-model-role="${role}" data-model-field="effort" ${disabled ? 'disabled' : ''}>${!model?.efforts.includes(value.effort) ? `<option value="${e(value.effort)}" selected>${value.effort ? e(value.effort) + '（尚未验证或不支持）' : '请选择'}</option>` : ''}${options(model?.efforts || [], value.effort)}</select>${!value.effort ? '<small class="form-error">该模型不支持原推理强度，请重新选择。</small>' : ''}</label></div>`;
 }
 function effectiveTable(snapshot) {
   const rows = (snapshot.agents || [])
@@ -81,14 +102,25 @@ export function modelSettingsView(state) {
     !!draft &&
     (!snapshot || JSON.stringify(draft.values) !== JSON.stringify(pairs(snapshot.defaults)));
   const valid = draft && Object.values(draft.values).every(value => pairSupported(catalog, value));
+  const okProviders = (catalog?.providers || []).filter(item => item.status === 'ok');
+  const sourceHeadline =
+    okProviders.length > 1
+      ? `已接入来源：${okProviders.map(item => item.label).join('、')}`
+      : okProviders.length === 1 && okProviders[0].id !== 'chatgpt'
+        ? `当前来源：${okProviders[0].label}`
+        : 'Codex · ChatGPT 订阅';
+  const warningLine = catalog?.warnings?.length
+    ? `<p class="small muted" role="status">部分模型来源暂不可用：${e(catalog.warnings.join('；'))}</p>`
+    : '';
   return `<header class="modal-head"><h2 id="agent-model-dialog-title">默认模型设置</h2><div class="head-actions">${b(icon('close'), 'agent-model-close', `aria-label="关闭模型设置" ${busy ? 'disabled' : ''}`, 'icon-only')}</div></header><div class="modal-body">
     <p class="agent-settings-intro">这里设置新任务的执行与审查默认模型。</p>
     ${error ? `<p class="form-error" role="alert">${e(error)} ${b('放弃草稿并重新读取', 'agent-model-reload', '', 'inline-action')}</p>` : ''}
     ${catalogError ? `<p class="form-error" role="alert">${e(catalogError)}；已保存的配置仍保留。${b('重试获取模型', 'agent-model-catalog', '', 'inline-action')}</p>` : ''}
+    ${warningLine}
     ${
       !snapshot || !draft
         ? `<p role="status">${loading ? '正在读取模型配置…' : '尚未获取模型配置'}</p>`
-        : `<section aria-labelledby="agent-default-title"><div class="agent-model-panel-head"><div><h3 id="agent-default-title">统一默认模型</h3><p class="small muted">Codex · ChatGPT 订阅 · 默认配置第 ${e(snapshot.defaults?.version ?? '—')} 版</p></div>${b(`${icon('refresh')}刷新模型列表`, 'agent-model-catalog', loading || busy ? 'disabled' : '', 'inline-action')}</div><div class="agent-default-rows">${Object.entries(
+        : `<section aria-labelledby="agent-default-title"><div class="agent-model-panel-head"><div><h3 id="agent-default-title">统一默认模型</h3><p class="small muted">${e(sourceHeadline)} · 默认配置第 ${e(snapshot.defaults?.version ?? '—')} 版</p></div>${b(`${icon('refresh')}刷新模型列表`, 'agent-model-catalog', loading || busy ? 'disabled' : '', 'inline-action')}</div><div class="agent-default-rows">${Object.entries(
             modelRoles
           )
             .map(
@@ -371,25 +403,21 @@ export function agentModelInputs(
     (inherited ? defaults?.[mode === 'default_review' ? 'review' : 'execute'] : null) || custom;
   const models = catalog?.models || [];
   const selected = models.find(model => model.id === value.model);
-  const modelOptions = [
-    ...new Set([value.model, ...models.map(model => model.id)].filter(Boolean)),
-  ];
+  const missingCurrent =
+    value.model && !selected
+      ? `<option value="${e(value.model)}" selected>${e(value.model)}</option>`
+      : '';
   const effortOptions = [...new Set([value.effort, ...(selected?.efforts || [])].filter(Boolean))];
   const showEffortHint = !inherited && (!value.effort || effortCleared);
-  const fieldsHtml = [
-    ['模型', 'model', modelOptions],
-    ['推理强度', 'effort', effortOptions],
-  ]
-    .map(
-      ([label, key, items]) =>
-        `<label class="field"><span>${label}</span><select name="${key}" ${inherited ? 'disabled' : 'required'}>
-        ${value[key] ? '' : '<option value="">请选择</option>'}${options(items, value[key])}</select>${key === 'effort' && showEffortHint ? '<small class="form-error" role="status">该模型不支持原推理强度，请重新选择。</small>' : ''}</label>`
-    )
-    .join('');
+  const modelFieldHtml = `<label class="field"><span>模型</span><select name="model" ${inherited ? 'disabled' : 'required'}>${value.model ? '' : '<option value="">请选择</option>'}${missingCurrent}${modelSelectOptions(models, value.model)}</select></label>`;
+  const effortFieldHtml = `<label class="field"><span>推理强度</span><select name="effort" ${inherited ? 'disabled' : 'required'}>${value.effort ? '' : '<option value="">请选择</option>'}${options(effortOptions, value.effort)}</select>${showEffortHint ? '<small class="form-error" role="status">该模型不支持原推理强度，请重新选择。</small>' : ''}</label>`;
   const catalogNotice = catalogError
     ? `<p class="form-error" role="alert">${e(catalogError)}；已保存的模型配置仍保留。${b('重试获取模型目录', 'agent-config-reload-catalog', '', 'inline-action')}</p>`
     : '';
-  return fieldsHtml + catalogNotice;
+  const warningNotice = catalog?.warnings?.length
+    ? `<p class="small muted" role="status">部分模型来源暂不可用：${e(catalog.warnings.join('；'))}</p>`
+    : '';
+  return modelFieldHtml + effortFieldHtml + catalogNotice + warningNotice;
 }
 
 export function agentConfigView(

@@ -1,21 +1,155 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
+import { homedir } from 'node:os';
+import { resolve } from 'node:path';
+
+const STANDARD_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+export const DEFAULT_CODEX_PROVIDER = Object.freeze({
+  id: 'chatgpt',
+  label: 'ChatGPT 订阅',
+  authMode: 'chatgpt',
+  modelProvider: 'openai',
+  forcedLoginMethod: 'chatgpt',
+  codexHome: null,
+  modelPrefix: '',
+  defaultEfforts: null,
+  enabled: true,
+});
+
+let extraProviders = [];
+const knownProviderModels = new Map();
+
+function expandHomePath(rawPath, baseDir = process.cwd()) {
+  const text = String(rawPath || '').trim();
+  if (!text) return null;
+  if (text === '~') return homedir();
+  if (text.startsWith('~/')) return resolve(homedir(), text.slice(2));
+  return resolve(baseDir, text);
+}
+
+function normalizeProvider(entry, baseDir) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  if (entry.enabled === false) return null;
+  const id = String(entry.id || '').trim();
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(id) || id.toLowerCase() === 'chatgpt') return null;
+  const codexHome = expandHomePath(entry.codexHome, baseDir);
+  if (!codexHome) return null;
+  const authMode = entry.authMode === 'chatgpt' ? 'chatgpt' : 'custom';
+  const modelProvider =
+    typeof entry.modelProvider === 'string' && entry.modelProvider.trim()
+      ? entry.modelProvider.trim()
+      : null;
+  const modelPrefix =
+    typeof entry.modelPrefix === 'string' && entry.modelPrefix.trim()
+      ? entry.modelPrefix.trim()
+      : '';
+  const defaultEfforts = Array.isArray(entry.defaultEfforts)
+    ? [
+        ...new Set(
+          entry.defaultEfforts
+            .map(item => String(item || '').trim())
+            .filter(item => STANDARD_EFFORTS.includes(item))
+        ),
+      ]
+    : null;
+  return Object.freeze({
+    id,
+    label: String(entry.label || id).trim() || id,
+    authMode,
+    modelProvider,
+    forcedLoginMethod: authMode === 'chatgpt' ? 'chatgpt' : null,
+    codexHome,
+    modelPrefix,
+    defaultEfforts: defaultEfforts?.length ? Object.freeze(defaultEfforts) : null,
+    enabled: true,
+  });
+}
+
+export function configureCodexProviders(list = [], { baseDir = process.cwd() } = {}) {
+  knownProviderModels.clear();
+  if (!Array.isArray(list) || !list.length) {
+    extraProviders = [];
+    return configuredCodexProviders();
+  }
+  const seen = new Set([DEFAULT_CODEX_PROVIDER.id]);
+  const next = [];
+  for (const item of list) {
+    const normalized = normalizeProvider(item, baseDir);
+    if (!normalized || seen.has(normalized.id)) continue;
+    seen.add(normalized.id);
+    next.push(normalized);
+  }
+  extraProviders = next;
+  return configuredCodexProviders();
+}
+
+export function configuredCodexProviders() {
+  return [DEFAULT_CODEX_PROVIDER, ...extraProviders];
+}
+
+export function registerProviderModels(providerId, modelIds = []) {
+  if (!providerId || providerId === DEFAULT_CODEX_PROVIDER.id) return;
+  const next = new Set();
+  for (const id of modelIds) {
+    if (typeof id === 'string' && id.trim()) next.add(id.trim());
+  }
+  knownProviderModels.set(providerId, next);
+}
+
+export function resolveCodexProvider(model) {
+  const id = typeof model === 'string' ? model.trim() : '';
+  if (!id || !extraProviders.length) return DEFAULT_CODEX_PROVIDER;
+  for (const provider of extraProviders) {
+    if (provider.modelPrefix && id.startsWith(provider.modelPrefix)) return provider;
+  }
+  for (const provider of extraProviders) {
+    if (knownProviderModels.get(provider.id)?.has(id)) return provider;
+  }
+  return DEFAULT_CODEX_PROVIDER;
+}
 
 export class CodexRpc extends EventEmitter {
   constructor({
     cwd,
     bin = process.env.LULI_CODEX_BIN || 'codex',
     args = ['app-server', '--listen', 'stdio://'],
+    env = null,
+    codexHome = null,
     onTool,
   } = {}) {
     super();
+    this.cwd = cwd;
+    this.bin = bin;
+    this.args = args;
+    this.customEnv = env;
+    this.codexHome = codexHome;
     this.sequence = 0;
     this.pending = new Map();
     this.calls = new Map();
     this.onTool = onTool;
     this.closed = false;
-    this.process = spawn(bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    this.process = null;
+    this.reader = null;
+  }
+  configureProvider(provider) {
+    if (this.process || this.closed || this.codexHome) return;
+    if (provider?.codexHome) this.codexHome = provider.codexHome;
+  }
+  #ensureStarted() {
+    if (this.process) return;
+    if (this.closed) throw Error('Codex 连接已关闭');
+    const spawnEnv = this.customEnv
+      ? { ...this.customEnv, ...(this.codexHome ? { CODEX_HOME: this.codexHome } : {}) }
+      : this.codexHome
+        ? { ...process.env, CODEX_HOME: this.codexHome }
+        : process.env;
+    this.process = spawn(this.bin, this.args, {
+      cwd: this.cwd,
+      env: spawnEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
     this.process.stderr.resume(); // Account diagnostics must never enter a task log.
     this.reader = createInterface({ input: this.process.stdout });
     this.reader.on('line', line => {
@@ -27,6 +161,7 @@ export class CodexRpc extends EventEmitter {
     this.process.on('exit', () => this.fail(new Error('Codex 连接已断开，任务进度已保留')));
   }
   send(value) {
+    this.#ensureStarted();
     if (this.process.stdin.destroyed) throw Error('Codex 连接已关闭');
     this.process.stdin.write(JSON.stringify(value) + '\n');
   }
@@ -114,7 +249,8 @@ export class CodexRpc extends EventEmitter {
   }
   async close() {
     if (!this.closed) this.fail(Error('Codex 连接已结束'));
-    this.reader.close();
+    this.reader?.close();
+    if (!this.process) return;
     this.process.stdin.end();
     if (this.process.exitCode === null) {
       const timer = setTimeout(() => this.process.kill('SIGTERM'), 1500);
@@ -187,23 +323,32 @@ export async function openCodexThread(
     tools = [],
     model = null,
     effort = null,
+    provider = null,
     ephemeral = !threadId,
   } = {}
 ) {
   if (ephemeral && threadId) throw Error('后台会话只能在当前连接中继续');
+  const route = provider || resolveCodexProvider(model);
+  rpc.configureProvider?.(route);
   await rpc.initialize();
-  const account = await discover(rpc, 'account/read', {});
-  if (account.account?.type !== 'chatgpt') throw Error('请先在本机 Codex 登录 ChatGPT 账号');
+  if (route.authMode === 'chatgpt') {
+    const account = await discover(rpc, 'account/read', {});
+    if (account.account?.type !== 'chatgpt') throw Error('请先在本机 Codex 登录 ChatGPT 账号');
+  }
   const catalog = await listCodexModels(rpc);
   const selected = model
     ? catalog.data?.find(m => m.id === model || m.model === model)
     : catalog.data?.find(m => m.isDefault);
   if (model && !selected) throw Error('配置的模型当前不可用，请调整 Agent 配置');
-  if (
-    effort &&
-    selected &&
-    !selected.supportedReasoningEfforts?.some(e => e.reasoningEffort === effort)
-  )
+  const declaredEfforts = (selected?.supportedReasoningEfforts || [])
+    .map(entry => entry?.reasoningEffort)
+    .filter(Boolean);
+  const allowedEfforts = declaredEfforts.length
+    ? declaredEfforts
+    : route.authMode === 'chatgpt'
+      ? []
+      : route.defaultEfforts || STANDARD_EFFORTS;
+  if (effort && selected && !allowedEfforts.includes(effort))
     throw Error('当前模型不支持配置的推理强度');
   const settings = await discover(rpc, 'config/read', { includeLayers: false });
   const disabledServers = Object.fromEntries(
@@ -222,13 +367,13 @@ export async function openCodexThread(
     cwd,
     sandbox: 'read-only',
     approvalPolicy: 'never',
-    modelProvider: 'openai',
+    ...(route.modelProvider ? { modelProvider: route.modelProvider } : {}),
     ...(model ? { model } : {}),
     baseInstructions:
       '你是陆离工作台的专用后台业务分析智能体。严格遵守开发者指令，完整理解提供的业务指南与综述，只使用本次提供的业务工具完成任务，不要调用本地代码编辑或无关外部技能。',
     config: {
       web_search: 'disabled',
-      forced_login_method: 'chatgpt',
+      ...(route.forcedLoginMethod ? { forced_login_method: route.forcedLoginMethod } : {}),
       project_doc_max_bytes: 0,
       include_collaboration_mode_instructions: false,
       include_permissions_instructions: false,

@@ -10,11 +10,20 @@ import {
   readModelCatalog,
 } from '../../src/workbench/agents/agent-model-service.mjs';
 import { modelForRun } from '../../src/workbench/agents/agent-models.mjs';
-import { openCodexThread, openOntologyThread } from '../../src/clients/codex-client.mjs';
+import {
+  configureCodexProviders,
+  openCodexThread,
+  openOntologyThread,
+  resolveCodexProvider,
+} from '../../src/clients/codex-client.mjs';
 import { workbenchModules, resolveWorkbenchRoute } from '../../public/core/workbench-route.mjs';
 import { normalizeWorkspaceRoute } from '../../public/core/workspace-state.mjs';
 import { agentView, agentSettings } from '../../public/agents/agent-view.mjs';
-import { modelSettingsView, pairSupported } from '../../public/agents/agent-model-settings.mjs';
+import {
+  agentModelInputs,
+  modelSettingsView,
+  pairSupported,
+} from '../../public/agents/agent-model-settings.mjs';
 import { detailHistory, replayHistory } from '../../src/workbench/agents/agent-run-history.mjs';
 import * as ui from '../../public/core/ui.mjs';
 
@@ -355,4 +364,151 @@ test('Agent navigation has one child, model settings is only on list tab and his
     }),
     /排队及继续执行的任务保留启动时的配置/
   );
+});
+
+test('custom local model providers aggregate into catalog, group UI options, and route threads cleanly', async t => {
+  t.after(() => configureCodexProviders([]));
+  const providers = configureCodexProviders([
+    {
+      id: 'local-gateway',
+      label: '本地网关',
+      codexHome: '/tmp/luli-custom-codex-home',
+      modelProvider: 'custom_gateway',
+      authMode: 'custom',
+      modelPrefix: 'gw/',
+      defaultEfforts: ['low', 'medium', 'high', 'xhigh'],
+    },
+  ]);
+  assert.equal(providers.length, 2);
+  assert.equal(resolveCodexProvider('gw/demo-fast').id, 'local-gateway');
+  assert.equal(resolveCodexProvider('gpt-default').id, 'chatgpt');
+
+  const seenHomes = [];
+  const merged = await readModelCatalog({
+    providers,
+    rpcFactory: ({ codexHome }) => {
+      seenHomes.push(codexHome || null);
+      return {
+        initialize: async () => {},
+        close: async () => {},
+        request: async method => {
+          if (method === 'account/read') {
+            return codexHome ? { account: null } : { account: { type: 'chatgpt' } };
+          }
+          if (method === 'model/list') {
+            return codexHome
+              ? {
+                  data: [
+                    {
+                      id: 'gw/demo-fast',
+                      displayName: '[本地网关] Demo Fast',
+                      supportedReasoningEfforts: [],
+                    },
+                  ],
+                }
+              : {
+                  data: [
+                    {
+                      id: 'gpt-default',
+                      displayName: 'gpt-default',
+                      supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+                    },
+                  ],
+                };
+          }
+          throw Error(method);
+        },
+      };
+    },
+  });
+  assert.deepEqual(seenHomes, [null, '/tmp/luli-custom-codex-home']);
+  assert.equal(merged.provider, 'multi');
+  assert.deepEqual(
+    merged.models.map(item => [item.id, item.providerLabel, item.efforts]),
+    [
+      ['gpt-default', 'ChatGPT 订阅', ['high']],
+      ['gw/demo-fast', '本地网关', ['low', 'medium', 'high', 'xhigh']],
+    ]
+  );
+
+  // Partial failure: if the custom provider is offline, ChatGPT models still remain usable.
+  const partial = await readModelCatalog({
+    providers,
+    rpcFactory: ({ codexHome }) => ({
+      initialize: async () => {
+        if (codexHome) throw Error('offline');
+      },
+      close: async () => {},
+      request: async method => {
+        if (method === 'account/read') return { account: { type: 'chatgpt' } };
+        if (method === 'model/list')
+          return {
+            data: [{ id: 'gpt-default', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+          };
+        throw Error(method);
+      },
+    }),
+  });
+  assert.equal(partial.models.length, 1);
+  assert.equal(partial.warnings.length, 1);
+
+  // Custom provider thread skips ChatGPT forced_login_method and applies configured provider.
+  let boundProvider = null;
+  let threadParams = null;
+  const customRpc = {
+    configureProvider: p => {
+      boundProvider = p;
+    },
+    initialize: async () => {},
+    request: async (method, params) => {
+      if (method === 'account/read')
+        throw Error('custom provider should not require chatgpt account');
+      if (method === 'model/list')
+        return { data: [{ id: 'gw/demo-fast', supportedReasoningEfforts: [] }] };
+      if (method === 'config/read') return { config: {} };
+      if (method === 'skills/list') return { data: [] };
+      if (method === 'thread/start') {
+        threadParams = params;
+        return { thread: { id: 'custom-thread-1' }, model: params.model };
+      }
+      throw Error(method);
+    },
+  };
+  const opened = await openCodexThread(customRpc, { model: 'gw/demo-fast', effort: 'high' });
+  assert.equal(boundProvider?.codexHome, '/tmp/luli-custom-codex-home');
+  assert.equal(opened.model, 'gw/demo-fast');
+  assert.equal(opened.effort, 'high');
+  assert.equal(threadParams.modelProvider, 'custom_gateway');
+  assert.equal(threadParams.config.forced_login_method, undefined);
+
+  // UI groups multi-provider models with optgroups and displays active sources.
+  const snapshot = {
+    defaults: {
+      execute: pair('gw/demo-fast', 'high'),
+      review: pair('gpt-default', 'high'),
+      version: 3,
+    },
+    agents: [],
+  };
+  const settingsHtml = modelSettingsView({
+    snapshot,
+    draft: {
+      version: 3,
+      values: { execute: snapshot.defaults.execute, review: snapshot.defaults.review },
+    },
+    catalog: merged,
+  });
+  assert.match(settingsHtml, /已接入来源：ChatGPT 订阅、本地网关/);
+  assert.match(settingsHtml, /<optgroup label="ChatGPT 订阅">/);
+  assert.match(settingsHtml, /<optgroup label="本地网关">/);
+  assert.match(settingsHtml, /\[本地网关\] Demo Fast/);
+
+  const inputsHtml = agentModelInputs(
+    'override',
+    { model: 'gw/demo-fast', effort: 'high' },
+    snapshot.defaults,
+    merged
+  );
+  assert.match(inputsHtml, /<optgroup label="本地网关">/);
+  assert.match(inputsHtml, /value="gw\/demo-fast" selected/);
 });

@@ -1,42 +1,139 @@
-import { CodexRpc, listCodexModels } from '../../clients/codex-client.mjs';
+import {
+  CodexRpc,
+  DEFAULT_CODEX_PROVIDER,
+  configuredCodexProviders,
+  listCodexModels,
+  registerProviderModels,
+} from '../../clients/codex-client.mjs';
 import { AppError } from '../../shared/storage-utils.mjs';
-import { MODEL_ROLES, modelPair, modelOverrides } from './agent-models.mjs';
+import { MODEL_EFFORTS, MODEL_ROLES, modelPair, modelOverrides } from './agent-models.mjs';
 
-// Listing available models never creates a thread or starts a model turn.
-export async function readModelCatalog({
-  cwd,
-  rpcFactory = options => new CodexRpc(options),
-} = {}) {
-  const rpc = rpcFactory({ cwd });
+const FALLBACK_CUSTOM_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
+
+async function readProviderCatalog(source, { cwd, rpcFactory, multi = false }) {
+  const rpc = rpcFactory({
+    cwd,
+    ...(source.codexHome ? { codexHome: source.codexHome } : {}),
+    ...(multi ? { provider: source } : {}),
+  });
   try {
     await rpc.initialize();
-    const account = await rpc.request('account/read', {});
-    if (account.account?.type !== 'chatgpt')
-      throw new AppError('请先在本机 Codex 登录 ChatGPT 账号', 503);
+    if (source.authMode === 'chatgpt') {
+      const account = await rpc.request('account/read', {});
+      if (account.account?.type !== 'chatgpt')
+        throw new AppError('请先在本机 Codex 登录 ChatGPT 账号', 503);
+    }
     const models = new Map(),
       page = await listCodexModels(rpc);
     for (const item of page.data) {
       const id = item.model || item.id;
       if (!id) continue;
+      let efforts = (item.supportedReasoningEfforts || [])
+        .map(entry => entry.reasoningEffort)
+        .filter(effort => MODEL_EFFORTS.includes(effort));
+      if (!efforts.length && source.authMode !== 'chatgpt') {
+        efforts = source.defaultEfforts?.length
+          ? [...source.defaultEfforts]
+          : [...FALLBACK_CUSTOM_EFFORTS];
+      }
+      const defaultEffort = efforts.includes(item.defaultReasoningEffort)
+        ? item.defaultReasoningEffort
+        : efforts[0] || null;
       models.set(id, {
         id,
         name: item.displayName || id,
-        efforts: (item.supportedReasoningEfforts || []).map(entry => entry.reasoningEffort),
-        defaultEffort: item.defaultReasoningEffort || null,
+        providerId: source.id,
+        providerLabel: source.label,
+        efforts,
+        defaultEffort,
       });
     }
-    if (!models.size) throw new AppError('Codex 未返回可用模型，请检查登录状态后刷新', 503);
-    return {
-      models: [...models.values()],
-      checkedAt: new Date().toISOString(),
-      provider: 'codex-chatgpt',
-    };
+    if (!models.size) {
+      throw new AppError(
+        source.authMode === 'chatgpt'
+          ? 'Codex 未返回可用模型，请检查登录状态后刷新'
+          : `${source.label} 未返回可用模型，请检查本地服务状态后刷新`,
+        503
+      );
+    }
+    if (source.id !== DEFAULT_CODEX_PROVIDER.id) {
+      registerProviderModels(source.id, [...models.keys()]);
+    }
+    return [...models.values()];
   } catch (error) {
     if (error instanceof AppError) throw error;
-    throw new AppError('暂时无法读取 Codex 模型列表，请检查本机 Codex 后重试', 503);
+    throw new AppError(
+      source.authMode === 'chatgpt'
+        ? '暂时无法读取 Codex 模型列表，请检查本机 Codex 后重试'
+        : `暂时无法读取 ${source.label} 模型列表，请检查本地转发服务后重试`,
+      503
+    );
   } finally {
     await rpc.close();
   }
+}
+
+// Listing available models never creates a thread or starts a model turn.
+export async function readModelCatalog({
+  cwd,
+  rpcFactory = options => new CodexRpc(options),
+  providers = configuredCodexProviders(),
+} = {}) {
+  const activeProviders =
+    Array.isArray(providers) && providers.length ? providers : [DEFAULT_CODEX_PROVIDER];
+  if (activeProviders.length === 1) {
+    const source = activeProviders[0];
+    const items = await readProviderCatalog(source, { cwd, rpcFactory, multi: false });
+    return {
+      models: items,
+      checkedAt: new Date().toISOString(),
+      provider: source.id === DEFAULT_CODEX_PROVIDER.id ? 'codex-chatgpt' : source.id,
+      providers: [{ id: source.id, label: source.label, status: 'ok', count: items.length }],
+    };
+  }
+  const settled = await Promise.allSettled(
+    activeProviders.map(source => readProviderCatalog(source, { cwd, rpcFactory, multi: true }))
+  );
+  const models = new Map();
+  const providerStates = [];
+  const warnings = [];
+  settled.forEach((entry, index) => {
+    const source = activeProviders[index];
+    if (entry.status === 'fulfilled') {
+      for (const item of entry.value) {
+        if (!models.has(item.id)) models.set(item.id, item);
+      }
+      providerStates.push({
+        id: source.id,
+        label: source.label,
+        status: 'ok',
+        count: entry.value.length,
+      });
+    } else {
+      const message = entry.reason?.message || '读取失败';
+      providerStates.push({
+        id: source.id,
+        label: source.label,
+        status: 'error',
+        count: 0,
+        error: message,
+      });
+      warnings.push(`${source.label}：${message}`);
+    }
+  });
+  if (!models.size) {
+    throw new AppError(
+      warnings.join('；') || '暂时无法读取可用模型列表，请检查本机配置后重试',
+      503
+    );
+  }
+  return {
+    models: [...models.values()],
+    checkedAt: new Date().toISOString(),
+    provider: 'multi',
+    providers: providerStates,
+    ...(warnings.length ? { warnings } : {}),
+  };
 }
 
 export class AgentModelService {
