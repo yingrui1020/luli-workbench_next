@@ -109,23 +109,94 @@ function originalPages(blocks) {
   return pages;
 }
 
+function extractTokenCounters(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const mapping = [
+    ['inputTokens', ['inputTokens', 'input_tokens']],
+    ['cachedInputTokens', ['cachedInputTokens', 'cached_input_tokens']],
+    ['outputTokens', ['outputTokens', 'output_tokens']],
+    ['reasoningOutputTokens', ['reasoningOutputTokens', 'reasoning_output_tokens']],
+    ['totalTokens', ['totalTokens', 'total_tokens']],
+  ];
+  const found = {};
+  let hasAny = false;
+  for (const [target, keys] of mapping) {
+    for (const key of keys) {
+      if (Number.isSafeInteger(raw[key]) && raw[key] >= 0) {
+        found[target] = raw[key];
+        hasAny = true;
+        break;
+      }
+    }
+  }
+  if (!hasAny) return null;
+  const inputTokens = found.inputTokens ?? 0;
+  const cachedInputTokens = found.cachedInputTokens ?? 0;
+  const outputTokens = found.outputTokens ?? 0;
+  const reasoningOutputTokens = found.reasoningOutputTokens ?? 0;
+  const totalTokens = found.totalTokens ?? inputTokens + outputTokens;
+  return {
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    totalTokens,
+  };
+}
+
 export async function organizeWithCodex({
   tools,
   call,
-  config,
+  config = {},
   title,
   signal,
   mode,
   instructions: customInstructions,
   prompt,
   workspace,
+  createRpc = opts => new CodexRpc(opts),
+  openThread,
+  runTurn = executeCodexTurn,
 }) {
+  if (signal?.aborted) throw new AppError('本次执行已停止', 409);
   const cwd = workspace || mkdtempSync(join(tmpdir(), 'luli-organize-')),
-    rpc = new CodexRpc({ cwd, onTool: ({ tool, arguments: args }) => call(tool, args) });
-  const stop = () => rpc.close().catch(() => {});
-  signal.addEventListener('abort', stop, { once: true });
+    rpc = createRpc({ cwd, onTool: ({ tool, arguments: args }) => call(tool, args) });
+  let activeTurn = null;
+  let cumulativeUsage = null;
+  const summedTicks = {
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    reasoningOutputTokens: 0,
+    totalTokens: 0,
+  };
+  let sawTick = false;
+  const observeUsage = tokenUsage => {
+    if (!tokenUsage || typeof tokenUsage !== 'object') return;
+    const total = extractTokenCounters(tokenUsage.total || tokenUsage);
+    if (
+      total &&
+      (!cumulativeUsage ||
+        total.totalTokens >= cumulativeUsage.totalTokens ||
+        total.inputTokens + total.outputTokens >=
+          cumulativeUsage.inputTokens + cumulativeUsage.outputTokens)
+    ) {
+      cumulativeUsage = total;
+      return;
+    }
+    const tick = extractTokenCounters(tokenUsage.last);
+    if (tick) {
+      sawTick = true;
+      for (const key of Object.keys(summedTicks)) summedTicks[key] += tick[key];
+    }
+  };
+  const stop = () => {
+    Promise.resolve(activeTurn?.interrupt?.()).catch(() => {});
+    Promise.resolve(rpc.close()).catch(() => {});
+  };
+  signal?.addEventListener('abort', stop, { once: true });
   try {
-    const open = workspace ? openOntologyThread : openCodexThread;
+    const open = openThread || (workspace ? openOntologyThread : openCodexThread);
     const connection = await open(rpc, {
       cwd,
       ephemeral: true,
@@ -137,19 +208,45 @@ export async function organizeWithCodex({
       tools,
       ...config,
     });
-    if (signal.aborted) throw new AppError('本次执行已停止', 409);
-    await executeCodexTurn(rpc, {
+    if (signal?.aborted) throw new AppError('本次执行已停止', 409);
+    activeTurn = runTurn(rpc, {
       ...connection,
+      onEvent: event => {
+        if (event?.method === 'thread/tokenUsage/updated') {
+          observeUsage(event.params?.tokenUsage || event.params?.usage);
+        }
+      },
       prompt:
         prompt ||
         (mode === 'brief' ? '补写短摘要' : '整理资料') +
           '《' +
           title +
           '》。使用本次工具保存结果。',
-    }).done;
-    return connection.model || config.model;
+    });
+    const turnResult = await activeTurn.done;
+    if (signal?.aborted) throw new AppError('本次执行已停止', 409);
+    if (turnResult?.tokenUsage || turnResult?.usage) {
+      observeUsage(turnResult.tokenUsage || turnResult.usage);
+    }
+    const actualModel = connection?.model || config?.model || null;
+    const actualEffort = connection?.effort || config?.effort || null;
+    const counters = cumulativeUsage || (sawTick ? summedTicks : null);
+    return {
+      model: actualModel,
+      effort: actualEffort,
+      usage: counters
+        ? {
+            ...counters,
+            model: actualModel,
+            effort: actualEffort,
+          }
+        : null,
+    };
+  } catch (error) {
+    if (signal?.aborted) throw new AppError('本次执行已停止', 409);
+    throw error;
   } finally {
-    signal.removeEventListener('abort', stop);
+    signal?.removeEventListener('abort', stop);
     await rpc.close();
     if (!workspace)
       try {
@@ -290,7 +387,7 @@ export class MaterialOrganizerAgent {
     const timeout = setTimeout(() => job.controller.abort(), 20 * 60 * 1000);
     timeout.unref();
     try {
-      const model = await this.run({
+      const outcome = await this.run({
         tools: briefOnly
           ? [readOriginal, readContext, readFindings, submitBrief]
           : [
@@ -305,6 +402,10 @@ export class MaterialOrganizerAgent {
         title: reading.title,
         signal: job.controller.signal,
       });
+      const resolvedModel =
+        (typeof outcome === 'string' ? outcome : outcome?.model) || config.model;
+      const resolvedEffort = (typeof outcome === 'object' && outcome?.effort) || config.effort;
+      const usage = (typeof outcome === 'object' && outcome?.usage) || null;
       if (!draft) throw new AppError('Agent 尚未提交带原文依据的结果，可重试', 502);
       await this.client.request('/v1/organization/save', {
         scope: reading.scope,
@@ -312,13 +413,32 @@ export class MaterialOrganizerAgent {
         draft,
         mode: job.mode,
         originalCreatedAt: prior?.createdAt,
-        model: model || config.model,
-        effort: config.effort,
+        model: resolvedModel,
+        effort: resolvedEffort,
+        ...(usage ? { usage } : {}),
         operationId: randomUUID(),
       });
     } finally {
       clearTimeout(timeout);
     }
+  }
+  cancel(input = {}) {
+    let cancelled = 0;
+    for (const [key, job] of this.jobs.entries()) {
+      const match =
+        (input.materialId
+          ? job.scope.materialId === input.materialId
+          : !input.sourceId || job.scope.sourceId === input.sourceId) &&
+        (!input.snapshotId ||
+          job.scope.kind === 'chat' ||
+          job.scope.snapshotId === input.snapshotId);
+      if (!match) continue;
+      job.state = 'cancelled';
+      job.controller.abort();
+      this.jobs.delete(key);
+      cancelled++;
+    }
+    return { cancelled };
   }
   async close() {
     const jobs = [...this.jobs.values()];

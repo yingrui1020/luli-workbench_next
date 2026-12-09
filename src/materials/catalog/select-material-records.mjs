@@ -165,13 +165,21 @@ export function describeRecord(row) {
 }
 
 export function selectionDescriptor(catalog, row) {
-  const { item } = catalog.recordParts(row.source, row.snapshotId, { compactPending: true });
+  const { snapshot, item } = catalog.recordParts(row.source, row.snapshotId, {
+    compactPending: true,
+  });
+  const hasFallbackNote =
+    row.source.kind === 'meeting' &&
+    item.blockCount === 0 &&
+    typeof snapshot?.derived?.noteMarkdown === 'string' &&
+    snapshot.derived.noteMarkdown.trim().length > 0;
+  const blockCount = hasFallbackNote ? 1 : item.blockCount;
   return {
     ...describeRecord(row),
     range: item.messageRange,
     messageRange: item.messageRange,
-    blockCount: item.blockCount,
-    eligible: row.usage === 'active' && item.blockCount > 0,
+    blockCount,
+    eligible: row.usage === 'active' && blockCount > 0,
     recordToken: item.recordToken,
   };
 }

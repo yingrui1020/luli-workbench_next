@@ -7,19 +7,43 @@ const publicDir = join(root, 'public', 'styles');
 const failures = [];
 
 // 1. Every page/component CSS file under public/styles/ (except tokens.css) must use design tokens, not raw hex/rgba.
-const cssFiles = readdirSync(publicDir)
-  .filter(name => name.endsWith('.css') && name !== 'tokens.css')
+// Also collect all declared CSS custom properties (--*:) across tokens.css and public/styles/*.css,
+// and verify every var(--xxx) reference in public/styles/*.css is declared.
+const allCssFiles = readdirSync(publicDir)
+  .filter(name => name.endsWith('.css'))
   .sort();
+const cssFiles = allCssFiles.filter(name => name !== 'tokens.css');
+const stripCssComments = text => text.replace(/\/\*[\s\S]*?\*\//g, '');
+const declaredCssVars = new Set();
 
-for (const name of cssFiles) {
-  const source = readFileSync(join(publicDir, name), 'utf8');
-  const hexMatch = source.match(/#[0-9a-f]{3,8}\b/i);
-  if (hexMatch) {
-    failures.push(`public/${name} 含硬编码色值 ${hexMatch[0]}，请改用 tokens.css 变量`);
+for (const name of allCssFiles) {
+  const source = stripCssComments(readFileSync(join(publicDir, name), 'utf8'));
+  for (const match of source.matchAll(/(--[A-Za-z0-9_-]+)\s*:/g)) {
+    declaredCssVars.add(match[1]);
   }
-  const rgbaMatch = source.match(/\brgba?\s*\(/i);
-  if (rgbaMatch) {
-    failures.push(`public/${name} 含硬编码颜色函数 ${rgbaMatch[0]}，请改用 tokens.css 变量`);
+}
+
+for (const name of allCssFiles) {
+  const raw = readFileSync(join(publicDir, name), 'utf8');
+  const source = stripCssComments(raw);
+  if (name !== 'tokens.css') {
+    const hexMatch = source.match(/#[0-9a-f]{3,8}\b/i);
+    if (hexMatch) {
+      failures.push(`public/styles/${name} 含硬编码色值 ${hexMatch[0]}，请改用 tokens.css 变量`);
+    }
+    const rgbaMatch = source.match(/\brgba?\s*\(/i);
+    if (rgbaMatch) {
+      failures.push(
+        `public/styles/${name} 含硬编码颜色函数 ${rgbaMatch[0]}，请改用 tokens.css 变量`
+      );
+    }
+  }
+  const missingVars = new Set();
+  for (const match of source.matchAll(/\bvar\(\s*(--[A-Za-z0-9_-]+)\b/g)) {
+    if (!declaredCssVars.has(match[1])) missingVars.add(match[1]);
+  }
+  for (const varName of missingVars) {
+    failures.push(`public/styles/${name} 引用了未定义的 CSS 变量 ${varName}`);
   }
 }
 

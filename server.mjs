@@ -131,6 +131,10 @@ let projectWorker,
   projectCursor = null;
 async function followProjects() {
   const cursor = materialMirror.state.manifest?.cursor;
+  if (!projects.list().some(project => project.status === '进行中' && project.sources?.length)) {
+    projectCursor = cursor;
+    return;
+  }
   if (cursor !== projectCursor) {
     await projects.catchUp();
     projects.reconcile();
@@ -168,7 +172,6 @@ const publicationTimer = automatic
       for (const { ontology } of store.db
         .prepare('SELECT ontology FROM reviewed_publication WHERE enabled=1 OR overview_enabled=1')
         .all()) {
-        if (orchestrator.active(ontology).length) continue;
         try {
           publisher.sync(ontology);
         } catch (error) {
@@ -224,7 +227,7 @@ function workspaceRevision() {
     external,
     materialMirror.state.manifest?.id,
     materialMirror.state.manifest?.cursor,
-    Math.floor(Date.now() / 60000),
+    new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
   ].join('/');
 }
 const reviewPages = new Map();
@@ -577,13 +580,21 @@ function batchHistory(batch) {
   view.decisions = batch.prepSummary?.decisions || [];
   const lanes = batch.lanes || [];
   view.totalCount = lanes.length;
-  view.doneCount = lanes.filter(
-    lane =>
-      lane.stopped ||
-      (lane.currentRunId &&
-        !lane.jobs.length &&
-        !['queued', 'reading', 'running'].includes(histories.get(lane.currentRunId)?.run.status))
-  ).length;
+  view.doneCount = lanes.filter(lane => {
+    if (lane.stopped) return true;
+    const laneRuns = lane.runIds?.length
+      ? lane.runIds
+      : lane.currentRunId
+        ? [lane.currentRunId]
+        : [];
+    return (
+      laneRuns.length > 0 &&
+      !lane.jobs.length &&
+      laneRuns.every(
+        rid => !['queued', 'reading', 'running', 'waiting'].includes(histories.get(rid)?.run.status)
+      )
+    );
+  }).length;
   const allIssues = actionableIssues(batch.ontologyId);
   view.issues = [
     ...allIssues.decisions.filter(d => d.runIds.some(id => runIdSet.has(id))),
@@ -593,7 +604,7 @@ function batchHistory(batch) {
   return view;
 }
 
-function batchIndex(ontologyId, { source, status, q }) {
+function batchIndex(ontologyId, { source, status, q, limit }) {
   const allIssues = actionableIssues(ontologyId);
   const matchesStatus = (value, decisionCount = 0, systemCount = 0, publishCount = 0) =>
     !status ||
@@ -609,8 +620,9 @@ function batchIndex(ontologyId, { source, status, q }) {
       ['cancelled', 'interrupted', 'waiting', '已停止', '已暂停', '已取消', '连接中断'].includes(
         value
       ));
+  const maxBatches = Math.min(2000, Math.max(20, Number(limit) || 500));
   const entries = agent.repo
-    .listBatches({ ontologyId, q, limit: 100 })
+    .listBatches({ ontologyId, q, limit: maxBatches })
     .filter(
       batch =>
         !source ||
@@ -684,15 +696,22 @@ function batchIndex(ontologyId, { source, status, q }) {
         firstDecisionId: rowDecisions[0]?.id || null,
         firstPublishId: rowPublishables[0]?.id || null,
         firstSystemId: rowSystems[0]?.id || null,
-        doneCount: lanes.filter(
-          lane =>
-            lane.stopped ||
-            (lane.currentRunId &&
-              !lane.jobs.length &&
-              !['queued', 'reading', 'running'].includes(
-                agent.repo.getRun(lane.currentRunId).status
-              ))
-        ).length,
+        doneCount: lanes.filter(lane => {
+          if (lane.stopped) return true;
+          const laneRuns = lane.runIds?.length
+            ? lane.runIds
+            : lane.currentRunId
+              ? [lane.currentRunId]
+              : [];
+          return (
+            laneRuns.length > 0 &&
+            !lane.jobs.length &&
+            laneRuns.every(
+              rid =>
+                !['queued', 'reading', 'running', 'waiting'].includes(agent.repo.getRun(rid).status)
+            )
+          );
+        }).length,
         totalCount: lanes.length,
       };
     })
@@ -844,6 +863,8 @@ const server = http.createServer(async (req, res) => {
           const input = await body(req);
           if (input.dataOrigin && input.dataOrigin !== dataClient.url)
             throw new AppError('此资料服务未连接到当前工作台', 409);
+          if (input.action === 'cancel' || input.action === 'stop')
+            return json(res, 200, materialOrganizer.cancel(input));
           return json(res, 202, await materialOrganizer.start(input));
         }
       }
@@ -1677,6 +1698,23 @@ const server = http.createServer(async (req, res) => {
           }
         }
       }
+      return json(res, 200, result);
+    }
+    if (req.method === 'GET' && url.pathname === '/api/session')
+      return json(res, 200, { session: nonce });
+    if (req.method === 'POST' && url.pathname === '/api/proposals/archive-stale') {
+      const input = await body(req);
+      const target = input.ontologyId || ontology;
+      const result = store.archiveStaleProposals(target, input);
+      reviewPages.delete(target);
+      return json(res, 200, result);
+    }
+    if (req.method === 'POST' && url.pathname === '/api/proposals/refresh-bases') {
+      const input = await body(req);
+      const target = input.ontologyId || ontology;
+      const result = store.refreshProposalBases(target, input.proposalId);
+      reviewPages.delete(target);
+      if (automatic) setImmediate(() => publisher.tick());
       return json(res, 200, result);
     }
     if (req.method === 'POST' && url.pathname === '/api/proposals')

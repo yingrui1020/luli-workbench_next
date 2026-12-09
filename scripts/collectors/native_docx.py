@@ -7,7 +7,23 @@ and only supplements unsupported blocks with the exact same native block ID.
 import datetime,json,re,urllib.parse,hashlib,xml.etree.ElementTree as ET
 
 TEXT_KEYS={1:'page',2:'text',**{n:'heading'+str(n-2) for n in range(3,12)},12:'bullet',13:'ordered',14:'code',15:'quote',17:'todo'}
-CONTAINERS={19,24,25,32,33,34,36,37,38,39,44,45,47,49}
+CONTAINERS={24,25,32,33,34,36,37,38,39,44,45,47,49}
+COMPONENT_LABELS={
+    'sheet':'内嵌电子表格',
+    'file':'文档附件',
+    'synced_reference':'同步引用块',
+    'iframe':'内嵌网页',
+    'isv':'文档插件组件',
+    'calendar_event':'日程卡片',
+    'diagram':'流程图或绘图',
+    'meego':'项目卡片',
+    'bitable':'内嵌多维表格',
+    'mindnote':'思维笔记',
+    'native-18':'内嵌多维表格',
+    'native-26':'内嵌网页',
+    'native-29':'思维笔记',
+    'native-40':'文档插件组件',
+}
 
 def file_metadata(value, source):
     metadata = {}
@@ -124,45 +140,104 @@ def normalize_graph(source,graph,xml='',html_resources=None):
             elif 'file' in element:result.append(element['file'].get('name','[文件]'))
             else:result.append('[富文本元素：'+','.join(element.keys())+']')
         return ''.join(result)
+    def block_text(node):
+        kind=node['block_type']
+        if kind not in TEXT_KEYS:return ''
+        payload=node.get(TEXT_KEYS[kind],{})
+        value=inline(payload).strip()
+        if kind==17 and value:
+            done=bool((payload.get('style') or {}).get('done'))
+            value=('[已完成] ' if done else '[未完成] ')+value
+        return value
     def descendants(key):
-        node=nodes[key];texts=[]
-        if node['block_type'] in TEXT_KEYS:
-            text=inline(node.get(TEXT_KEYS[node['block_type']],{}))
+        node=nodes[key];kind=node['block_type'];texts=[]
+        if kind in TEXT_KEYS:
+            text=block_text(node)
             if text:texts.append(text)
+        elif kind==19:
+            direct=inline(node.get('callout',{})).strip()
+            inner=[]
+            for child in node.get('children',[]):inner.extend(descendants(child))
+            combined='\n'.join(part for part in ([direct] if direct else [])+inner if part)
+            if combined:texts.append('[提示框] '+combined)
+            return texts
         for child in node.get('children',[]):texts.extend(descendants(child))
         return texts
-    def walk(key,cell=None):
+    def add_placeholder(comp_id,comp_type,text,heading,extra):
+        pid='placeholder-'+comp_id
+        order.append(pid)
+        blocks.append({'id':pid,'type':'component-placeholder','componentType':comp_type,'originBlock':comp_id,'heading':heading,'text':text,**extra})
+    def walk(key,cell=None,list_depth=0,callout_id=None):
         nonlocal levels,headings
         node=nodes[key];kind=node['block_type'];heading=' / '.join(headings);extra={'nativeDocumentId':graph.get('documentId',root),'sourceBlockId':key}
         order.append(key)
-        if cell:extra.update(table=cell['table'],cellId=cell['id'],tableRow=cell['row'],tableColumn=cell['column'])
+        host_pos=len(order)-1
+        if cell:extra.update(table=cell['table'],cellId=cell['id'],tableRow=cell['row'],tableColumn=cell['column'],inTableCell=True)
         if kind in TEXT_KEYS:
-            value=inline(node.get(TEXT_KEYS[kind],{})).strip()
+            value=block_text(node)
             if 3<=kind<=11:
                 depth=kind-2;levels=[h for h in levels if h[0]<depth]+[(depth,value)];headings=[h[1] for h in levels];heading=' / '.join(headings)
-            if value:blocks.append({'id':key,'type':'title' if kind==1 else 'h'+str(kind-2) if 3<=kind<=11 else 'pre' if kind==14 else 'p','heading':heading,'text':value,**extra})
+            if kind in (12,13,17):
+                style=(node.get(TEXT_KEYS[kind]) or {}).get('style') or {}
+                explicit_indent=style.get('indent_level') if isinstance(style.get('indent_level'),int) else style.get('indent') if isinstance(style.get('indent'),int) else None
+                extra['indentLevel']=explicit_indent if explicit_indent is not None else list_depth
+            elif list_depth>0:
+                extra['indentLevel']=list_depth
+            block_type='title' if kind==1 else 'h'+str(kind-2) if 3<=kind<=11 else 'pre' if kind==14 else 'p'
+            if callout_id and kind!=1 and not (3<=kind<=11):
+                extra['calloutId']=callout_id
+                if block_type=='p':block_type='callout'
+                if value and not value.startswith('[提示框]'):value='[提示框] '+value
+            if value:blocks.append({'id':key,'type':block_type,'heading':heading,'text':value,**extra})
+        elif kind==19:
+            direct=inline(node.get('callout',{})).strip()
+            if direct:
+                c_extra=dict(extra)
+                if list_depth>0:c_extra['indentLevel']=list_depth
+                blocks.append({'id':key,'type':'callout','heading':heading,'text':'[提示框] '+direct,**c_extra})
+            for child in node.get('children',[]):walk(child,cell,list_depth,callout_id or key)
+            return
         elif kind==31:
             table=node.get('table',{});prop=table.get('property',{});rows=prop.get('row_size');cols=prop.get('column_size');cells=table.get('cells') or node.get('children',[])
             if not isinstance(rows,int) or not isinstance(cols,int) or rows*cols!=len(cells):raise RuntimeError('原生表格行列与单元格数量不一致')
             merges=prop.get('merge_info',[]);native_tables.append({'id':key,'row_count':rows,'column_count':cols,'ok':True,'bounded':False,'has_more':False,'native':True})
+            grid_texts=[['\n'.join(descendants(cells[r*cols+c])) for c in range(cols)] for r in range(rows)]
+            covered=set()
+            for r in range(rows):
+                for c in range(cols):
+                    if (r,c) in covered:continue
+                    m_info=merges[r*cols+c] if r*cols+c<len(merges) and isinstance(merges[r*cols+c],dict) else {}
+                    r_span=m_info.get('row_span') if isinstance(m_info.get('row_span'),int) and m_info.get('row_span')>=1 else 1
+                    c_span=m_info.get('col_span') if isinstance(m_info.get('col_span'),int) and m_info.get('col_span')>=1 else 1
+                    if r_span>1 or c_span>1:
+                        anchor=grid_texts[r][c]
+                        for dr in range(r_span):
+                            for dc in range(c_span):
+                                if (dr or dc) and r+dr<rows and c+dc<cols:
+                                    covered.add((r+dr,c+dc))
+                                    if anchor and not grid_texts[r+dr][c+dc].strip():
+                                        grid_texts[r+dr][c+dc]=anchor
             for row in range(rows):
                 order.append(key+'-row-'+str(row+1))
-                row_cells=cells[row*cols:(row+1)*cols];texts=['\n'.join(descendants(child)) for child in row_cells]
-                details=[{'id':child,'rowSpan':(merges[row*cols+i] if row*cols+i<len(merges) else {}).get('row_span',1),'colSpan':(merges[row*cols+i] if row*cols+i<len(merges) else {}).get('col_span',1)} for i,child in enumerate(row_cells)]
+                row_cells=cells[row*cols:(row+1)*cols];texts=grid_texts[row]
+                details=[{'id':child,'rowSpan':(merges[row*cols+i] if row*cols+i<len(merges) and isinstance(merges[row*cols+i],dict) else {}).get('row_span',1),'colSpan':(merges[row*cols+i] if row*cols+i<len(merges) and isinstance(merges[row*cols+i],dict) else {}).get('col_span',1)} for i,child in enumerate(row_cells)]
                 blocks.append({'id':key+'-row-'+str(row+1),'type':'row','heading':heading,'text':' | '.join(texts),'table':key,'row':row+1,'cells':texts,'cellDetails':details,'nativeDocumentId':root})
                 for column,child in enumerate(row_cells):walk(child,{'id':child,'table':key,'row':row+1,'column':column+1})
             return
         elif kind in (27,43):
             value=node.get('image' if kind==27 else 'board',{})
-            components.append({'id':key,'type':'image' if kind==27 else 'whiteboard','token':value.get('token'),'heading':heading,**extra})
+            components.append({'id':key,'type':'image' if kind==27 else 'whiteboard','token':value.get('token'),'heading':heading,'hostOrderIndex':host_pos,**extra})
         elif kind==30:
-            components.append({'id':key,'type':'sheet',**node.get('sheet',{}),'heading':heading,**extra})
+            components.append({'id':key,'type':'sheet',**node.get('sheet',{}),'heading':heading,'hostOrderIndex':host_pos,**extra})
         elif kind==23:
             value=node.get('file',{});fallback=sdk.get(key)
-            components.append({'id':key,'type':'file','token':value.get('token'),'name':value.get('name'),'heading':heading,**file_metadata(value,fallback),**extra})
+            components.append({'id':key,'type':'file','token':value.get('token'),'name':value.get('name'),'heading':heading,'hostOrderIndex':host_pos,**file_metadata(value,fallback),**extra})
+            fname=value.get('name') or value.get('token') or '未命名附件'
+            add_placeholder(key,'file',f'[附件: {fname}]',heading,extra)
         elif kind==50:
             reference=node.get('reference_synced',{})
-            components.append({'id':key,'type':'synced_reference','heading':heading,'nativeBlock':node,'src-token':reference.get('source_document_id'),'src-block-id':reference.get('source_block_id'),**extra})
+            components.append({'id':key,'type':'synced_reference','heading':heading,'hostOrderIndex':host_pos,'nativeBlock':node,'src-token':reference.get('source_document_id'),'src-block-id':reference.get('source_block_id'),**extra})
+            add_placeholder(key,'synced_reference','[未展开同步引用块]',heading,extra)
         elif kind==40 and node.get('add_ons',{}).get('record'):
             record=node['add_ons']['record']
             try:record=json.loads(record)
@@ -172,14 +247,19 @@ def normalize_graph(source,graph,xml='',html_resources=None):
             fallback=sdk.get(key)
             if fallback is not None and fallback.tag=='html5-block':
                 resource=(html_resources or {}).get(fallback.get('data-ref'),{})
-                components.append({'id':key,'type':'html5-block','heading':heading,'captured-asset':resource.get('asset'),**extra})
+                components.append({'id':key,'type':'html5-block','heading':heading,'hostOrderIndex':host_pos,'captured-asset':resource.get('asset'),**extra})
+                if not resource.get('asset'):
+                    add_placeholder(key,'html5-block','[未解析内嵌组件: html5-block]',heading,extra)
             elif kind in (20,48):
                 # A preview points to another resource; it is not authorization to collect it.
                 value=node.get('chat_card') or node.get('link_preview') or {};blocks.append({'id':key,'type':'resource-reference','heading':heading,'text':'原文链接卡片\n'+json.dumps(value,ensure_ascii=False),'reference':value,**extra})
             else:
                 tag=fallback.tag if fallback is not None else 'native-'+str(kind)
-                components.append({'id':key,'type':tag,'heading':heading,'nativeRecordSaved':True,'nativeBlock':node,**(fallback.attrib if fallback is not None else {}),**extra})
-        for child in node.get('children',[]):walk(child,cell)
+                components.append({'id':key,'type':tag,'heading':heading,'hostOrderIndex':host_pos,'nativeRecordSaved':True,'nativeBlock':node,**(fallback.attrib if fallback is not None else {}),**extra})
+                label=COMPONENT_LABELS.get(tag,tag)
+                add_placeholder(key,tag,f'[未解析内嵌组件: {label}]',heading,extra)
+        next_depth=list_depth+1 if kind in (12,13,17) else list_depth
+        for child in node.get('children',[]):walk(child,cell,next_depth,callout_id)
     walk(root)
     return {'blocks':blocks,'components':components,'people':[{'openId':uid,'aliases':sorted(aliases)} for uid,aliases in people.items()],
             'layout':{'blockOrder':order},'nativeTables':native_tables,'documentRepresentation':'native-current-v1'}
@@ -190,9 +270,38 @@ def refresh_layout(normalized):
     if not graph:return
     original=normalized['original'];resources={item.get('referenceId'):item for item in original.get('htmlResources',[]) if item.get('referenceId')}
     parsed=normalize_graph(normalized['source'],graph,original.get('xml',''),resources)
+    non_placeholder_ids={b['id'] for b in normalized['blocks'] if b.get('type')!='component-placeholder'}
+    drop_placeholders=set()
     for component in normalized.get('components',[]):
-        if component.get('fragmentBlockOrder') and component['id'] in parsed['layout']['blockOrder']:
-            offset=parsed['layout']['blockOrder'].index(component['id'])+1;parsed['layout']['blockOrder'][offset:offset]=component['fragmentBlockOrder']
+        cid=component['id']
+        pid='placeholder-'+cid
+        if component.get('type')=='sheet':
+            sheet_id=component.get('sheet-id') or (str(component.get('token','')).split('_')[1] if '_' in str(component.get('token','')) else None)
+            rows=[b for b in normalized['blocks'] if b.get('hostBlockId')==cid or (not b.get('hostBlockId') and b.get('type')=='sheet-row' and sheet_id and b.get('sheet')==sheet_id)]
+            if rows:
+                for b in rows:
+                    b.setdefault('hostBlockId',cid)
+                    if component.get('heading') and not b.get('sectionHeading'):
+                        b['sectionHeading']=component['heading']
+                        if not str(b.get('heading','')).startswith(component['heading']):
+                            b['heading']=f"{component['heading']} / {b['heading']}" if b.get('heading') else component['heading']
+                if not component.get('fragmentBlockOrder'):
+                    component['fragmentBlockOrder']=[b['id'] for b in rows]
+                drop_placeholders.add(pid)
+            elif not any(b.get('id')==pid for b in normalized['blocks']):
+                normalized['blocks'].append({'id':pid,'type':'component-placeholder','componentType':'sheet','originBlock':cid,'heading':component.get('heading',''),'text':'[未解析内嵌电子表格]'})
+                component['fragmentBlockOrder']=[pid]
+        elif component.get('type')!='file':
+            resolved=(component.get('resolved')=='true' or bool(component.get('nativeAcquired')) or bool(component.get('captured-asset'))
+                      or bool(component.get('excluded')) or cid in non_placeholder_ids)
+            if resolved:drop_placeholders.add(pid)
+        if component.get('fragmentBlockOrder') and cid in parsed['layout']['blockOrder']:
+            offset=parsed['layout']['blockOrder'].index(cid)+1
+            if offset<len(parsed['layout']['blockOrder']) and parsed['layout']['blockOrder'][offset]==pid:
+                offset+=1
+            parsed['layout']['blockOrder'][offset:offset]=component['fragmentBlockOrder']
+    if drop_placeholders:
+        normalized['blocks']=[b for b in normalized['blocks'] if b.get('id') not in drop_placeholders]
     normalized['layout']=parsed['layout'];components={item['id']:item for item in parsed['components']}
     positions={key:i for i,key in enumerate(parsed['layout']['blockOrder'])}
     for block in normalized['blocks']:
@@ -200,4 +309,4 @@ def refresh_layout(normalized):
             component=components[block['id']]
             for key in ('table','cellId','tableRow','tableColumn'):
                 if key in component:block[key]=component[key]
-    normalized['blocks'].sort(key=lambda block:positions.get(block['id'],len(positions)))
+    normalized['blocks'].sort(key=lambda block:positions.get(block['id'],positions.get(block.get('hostBlockId'),len(positions))))

@@ -10,6 +10,7 @@ import {
   openSync,
   closeSync,
   unlinkSync,
+  statSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -274,7 +275,41 @@ export class Store {
     const data = { commitId: pub.commitId, records };
     if (sha(canonical(data)) !== pub.indexId) throw Error('发布索引校验失败');
     atomic(path, JSON.stringify(data));
+    if (this.lockFd !== null) this.pruneDerivedSnapshots(5, [pub.indexId]);
     return data;
+  }
+  pruneDerivedSnapshots(keep = 5, protectedIds = []) {
+    const derivedDir = join(this.root, 'derived');
+    if (!existsSync(derivedDir)) return;
+    const pinned = new Set([this.publication().indexId, ...protectedIds].filter(Boolean));
+    const entries = [];
+    for (const entry of readdirSync(derivedDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const fullPath = join(derivedDir, entry.name);
+      if (/\.json\.[0-9a-f-]{36}\.tmp$/.test(entry.name)) {
+        try {
+          unlinkSync(fullPath);
+        } catch {}
+        continue;
+      }
+      if (!entry.name.endsWith('.json')) continue;
+      const id = entry.name.slice(0, -5);
+      try {
+        const stat = statSync(fullPath, { bigint: true });
+        entries.push({ id, fullPath, mtimeNs: stat.mtimeNs, pinned: pinned.has(id) });
+      } catch {}
+    }
+    entries.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (b.mtimeNs !== a.mtimeNs) return b.mtimeNs > a.mtimeNs ? 1 : -1;
+      return a.id.localeCompare(b.id, 'en');
+    });
+    const limit = Math.max(keep, pinned.size);
+    for (const item of entries.slice(limit)) {
+      try {
+        unlinkSync(item.fullPath);
+      } catch {}
+    }
   }
   repairCurrentMirror() {
     mkdirSync(this.currentDir, { recursive: true, mode: 0o700 });
@@ -553,6 +588,7 @@ export class Store {
       }
       this.snapshot = snapshot;
       this.mirrorNeedsRepair = false;
+      this.pruneDerivedSnapshots(5, [indexId]);
       return result;
     } finally {
       if (existsSync(indexFile)) unlinkSync(indexFile);

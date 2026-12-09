@@ -8,33 +8,68 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { AppError, sha } from '../../shared/storage-utils.mjs';
+import { AppError, canonical, sha } from '../../shared/storage-utils.mjs';
+import { BoundedCache } from '../../shared/bounded-cache.mjs';
 import { projectSnapshot } from '../../materials/store/material-read-scope.mjs';
 import { selectedChatAssets } from '../../shared/chat-assets.mjs';
 
 const digest = /^[a-f0-9]{64}$/;
+const mirrorCacheLimits = {
+  maxBytes: 64 * 1024 ** 2,
+  maxEntryBytes: 32 * 1024 ** 2,
+  maxEntries: 128,
+};
 function atomic(path, value) {
   const temporary = path + '.' + randomUUID() + '.pending';
   writeFileSync(temporary, value, { flag: 'wx', mode: 0o600 });
   renameSync(temporary, path);
 }
+function manifestCore(manifest) {
+  if (!manifest || typeof manifest !== 'object') return null;
+  const { id: _id, requestId: _requestId, createdAt: _createdAt, ...rest } = manifest;
+  return rest;
+}
 
 /** Consumer-owned cache. The shared database and collection cursors stay private
  * to the data service; cached immutable bytes keep existing citations readable. */
 export class MaterialMirror {
+  #savedRef = null;
+  #savedCanonical = null;
+
   constructor(root, client) {
     this.root = join(root, 'material-cache');
     this.rawRoot = join(this.root, 'raw');
     this.client = client;
     this.readOnly = true;
-    this.cache = new Map();
+    this.cache = new BoundedCache(mirrorCacheLimits);
     this.remote = true;
     mkdirSync(this.rawRoot, { recursive: true, mode: 0o700 });
     this.stateFile = join(this.root, 'catalog.json');
-    this.state = existsSync(this.stateFile)
+    const hasFile = existsSync(this.stateFile);
+    this.state = hasFile
       ? JSON.parse(readFileSync(this.stateFile, 'utf8'))
       : { schemaVersion: 1, manifest: null, sources: {}, aliases: {}, versions: {} };
     if (this.state.schemaVersion !== 1) throw new AppError('本体资料缓存版本不兼容', 500);
+    if (hasFile) {
+      this.#savedRef = this.state;
+      this.#savedCanonical = canonical(this.state);
+    }
+  }
+  #saveState(next) {
+    const nextCanonical = canonical(next);
+    const currentCanonical =
+      this.#savedRef === this.state ? this.#savedCanonical : canonical(this.state);
+    if (existsSync(this.stateFile) && nextCanonical === currentCanonical) {
+      this.state = next;
+      this.#savedRef = next;
+      this.#savedCanonical = nextCanonical;
+      return false;
+    }
+    atomic(this.stateFile, JSON.stringify(next));
+    this.state = next;
+    this.#savedRef = next;
+    this.#savedCanonical = nextCanonical;
+    return true;
   }
   removeSources(sources, cutoff, cursor) {
     const next = structuredClone(this.state),
@@ -74,8 +109,7 @@ export class MaterialMirror {
     if (assets.size)
       for (const entries of Object.values(next.versions))
         for (const v of entries) collect(v.snapshotId, kept);
-    atomic(this.stateFile, JSON.stringify(next));
-    this.state = next;
+    this.#saveState(next);
     for (const hash of hashes) {
       this.cache.delete(hash);
       const path = join(this.rawRoot, hash + '.json');
@@ -88,10 +122,14 @@ export class MaterialMirror {
       }
   }
   releaseSources(ids) {
+    let changed = false;
     const next = structuredClone(this.state);
-    for (const id of ids) if (next.removals?.[id]) next.removals[id].blocked = false;
-    atomic(this.stateFile, JSON.stringify(next));
-    this.state = next;
+    for (const id of ids)
+      if (next.removals?.[id]?.blocked) {
+        next.removals[id].blocked = false;
+        changed = true;
+      }
+    if (changed) this.#saveState(next);
   }
   assertCurrentManifest(manifest) {
     for (const source of manifest.sources) {
@@ -155,6 +193,11 @@ export class MaterialMirror {
         files: new Set([...(assets.media || []), ...(assets.attachments || [])].map(row => row.id)),
         people: new Set((snapshot.people || []).map(person => person.openId)),
       };
+      if (this.citationScopes.size >= 128)
+        this.citationScopes.delete(this.citationScopes.keys().next().value);
+      this.citationScopes.set(key, scope);
+    } else {
+      this.citationScopes.delete(key);
       this.citationScopes.set(key, scope);
     }
     return scope.snapshot;
@@ -203,14 +246,15 @@ export class MaterialMirror {
   }
   readSnapshot(id) {
     if (!digest.test(id || '')) throw new AppError('快照编号无效');
-    if (!this.cache.has(id)) {
-      const path = join(this.rawRoot, id + '.json');
-      if (!existsSync(path)) throw new AppError('此原文尚未通过资料接口读取，请刷新资料连接', 409);
-      const raw = readFileSync(path, 'utf8');
-      if (sha(raw) !== id) throw new AppError('本体资料缓存校验失败', 500);
-      this.cache.set(id, JSON.parse(raw));
-    }
-    return this.cache.get(id);
+    const cached = this.cache.get(id);
+    if (cached !== undefined) return cached;
+    const path = join(this.rawRoot, id + '.json');
+    if (!existsSync(path)) throw new AppError('此原文尚未通过资料接口读取，请刷新资料连接', 409);
+    const raw = readFileSync(path, 'utf8');
+    if (sha(raw) !== id) throw new AppError('本体资料缓存校验失败', 500);
+    const parsed = JSON.parse(raw);
+    this.cache.set(id, parsed, Buffer.byteLength(raw));
+    return parsed;
   }
   async refresh({
     requestId = 'consumer-' + randomUUID(),
@@ -306,9 +350,14 @@ export class MaterialMirror {
       );
       next.catalogBatch = authority.batch;
     }
-    if (adopt) next.manifest = manifest;
-    atomic(this.stateFile, JSON.stringify(next));
-    this.state = next;
+    if (adopt) {
+      next.manifest =
+        this.state.manifest &&
+        canonical(manifestCore(manifest)) === canonical(manifestCore(this.state.manifest))
+          ? this.state.manifest
+          : manifest;
+    }
+    this.#saveState(next);
     return structuredClone(manifest);
   }
   async prefetch(sourceId, snapshotId, manifestId = null) {
@@ -364,15 +413,16 @@ export class MaterialMirror {
       throw new AppError('历史引用来源身份不一致', 422);
     if (this.state.removals?.[this.resolveId(sourceId)]?.blocked)
       throw new AppError('来源已删除', 404);
-    atomic(join(this.rawRoot, snapshotId + '.json'), value.raw);
+    const rawPath = join(this.rawRoot, snapshotId + '.json');
+    if (!existsSync(rawPath)) atomic(rawPath, value.raw);
+    this.cache.set(snapshotId, snapshot, Buffer.byteLength(value.raw));
     const next = structuredClone(this.state);
     if (!next.sources[value.sourceId]) next.sources[value.sourceId] = value.source;
     next.aliases[sourceId] = value.sourceId;
     const versions = (next.versions[value.sourceId] ||= []);
     if (!versions.some(version => version.snapshotId === snapshotId))
       versions.push({ snapshotId, capturedAt: snapshot.source?.capturedAt || null });
-    atomic(this.stateFile, JSON.stringify(next));
-    this.state = next;
+    this.#saveState(next);
   }
   async asset(sourceId, snapshotId, asset) {
     if (!/^[a-f0-9]{64}\.[a-z0-9]+$/.test(asset || '')) throw new AppError('附件编号无效');

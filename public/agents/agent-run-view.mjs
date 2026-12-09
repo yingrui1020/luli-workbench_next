@@ -25,7 +25,64 @@ import {
   activeRunStatus,
   runStatus,
 } from '../materials/material-sync-ui.mjs';
+import { utilityButton, listActions } from '../core/list-controls.mjs';
 import { routeHash } from '../core/workbench-route.mjs';
+
+const isRunningTask = status =>
+  activeRunStatus(status) && status !== 'waiting' && status !== '已暂停';
+
+function hasSubtaskCandidates(run, batch = null) {
+  if (!run) return false;
+  if (run.hasPendingProposals || run.pendingProposalCount > 0 || run.candidateCount > 0)
+    return true;
+  if (
+    (run.records || []).some(
+      rec =>
+        rec &&
+        !['skipped', '已跳过', 'dismissed', '未采纳'].includes(rec.state) &&
+        rec.verb !== '跳过' &&
+        rec.kind !== 'skip'
+    )
+  )
+    return true;
+  if (
+    (batch?.items || []).some(
+      it => it.runId === run.runId && (it.state === 'pending' || it.state === '尚未发布')
+    )
+  )
+    return true;
+  return false;
+}
+
+export function subtaskRecoveryButtons(run, batchId = '', batch = null, style = 'inline-action') {
+  if (!run?.runId) return '';
+  const status = run.status;
+  const pausedOrStopped = [
+    'waiting',
+    'stopped',
+    'interrupted',
+    '已暂停',
+    '已停止',
+    '已中断',
+  ].includes(status);
+  const failed = ['failed', '执行失败', '失败'].includes(status);
+  if (!pausedOrStopped && !failed) return '';
+  const attrs = dat('run-id', run.runId) + (batchId ? ' ' + dat('batch-id', batchId) : '');
+  if (pausedOrStopped) {
+    return (
+      b('继续执行', 'history-run-control', attrs + ' data-control="continue_run"', style) +
+      (hasSubtaskCandidates(run, batch)
+        ? b(
+            '先行送审已提候选',
+            'history-run-control',
+            attrs + ' data-control="review_partial"',
+            style
+          )
+        : '')
+    );
+  }
+  return b('重新执行任务', 'history-run-control', attrs + ' data-control="retry_run"', style);
+}
 
 const sources = [
   ['all', '全部'],
@@ -173,7 +230,7 @@ function list(state, tools, extra) {
     .map(row => {
       const action = row.batch ? 'agent-batch' : 'agent-run';
       const attrs = dat('id', row.id);
-      const live = activeRunStatus(row.status);
+      const live = isRunningTask(row.status);
       const participants = row.agentIds || [
         { id: 'ontology-manager', name: row.agent, model: row.model, effort: row.effort },
         ...(row.reviewer
@@ -278,7 +335,7 @@ function list(state, tools, extra) {
     )}
     ${selector('history-source', sources, f.source, '触发来源')}${selector('history-status', statusOptions, f.status, '状态')}
     ${policyPill}
-    </div><div class="head-actions">${quickSweep}${quickPublish}${tools || ''}</div></div>
+    </div><div class="head-actions">${quickSweep}${quickPublish}${tools || listActions({ tools: utilityButton('刷新记录', 'agent-refresh') })}</div></div>
     <section class="rh-paper rh-list">${table(
       [
         '任务批次',
@@ -414,14 +471,46 @@ function detailToolbar(upstream = '', stop = '') {
 
 function taskActions(raw, ontology) {
   const r = raw.history;
-  if (raw.replay || r.status === '已发布') return '';
+  if (!r || raw.replay || r.status === '已发布') return '';
   const id = dat('id', r.id);
-  if (activeRunStatus(raw.status))
+  if (isRunningTask(raw.status))
     return b('补充要求', 'agent-instruct', id) + b('停止', 'agent-stop', id);
-  const questions = raw.hasOpenQuestions
-    ? `<a class="content-link" href="${e(routeHash({ module: 'ontology', view: 'review', ontology }))}">去待确认填写答复</a>`
-    : '';
-  if (raw.reviewProgress?.checkpoint) return questions + b('指定修订条目', 'agent-directed', id);
+  const hasIssues = Boolean(raw.issues?.length);
+  const questions =
+    raw.hasOpenQuestions && !hasIssues
+      ? `<a class="content-link" href="${e(routeHash({ module: 'ontology', view: 'review', ontology }))}">去待确认填写答复</a>`
+      : '';
+  if (raw.reviewProgress?.checkpoint || raw.reviewCheckpoint)
+    return questions + b('指定修订条目', 'agent-directed', id);
+  const pausedOrStopped =
+    ['waiting', 'stopped', 'interrupted'].includes(raw.status) ||
+    ['已暂停', '已停止', '已中断'].includes(r.status);
+  const hasPendingCandidates =
+    Boolean(raw.hasPendingProposals || raw.pendingProposalCount > 0) ||
+    (r.items || []).some(it => it.state === 'pending' || it.state === '尚未发布');
+  if (pausedOrStopped) {
+    const attrs = dat('run-id', r.id) + (raw.batchId ? ' ' + dat('batch-id', raw.batchId) : '');
+    return (
+      questions +
+      b('继续执行', 'agent-continue', id) +
+      (hasPendingCandidates
+        ? b(
+            '先行送审已提候选',
+            'history-run-control',
+            attrs + ' data-control="review_partial"',
+            'secondary'
+          )
+        : '')
+    );
+  }
+  const failed = raw.status === 'failed' || r.status === '执行失败' || r.status === '失败';
+  if (failed) {
+    const attrs = dat('run-id', r.id) + (raw.batchId ? ' ' + dat('batch-id', raw.batchId) : '');
+    return (
+      questions + b('重新执行任务', 'history-run-control', attrs + ' data-control="retry_run"')
+    );
+  }
+  if (hasIssues) return '';
   return questions || b(raw.status === 'completed' ? '再次执行' : '继续执行', 'agent-continue', id);
 }
 
@@ -498,7 +587,7 @@ function detail(state, raw) {
       ? raw.unarchivedNotes
       : (raw.gaps || []).map(g => (typeof g === 'string' ? g : g?.description || g?.reason))
   ).filter(Boolean);
-  const actions = raw.issues?.length ? '' : taskActions(raw, state.ontology);
+  const actions = taskActions(raw, state.ontology);
   return `<div class="workspace-body rh-batch-detail">${detailToolbar(parentLink)}
     <section class="rh-paper rh-batch-panel" aria-label="任务概览"><div class="rh-heading rh-panel-head">
       <h2>${e(view.title)}</h2><div class="head-actions">${runStatus(raw.status || r.status, r.replay ? '隔离回放 · 只读' : r.status)}${actions}</div></div>
@@ -572,7 +661,7 @@ function batchDetail(state, batch) {
   const runs = batchRows(batch);
   const { prep, wrap, overview: overviewRows } = batch.steps || {};
   const step2Runs = batch.steps?.step2Runs || [];
-  const active = activeRunStatus(batch.status);
+  const active = isRunningTask(batch.status);
   const count = batch.concurrency ?? 1;
   const syncLink = batch.syncRunId
     ? `<a class="content-link" href="${e(routeHash({ module: 'materials', view: 'collection', id: batch.syncRunId }))}">查看上游采集运行记录</a>`
@@ -581,7 +670,7 @@ function batchDetail(state, batch) {
   const incompleteStep = batch.incompleteTasks?.some(task =>
     step2Runs.some(row => row.runId === task.runId)
   );
-  const step2Status = step2Runs.some(item => activeRunStatus(item.status))
+  const step2Status = step2Runs.some(item => isRunningTask(item.status))
     ? 'running'
     : incompleteStep
       ? 'partial'
@@ -606,7 +695,8 @@ function batchDetail(state, batch) {
     const model = { model: run.model || run.call?.model, effort: run.effort || run.call?.effort };
     const data = dat('key', run.key);
     const canOpen = run.runId || run.call;
-    const canStop = sub && activeRunStatus(run.status) && run.runId;
+    const canStop = sub && isRunningTask(run.status) && run.runId;
+    const recovery = sub ? subtaskRecoveryButtons(run, batch.id, batch, 'inline-action') : '';
     const title =
       run.kind === 'execute' && run.runId
         ? `<a class="content-link rh-clip" href="${historyHref(batch.ontologyId, run.runId)}" title="${e(titleWithVersion(run))}" data-tip="${e(titleWithVersion(run))}">${e(run.title || '任务详情')}</a>`
@@ -619,7 +709,7 @@ function batchDetail(state, batch) {
       <td class="rh-number">${duration(run.durationMs)}</td><td class="rh-number">${wan(run.tokens)}</td>
       <td class="rh-actions">${canOpen ? b('详情', 'history-batch-call', data + ' data-tab="info"', 'inline-action') : ''}
         ${run.call ? b('会话记录', 'history-batch-call', data + ' data-tab="codex"', 'inline-action') : ''}
-        ${canStop ? b('停止', 'history-stop-lane', dat('id', batch.id) + ' ' + dat('run-id', run.runId), 'inline-action danger') : ''}</td></tr>`;
+        ${canStop ? b('停止', 'history-stop-lane', dat('id', batch.id) + ' ' + dat('run-id', run.runId), 'inline-action danger') : ''}${recovery}</td></tr>`;
   };
   const step = `<tr class="is-step-parent"><td><div class="rh-step-title"><span class="badge">步骤 ${prep ? 2 : 1}</span>
     ${b(`${count > 1 ? '并发执行与核验' : '知识提炼与审查'} <span aria-hidden="true">${options.expanded ? '▾' : '▸'}</span>`, 'history-steps-toggle', `aria-expanded="${options.expanded}"`, 'inline-action rh-step-toggle')}</div></td>
@@ -828,11 +918,18 @@ function codexTurns(call) {
     : '<p class="scope">这次调用没有保存会话正文。</p>';
 }
 
-export function batchRunDrawerView(row, agent, tab = 'info', call = row.call) {
+export function batchRunDrawerView(
+  row,
+  agent,
+  tab = 'info',
+  call = row.call,
+  batchId = row.batchId || ''
+) {
   const thread = call?.thread || call?.threadId;
   const copy = thread
     ? b('复制会话 ID', 'agent-copy-session', dat('id', thread), 'inline-action')
     : '';
+  const recovery = subtaskRecoveryButtons(row, batchId, null, 'secondary');
   const tabs = [
     ['info', '信息与结果'],
     ['codex', 'Codex 会话记录'],
@@ -876,7 +973,7 @@ export function batchRunDrawerView(row, agent, tab = 'info', call = row.call) {
             : '<p class="scope">该步骤尚未发起 Codex 会话。</p>'
           : `<dl class="rh-fields">${facts.map(([key, value]) => field(key, value)).join('')}</dl>${batchArtifacts(row)}`
       }
-    </div><footer class="rh-drawer-footer"><span class="small muted">单次 Agent 执行记录</span>${b('关闭', 'history-close', '', 'primary')}</footer>`;
+    </div><footer class="rh-drawer-footer"><span class="small muted">单次 Agent 执行记录</span><div class="head-actions">${recovery}${b('关闭', 'history-close', '', 'primary')}</div></footer>`;
 }
 
 function callForSegment(row, key) {
@@ -928,7 +1025,20 @@ function issueDrawerView(issue, queue = []) {
     return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">确认发布 · ${e(issue.title || '待发布候选')}</h2><p class="small muted">${subtitle}</p></div>${b('关闭', 'history-close')}</div>
       <div class="rh-issue-drawer-body">
         ${issue.summary ? `<p>${e(issue.summary)}</p>` : ''}
-        ${issue.targetChanged ? '<p class="form-error">相关对象已有更新，请刷新核对后再发布。</p>' : ''}
+        ${
+          issue.targetChanged
+            ? `<div class="rh-issue-line is-warning"><span class="form-error">相关对象已有更新，请刷新核对后再发布。</span>${b(
+                '核对并刷新依赖',
+                'history-publish-refresh',
+                dat('id', issue.id) +
+                  ' ' +
+                  dat('proposal-id', issue.proposalId || '') +
+                  ' ' +
+                  dat('ontology', issue.ontologyId || ''),
+                'secondary'
+              )}</div>`
+            : ''
+        }
         <section class="rh-drawer-section"><h3>通过审查的条目（${issue.recordIds?.length || 0} / ${issue.totalCount || issue.recordIds?.length || 0}）</h3>${records || '<p class="muted">暂无条目预览</p>'}</section>
         <p id="rh-issue-error" class="form-error" role="alert"></p>
       </div>
@@ -1139,12 +1249,78 @@ export function createHistoryController({ state, go, render, reload, control, ro
       try {
         await control({
           id: d.id,
+          batchId: d.id,
           action: d.runId ? 'stop_lane' : 'stop',
           ...(d.runId ? { runId: d.runId } : {}),
         });
       } finally {
         node.disabled = false;
       }
+      return true;
+    }
+    if (action === 'history-run-control' && api) {
+      const runId = d.runId;
+      const batchId =
+        d.batchId || (state.batchDetail?.id && state.batch === '1' ? state.batchDetail.id : '');
+      const ctrl = d.control;
+      if (!runId || !ctrl) return true;
+      node.disabled = true;
+      try {
+        if (batchId) {
+          await api('/api/agent/batch/control', {
+            id: batchId,
+            batchId,
+            action: ctrl,
+            runId,
+          });
+        } else {
+          const singleAction = ctrl === 'review_partial' ? 'review-partial' : 'continue';
+          await api('/api/agent/control', { id: runId, action: singleAction });
+        }
+        toast?.(
+          ctrl === 'review_partial'
+            ? '已将当前已提候选先行送交独立审查'
+            : ctrl === 'retry_run'
+              ? '已重新启动该任务'
+              : '任务已恢复继续执行'
+        );
+        if (dialog?.open) close();
+        await reload();
+      } finally {
+        if (node.isConnected) node.disabled = false;
+      }
+      return true;
+    }
+    if (action === 'history-publish-refresh' && dialog?.open && api) {
+      const errBox = dialog.querySelector('#rh-issue-error');
+      node.disabled = true;
+      if (errBox) errBox.textContent = '';
+      try {
+        await api('/api/proposals/refresh-bases', {
+          ontologyId: d.ontology || state.ontology,
+          proposalId: d.proposalId,
+        });
+        toast?.('已刷新关联对象依赖，请确认后发布');
+        await reload();
+        const pool = [
+          ...(state.batchDetail?.issues || []),
+          ...(state.agentDetail?.issues || []),
+          ...(state.runIssues?.publishables || []),
+        ];
+        const updated = pool.find(item => item.id === d.id && item.type === 'publish');
+        if (updated && dialog?.open) {
+          const byId = new Map(pool.map(item => [item.id, item]));
+          const queue = [...byId.values()].filter(item => item.type === 'publish');
+          dialog.innerHTML = issueDrawerView(updated, queue);
+        } else {
+          close();
+        }
+      } catch (err) {
+        if (errBox) errBox.textContent = err.message || '刷新依赖未完成';
+      } finally {
+        if (node.isConnected) node.disabled = false;
+      }
+      return true;
     }
     if (action === 'history-issue') {
       const pool = [
@@ -1279,7 +1455,7 @@ export function createHistoryController({ state, go, render, reload, control, ro
       const pool = [
         ...(state.runIssues?.systems || []),
         ...(state.batchDetail?.issues || []),
-        ...(state.runDetail?.issues || []),
+        ...(state.agentDetail?.issues || state.runDetail?.issues || []),
       ];
       const issue = pool.find(item => item.id === d.id);
       if (!issue) return true;
@@ -1353,9 +1529,15 @@ export function createHistoryController({ state, go, render, reload, control, ro
       }
       if (isBatch) {
         const call = callForSegment(row, d.call) || row.call;
-        batchPane = { row, agent: batchAgent(state, batch, row), call };
+        batchPane = { row, agent: batchAgent(state, batch, row), call, batchId: batch?.id || '' };
         dialog.classList.add('rh-batch-drawer');
-        dialog.innerHTML = batchRunDrawerView(row, batchPane.agent, d.tab || 'info', call);
+        dialog.innerHTML = batchRunDrawerView(
+          row,
+          batchPane.agent,
+          d.tab || 'info',
+          call,
+          batchPane.batchId
+        );
       } else {
         batchPane = null;
         dialog.classList.remove('rh-batch-drawer');
@@ -1371,7 +1553,8 @@ export function createHistoryController({ state, go, render, reload, control, ro
           batchPane.row,
           batchPane.agent,
           d.tab,
-          batchPane.call
+          batchPane.call,
+          batchPane.batchId
         );
       else
         drawer(

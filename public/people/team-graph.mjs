@@ -863,6 +863,14 @@ export function createTeamExplorer(ctx) {
       selected: [focus],
       pinned: valid ? saved.pinned || [] : [],
     };
+    if (!workspace && !valid && requestedOpen.length) {
+      activeConfig.branchState = { expanded: unique([graph.root, ...requestedOpen]) };
+      activeConfig.positions =
+        saved?.positions && Object.keys(saved.positions).length
+          ? saved.positions
+          : { [graph.root]: { x: 0, y: 0 } };
+      activeConfig.viewport = saved?.viewport || { zoom: 1, pan: { x: 0, y: 0 } };
+    }
     if (workspace) {
       const { config, business } = workspace,
         stored = config.teamOverlay;
@@ -1013,9 +1021,7 @@ export function createTeamExplorer(ctx) {
       );
     }
     if (!workspace && !valid && requestedOpen.length) {
-      for (const id of requestedOpen) if (!last.expanded.includes(id)) canvas.toggle(id);
       canvas.select(graph.nodes.has(focus) ? focus : graph.root);
-      if (requestedOpen.length > 1) canvas.fit();
     }
     if (
       focus &&
@@ -1262,9 +1268,39 @@ export function createTeamExplorer(ctx) {
         );
       else {
         const selected = last.selected;
-        for (const id of teams) if (open.includes(id) === Boolean(close)) canvas.toggle(id);
-        if (last.visible.includes(selected)) pick(selected, false);
-        else canvas.select(graph.root);
+        const toToggle = teams.filter(id => open.includes(id) === Boolean(close));
+        if (toToggle.length <= 1) {
+          for (const id of toToggle) canvas.toggle(id);
+          if (last.visible.includes(selected)) pick(selected, false);
+          else canvas.select(graph.root);
+        } else {
+          const nextBranches = close
+            ? open.filter(id => id !== graph.root && !teams.includes(id))
+            : unique([...open.filter(id => id !== graph.root), ...teams]);
+          const keepBearings = Object.fromEntries(
+            Object.entries(last.snapshot?.positions || {}).filter(
+              ([id]) => id === graph.root || teams.includes(id) || activeConfig.pinned.includes(id)
+            )
+          );
+          capture();
+          try {
+            sessionStorage.setItem(
+              key,
+              JSON.stringify({
+                positions: Object.keys(keepBearings).length
+                  ? keepBearings
+                  : { [graph.root]: { x: 0, y: 0 } },
+                viewport: { zoom: 1, pan: { x: 0, y: 0 } },
+                pinned: activeConfig.pinned,
+              })
+            );
+          } catch {}
+          state.teamOpen = nextBranches.join(',') || 'none';
+          state.teamFocus = graph.nodes.has(selected) ? selected : graph.root;
+          url(true);
+          render();
+          document.querySelector('[data-action="team-rosters"]')?.focus({ preventScroll: true });
+        }
       }
     }
     if (action === 'team-toggle') canvas?.toggle(data.id);

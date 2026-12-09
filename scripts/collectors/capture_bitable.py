@@ -69,12 +69,50 @@ def display_cell(value):
     if isinstance(value, str):
         return value
     if isinstance(value, list):
-        return '、'.join(display_cell(item) for item in value)
+        return '、'.join(part for part in (display_cell(item) for item in value) if part != '')
     if isinstance(value, dict):
+        link = value.get('link') if isinstance(value.get('link'), str) and value.get('link').strip() else None
+        label = value.get('name') if isinstance(value.get('name'), str) else value.get('text') if isinstance(value.get('text'), str) else None
+        if link:
+            clean_link = link.strip()
+            clean_label = label.strip() if label else ''
+            return f'{clean_label} ({clean_link})' if clean_label and clean_label != clean_link else clean_link
         for key in ('name', 'text'):
             if isinstance(value.get(key), str):
                 return value[key]
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def collect_cell_people(value, field_type, people_map):
+    found = []
+    is_user_field = str(field_type or '').lower() in ('user', 'person', 'created_user', 'modified_user', '11', '1003', '1004')
+
+    def visit(item):
+        if isinstance(item, list):
+            for entry in item:
+                visit(entry)
+        elif isinstance(item, dict):
+            uid = item.get('open_id') or item.get('openId') or item.get('user_id') or item.get('id')
+            if not isinstance(uid, str) or not uid.strip():
+                return
+            uid = uid.strip()
+            non_person_prefix = uid.startswith(('opt', 'rec', 'tbl', 'vew', 'fld', 'doc', 'sht', 'bascn'))
+            is_person = (
+                bool(re.fullmatch(r'ou_[A-Za-z0-9_-]+', uid))
+                or ('open_id' in item or 'openId' in item)
+                or (is_user_field and not non_person_prefix)
+                or (any(k in item for k in ('en_name', 'email', 'avatar_url')) and not non_person_prefix)
+            )
+            if is_person:
+                name = item.get('name') or item.get('en_name') or item.get('text') or ''
+                bucket = people_map.setdefault(uid, set())
+                if isinstance(name, str) and name.strip():
+                    bucket.add(name.strip())
+                if uid not in found:
+                    found.append(uid)
+
+    visit(value)
+    return found
 
 
 def capture_view(source, call):
@@ -118,15 +156,26 @@ def capture_view(source, call):
     if read_view(call, args, scope['viewId']) != view:
         raise RuntimeError('多维表格视图在获取期间变化，请重试')
     labels = [field['name'] for field in fields]
+    field_types = [field['type'] for field in fields]
     title = ' · '.join(part for part in (base.get('name'), table.get('name'), view.get('name')) if part) or source.get('title')
     blocks = []
+    people_map = {}
     for record_id, values in records.items():
         cells = [display_cell(value) for value in values]
-        blocks.append({'id': record_id, 'type': 'row', 'heading': view.get('name'), 'columnLabels': labels, 'cells': cells,
-                       'text': '\n'.join(f'{name}：{value}' for name, value in zip(labels, cells) if value)})
+        row_people = []
+        for value, ftype in zip(values, field_types):
+            for uid in collect_cell_people(value, ftype, people_map):
+                if uid not in row_people:
+                    row_people.append(uid)
+        row_block = {'id': record_id, 'type': 'row', 'heading': view.get('name'), 'columnLabels': labels, 'cells': cells,
+                     'text': '\n'.join(f'{name}：{value}' for name, value in zip(labels, cells) if value)}
+        if row_people:
+            row_block['personOpenIds'] = row_people
+        blocks.append(row_block)
     if not blocks and fields:
         blocks.append({'id': 'view-fields', 'type': 'paragraph', 'heading': view.get('name'),
                        'text': '当前视图没有记录。字段：' + '、'.join(labels)})
+    people = [{'openId': uid, 'aliases': sorted(names)} for uid, names in people_map.items()]
     source.update(title=title, revision=revision, status='read', capturedAt=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                   coverage={'scope': '指定多维表格视图', 'complete': True, 'completeWithinScope': True,
                             'paginationComplete': True, 'blocks': len(blocks), 'fields': len(fields),
@@ -135,4 +184,4 @@ def capture_view(source, call):
                            'view': view, 'fields': fields, 'records': [{'id': key, 'values': value} for key, value in records.items()],
                            'queryContext': query, 'nativeRevision': native_revision, 'timezone': timezone, 'url': source['url']}}
     return {'source': source, 'normalized': {'source': source, 'original': original, 'blocks': blocks,
-            'components': [], 'people': [], 'media': [], 'attachments': [], 'comments': []}}
+            'components': [], 'people': people, 'media': [], 'attachments': [], 'comments': []}}

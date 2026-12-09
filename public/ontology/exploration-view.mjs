@@ -142,6 +142,45 @@ export function createExplorationView(ctx) {
     persist();
     render();
   }
+  function syncNetworkSelection() {
+    persist();
+    if (!network || network.isBranchCanvas) {
+      render();
+      return;
+    }
+    const value = current(),
+      config = value.config;
+    network.setHighlight(config.selected, value.emphasis || []);
+    network.pin(config.pinned);
+    const panel =
+        typeof document !== 'undefined' ? document.querySelector?.('.graph-workspace') : null,
+      aside = panel?.querySelector?.('.exploration-inspector');
+    if (!aside) return;
+    const foot = panel.querySelector?.('.graph-footer');
+    if (foot?.lastElementChild) {
+      const pinnedSet = new Set(config.pinned);
+      const visibleNodes = graph().nodes;
+      foot.lastElementChild.textContent = `${config.selected.length} 个选中 · ${visibleNodes.filter(n => pinnedSet.has(n.id)).length} 个固定`;
+    }
+    const prevContent = aside.querySelector?.('.inspector-content');
+    const prevKey = prevContent?.dataset?.scrollKey || '';
+    const prevScroll = prevContent?.scrollTop || 0;
+    const focusAction =
+      typeof document !== 'undefined'
+        ? document.activeElement?.closest?.('.exploration-inspector [data-action]')?.dataset?.action
+        : '';
+    const tpl = document.createElement('template');
+    tpl.innerHTML = inspector(config);
+    const next = tpl.content.firstElementChild;
+    const nextContent = next?.querySelector?.('.inspector-content');
+    aside.replaceWith(next);
+    if (nextContent && nextContent.dataset.scrollKey === prevKey) {
+      nextContent.scrollTop = prevScroll;
+    }
+    if (focusAction) {
+      next?.querySelector?.(`[data-action="${focusAction}"]`)?.focus({ preventScroll: true });
+    }
+  }
   function settings(value) {
     const config = value.config;
     if (usesBranches(config))
@@ -412,16 +451,16 @@ export function createExplorationView(ctx) {
       onDragPin: id => {
         config.pinned = [...new Set([...config.pinned, id])];
         config.selected = [id];
-        update();
+        syncNetworkSelection();
       },
       onChange: snapshot => {
-        config.positions = { ...config.positions, ...snapshot.positions };
-        config.viewport = snapshot.viewport;
+        if (snapshot.positions) config.positions = { ...config.positions, ...snapshot.positions };
+        if (snapshot.viewport) config.viewport = snapshot.viewport;
         persist();
       },
       onSelect: ids => {
         config.selected = ids;
-        update();
+        syncNetworkSelection();
       },
       onEdge: id => {
         const edge = data.edges.find(x => x.id === id);
@@ -804,14 +843,13 @@ export function createExplorationView(ctx) {
     }
     if (action === 'ex-clear-selection') {
       config.selected = [];
-      update();
+      syncNetworkSelection();
     }
     if (action === 'ex-pin') {
       config.pinned = config.selected.every(id => config.pinned.includes(id))
         ? config.pinned.filter(id => !config.selected.includes(id))
         : [...new Set([...config.pinned, ...config.selected])];
-      network?.pin(config.pinned);
-      update();
+      syncNetworkSelection();
       toast('固定状态已更新');
     }
     if (action === 'ex-remove') {
@@ -912,7 +950,7 @@ export function createExplorationView(ctx) {
       value.emphasis = target.checked
         ? [...new Set([...(value.emphasis || []), target.dataset.exEmphasis])]
         : value.emphasis.filter(k => k !== target.dataset.exEmphasis);
-      update();
+      syncNetworkSelection();
       return true;
     }
     if (target.hasAttribute('data-ex-isolated')) {
@@ -1009,7 +1047,7 @@ export function createExplorationView(ctx) {
     }
     if (state.view === 'graph' && current().config.selected.length) {
       current().config.selected = [];
-      update();
+      syncNetworkSelection();
       return true;
     }
     return false;

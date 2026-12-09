@@ -183,7 +183,7 @@ export function resetOntology(store, input, context, op) {
             ? { ...r, ontologyIds: r.ontologyIds.filter(id => id !== ontology.id) }
             : r
     );
-  return store.publish(records, {
+  const result = store.publish(records, {
     action: 'reset-ontology',
     recordId: ontology.id,
     actor: 'human',
@@ -242,6 +242,8 @@ export function resetOntology(store, input, context, op) {
       );
     },
   });
+  store.pruneDerivedSnapshots?.(1, [result.indexId]);
+  return result;
 }
 
 export function pendingClaimDrafts(store, ontologyId) {

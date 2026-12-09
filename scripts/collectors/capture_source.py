@@ -1,5 +1,5 @@
-import datetime,hashlib,json,os,re,shutil,subprocess,sys,urllib.parse,xml.etree.ElementTree as ET
-from parse_sources import normalize,sheet_blocks
+import copy,datetime,hashlib,json,os,re,shutil,subprocess,sys,urllib.parse,xml.etree.ElementTree as ET
+from parse_sources import expand_sheet_merges,normalize,sheet_blocks
 from html_source import archive_html,attach_html
 
 ENV=dict(os.environ,LARKSUITE_CLI_NO_UPDATE_NOTIFIER='1',LARKSUITE_CLI_NO_SKILLS_NOTIFIER='1')
@@ -216,25 +216,36 @@ def capture(source, *, defer_attachments=False):
             expanded=''.join(ET.tostring(item,encoding='unicode') for item in expanded_root)
             normalized=normalize(source,expanded)
             normalized['layout']={'blockOrder':[item.get('id') for item in expanded_root.iter() if item.get('id')]}
-        books={};wanted=[]
+        books={};wanted=[];sheet_hosts={}
         html_coverage=attach_html(normalized,originals.get('htmlResources',[]))
         for component in normalized['components']:
             if component['type']=='sheet':
                 raw=component.get('token','');sheet=component.get('sheet-id');parts=raw.split('_');
-                if sheet:wanted.append((raw,sheet))
-                elif len(parts)==2:wanted.append(tuple(parts))
+                pair=None
+                if sheet:pair=(raw,sheet)
+                elif len(parts)==2:pair=tuple(parts)
                 else:warnings.append('表格标识未解析')
-    else:raise RuntimeError('暂不支持这种飞书资料类型')
+                if pair:
+                    wanted.append(pair)
+                    sheet_hosts.setdefault(pair,[]).append(component)
+    else:
+        raise RuntimeError('暂不支持这种飞书资料类型')
+    if kind!='docx':sheet_hosts={}
     for workbook,sheet in dict.fromkeys(wanted):
         try:
             if workbook not in books:books[workbook]=run(['sheets','+workbook-info','--spreadsheet-token',workbook])['data']
             info=next(s for s in books[workbook]['sheets'] if s['sheet_id']==sheet);rows=info['row_count'];cols=info['column_count']
             blocks,pages=read_sheet(workbook,sheet,info)
+            structure=None
+            try:
+                structure=run(['sheets','+sheet-info','--spreadsheet-token',workbook,'--sheet-id',sheet,'--include','merges'])['data']
+            except Exception:
+                structure=None
             selected_sheet=urllib.parse.parse_qs(url.query).get('sheet',[])
             if sheet in selected_sheet or sheet in roster_sheets:
                 try:
+                    if structure is None:raise ValueError('未取得合并格信息')
                     from parse_sources import attach_roster_cells
-                    structure=run(['sheets','+sheet-info','--spreadsheet-token',workbook,'--sheet-id',sheet,'--include','merges'])['data']
                     captured={}
                     for page in pages:
                         meta=page['manifest']
@@ -257,9 +268,42 @@ def capture(source, *, defer_attachments=False):
                     for block in blocks:
                         block.pop('cellPeople',None);block.pop('cellDisplayNames',None);block.pop('mergedCells',None)
                     warnings.append('本次未核齐名册账号或合并范围，人员分工需核对原格')
-            normalized['blocks'].extend(blocks);originals['tables'].extend(pages)
+            if isinstance(structure,dict):
+                merges=structure.get('merged_cells') or structure.get('merges') or []
+                if merges:
+                    expand_sheet_merges(blocks,merges,update_cells=(sheet not in roster_sheets))
+            hosts=sheet_hosts.get((workbook,sheet),[])
+            if hosts:
+                for host_idx,host_comp in enumerate(hosts):
+                    comp_blocks=[copy.deepcopy(b) for b in blocks]
+                    host_heading=host_comp.get('heading','')
+                    for b in comp_blocks:
+                        if host_idx>0:b['id']=f"{host_comp['id']}-{b['id']}"
+                        b['hostBlockId']=host_comp['id']
+                        if host_heading:
+                            b['sectionHeading']=host_heading
+                            b['heading']=f"{host_heading} / {b['heading']}" if b.get('heading') else host_heading
+                    host_comp['fragmentBlockOrder']=[b['id'] for b in comp_blocks]
+                    order_list=normalized.get('layout',{}).get('blockOrder')
+                    if isinstance(order_list,list) and host_comp['id'] in order_list:
+                        at=order_list.index(host_comp['id'])+1
+                        order_list[at:at]=host_comp['fragmentBlockOrder']
+                    normalized['blocks'].extend(comp_blocks)
+            else:
+                normalized['blocks'].extend(blocks)
+            originals['tables'].extend(pages)
             tables.append({'token':workbook,'sheet':sheet,'name':info.get('sheet_name',sheet),'range':f'A1:{col(cols)}{rows}','row_count':rows,'column_count':cols,'ok':True,'bounded':False,'has_more':False,'pages':len(pages)})
-        except Exception as e:tables.append({'token':workbook,'sheet':sheet,'ok':False,'error':str(e)[:300]})
+        except Exception as e:
+            tables.append({'token':workbook,'sheet':sheet,'ok':False,'error':str(e)[:300]})
+            for host_comp in sheet_hosts.get((workbook,sheet),[]):
+                pid='placeholder-'+host_comp['id']
+                if not any(b.get('id')==pid for b in normalized['blocks']):
+                    normalized['blocks'].append({'id':pid,'type':'component-placeholder','componentType':'sheet','originBlock':host_comp['id'],'heading':host_comp.get('heading',''),'text':'[未解析内嵌电子表格]'})
+                    host_comp['fragmentBlockOrder']=[pid]
+                    order_list=normalized.get('layout',{}).get('blockOrder')
+                    if isinstance(order_list,list) and host_comp['id'] in order_list:
+                        at=order_list.index(host_comp['id'])+1
+                        order_list[at:at]=[pid]
     source.update(title=title,revision=revision,capturedAt=datetime.datetime.now(datetime.timezone.utc).isoformat(),status='read')
     missing={}
     for c in normalized['components']:

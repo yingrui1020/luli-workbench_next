@@ -5,6 +5,7 @@ import {
   overlaps,
   scheduleChatRepairs,
 } from './chat-diagnostics.mjs';
+import { lstatSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { AppError, canonical, sha } from '../../shared/storage-utils.mjs';
@@ -34,7 +35,7 @@ const now = () => new Date().toISOString();
 const keyValid = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
 const done = new Set(['saved', 'unchanged', 'checked']);
 const inputHash = value => sha(canonical(value));
-const openTask = new Set(['queued', 'running', 'interrupted', 'waiting']);
+const activeScheduleTask = new Set(['queued', 'running', 'waiting']);
 const runTypes = new Set(['daily', 'manual', 'full_check']);
 const taskRow = row => {
   const task = JSON.parse(row.payload);
@@ -92,6 +93,7 @@ export class CollectionPipeline {
     this.closed = false;
     this.controllers = new Map();
     this.work = new Map();
+    this.activeSources = new Map();
     this.db
       .exec(`CREATE TABLE IF NOT EXISTS scoped_collection_tasks(id TEXT PRIMARY KEY,request_key TEXT NOT NULL UNIQUE,input_hash TEXT NOT NULL,payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS source_import_requests(request_key TEXT PRIMARY KEY,input_hash TEXT NOT NULL,payload TEXT NOT NULL);
@@ -99,17 +101,22 @@ export class CollectionPipeline {
     this.db
       .exec(`CREATE TABLE IF NOT EXISTS scoped_archive_receipts_v2(task_id TEXT,work_key TEXT,source_id TEXT,payload TEXT NOT NULL,PRIMARY KEY(task_id,work_key));
       CREATE TABLE IF NOT EXISTS collection_schedule_slots(plan_key TEXT,slot INTEGER,task_id TEXT,payload TEXT NOT NULL,PRIMARY KEY(plan_key,slot));`);
-    for (const task of this.tasksByPhase(['running']))
+    const today = beijingClock(Date.now()).date;
+    for (const task of this.tasksByPhase(['running'])) {
+      const autoResume =
+        task.createdBy === 'chat_rule' ||
+        (task.createdBy === 'schedule' && task.scheduledFor?.date === today);
       this.save({
         ...task,
-        phase: task.createdBy === 'chat_rule' ? 'queued' : 'interrupted',
-        error: '服务重启，已保留结果与原任务；请恢复未完成项',
+        phase: autoResume ? 'queued' : 'interrupted',
+        error: autoResume ? null : '服务重启，已保留结果与原任务；请恢复未完成项',
         items: task.items.map(item =>
-          item.state === 'running'
-            ? { ...item, state: task.createdBy === 'chat_rule' ? 'queued' : 'interrupted' }
+          ['running', 'interrupted'].includes(item.state)
+            ? { ...item, state: autoResume ? 'queued' : 'interrupted' }
             : item
         ),
       });
+    }
     if (automatic) {
       this.timer = setInterval(() => this.tick().catch(() => {}), 3000);
       this.timer.unref();
@@ -884,6 +891,18 @@ export class CollectionPipeline {
       .run(JSON.stringify(result), requestId);
     return { ...result, task };
   }
+  acquireActiveSource(sourceId) {
+    let release;
+    const promise = new Promise(resolve => {
+      release = resolve;
+    });
+    this.activeSources.set(sourceId, promise);
+    return () => {
+      if (this.activeSources.get(sourceId) === promise) this.activeSources.delete(sourceId);
+      release();
+      if (this.automatic && !this.closed) queueMicrotask(() => this.tick().catch(() => {}));
+    };
+  }
   async tick() {
     if (this.closed) return;
     for (const task of this.completedFullChecksPendingRepair()) this.finishAutoRepair(task);
@@ -894,21 +913,32 @@ export class CollectionPipeline {
       }
       this.schedule();
     }
-    const occupied = new Set([...this.work.values()].flatMap(work => work.sourceIds));
+    const occupied = new Set(this.activeSources.keys());
+    for (const work of this.work.values()) {
+      if (work.pendingFirstSourceId) occupied.add(work.pendingFirstSourceId);
+    }
     for (const task of this.tasksByPhase(['queued'])
       .reverse()
       .sort((a, b) => Number(a.runType === 'daily') - Number(b.runType === 'daily'))) {
-      if (this.work.size >= 2) break;
-      const sourceIds = task.items
-        .filter(item => !item.removedBy && !done.has(item.state))
-        .map(item => item.sourceId);
-      if (sourceIds.some(id => occupied.has(id))) continue;
-      const promise = this.execute(task.id).finally(() => {
+      const backgroundRunning = [...this.work.values()].filter(w => w.runType !== 'manual').length;
+      const manualFastLane =
+        task.runType === 'manual' && this.work.size < 3 && backgroundRunning >= 2;
+      if (this.work.size >= 2 && !manualFastLane) continue;
+      const runnable = task.items.filter(item => !item.removedBy && !done.has(item.state));
+      if (!runnable.length) continue;
+      const firstSourceId = runnable[0].sourceId;
+      if (occupied.has(firstSourceId)) continue;
+      const entry = {
+        promise: null,
+        runType: task.runType,
+        pendingFirstSourceId: firstSourceId,
+      };
+      this.work.set(task.id, entry);
+      occupied.add(firstSourceId);
+      entry.promise = this.execute(task.id).finally(() => {
         this.work.delete(task.id);
         if (this.automatic && !this.closed) queueMicrotask(() => this.tick().catch(() => {}));
       });
-      this.work.set(task.id, { promise, sourceIds });
-      for (const id of sourceIds) occupied.add(id);
     }
     if (!this.work.size) return;
     await Promise.all([...this.work.values()].map(work => work.promise));
@@ -919,7 +949,7 @@ export class CollectionPipeline {
     const settings = this.registry.syncSettings();
     const occupied = new Set(
       this.all()
-        .filter(task => openTask.has(task.phase))
+        .filter(task => activeScheduleTask.has(task.phase))
         .flatMap(task =>
           task.items
             .filter(item => !item.removedBy && !done.has(item.state))
@@ -991,105 +1021,135 @@ export class CollectionPipeline {
           );
           break;
         }
-        task.items[index] = { ...item, state: 'running', attempts: item.attempts + 1, error: null };
-        this.save(task);
+        const workEntry = this.work.get(id);
+        if (workEntry) workEntry.pendingFirstSourceId = null;
+        while (
+          this.activeSources.has(item.sourceId) &&
+          !this.closed &&
+          !controller.signal.aborted
+        ) {
+          await this.activeSources.get(item.sourceId);
+        }
+        if (this.closed || controller.signal.aborted) {
+          task = this.get(id);
+          task.items = task.items.map(row =>
+            done.has(row.state) ? row : { ...row, state: this.closed ? 'interrupted' : 'cancelled' }
+          );
+          break;
+        }
+        const releaseSource = this.acquireActiveSource(item.sourceId);
         try {
-          if (task.runType === 'full_check') {
-            await this.compareItem(task, item, index, controller.signal);
-            continue;
-          }
-          const receipt = item.itemId
-            ? this.db
-                .prepare(
-                  'SELECT payload FROM scoped_archive_receipts_v2 WHERE task_id=? AND work_key=?'
-                )
-                .get(id, item.itemId)
-            : this.db
-                .prepare(
-                  'SELECT payload FROM scoped_archive_receipts WHERE task_id=? AND source_id=?'
-                )
-                .get(id, item.sourceId);
-          let saved = receipt ? JSON.parse(receipt.payload) : null;
-          if (!saved || !done.has(saved.state))
-            saved = await this.collectItem(task, item, index, controller.signal);
           task = this.get(id);
+          const currentItem = task.items[index];
+          if (done.has(currentItem.state) || !['queued', 'running'].includes(currentItem.state))
+            continue;
           task.items[index] = {
-            ...task.items[index],
-            ...saved,
-            error: saved.error || null,
-            completedAt: now(),
+            ...currentItem,
+            state: 'running',
+            attempts: currentItem.attempts + 1,
+            error: null,
           };
           this.save(task);
-        } catch (error) {
-          task = this.get(id);
-          if (task.items[index].removedBy) continue;
-          const failure = safeTaskText(error.message).slice(0, 1000);
-          const canSplitChatTimeout =
-            !this.closed &&
-            !controller.signal.aborted &&
-            item.source.kind === 'chat' &&
-            item.range &&
-            !item.targetMessage &&
-            (item.splitDepth || 0) < 2 &&
-            /timed out|超时/i.test(failure) &&
-            Date.parse(item.range.to) - Date.parse(item.range.from) > 2 * 3600_000;
-          if (canSplitChatTimeout) {
-            const startMs = Date.parse(item.range.from),
-              endMs = Date.parse(item.range.to),
-              mid = new Date(Math.floor((startMs + endMs) / 2)).toISOString();
-            const depth = (item.splitDepth || 0) + 1;
-            const halves = [
-              { from: item.range.from, to: mid },
-              { from: mid, to: item.range.to },
-            ].map(range => ({
-              ...item,
-              itemId: 'work-' + sha(canonical([item.sourceId, range])).slice(0, 32),
-              range,
-              state: 'queued',
-              attempts: 0,
-              error: null,
-              snapshotId: null,
-              splitDepth: depth,
-              knownMessages: (item.knownMessages || []).filter(
-                hint =>
-                  Date.parse(hint.createdAt) >= Date.parse(range.from) &&
-                  Date.parse(hint.createdAt) < Date.parse(range.to)
-              ),
-            }));
-            task.items.splice(index, 1, ...halves);
+          try {
+            if (task.runType === 'full_check') {
+              await this.compareItem(task, currentItem, index, controller.signal);
+              continue;
+            }
+            const receipt = currentItem.itemId
+              ? this.db
+                  .prepare(
+                    'SELECT payload FROM scoped_archive_receipts_v2 WHERE task_id=? AND work_key=?'
+                  )
+                  .get(id, currentItem.itemId)
+              : this.db
+                  .prepare(
+                    'SELECT payload FROM scoped_archive_receipts WHERE task_id=? AND source_id=?'
+                  )
+                  .get(id, currentItem.sourceId);
+            let saved = receipt ? JSON.parse(receipt.payload) : null;
+            if (!saved || !done.has(saved.state))
+              saved = await this.collectItem(task, currentItem, index, controller.signal);
+            task = this.get(id);
+            task.items[index] = {
+              ...task.items[index],
+              ...saved,
+              error: saved.error || null,
+              completedAt: now(),
+            };
             this.save(task);
-            index--;
-            continue;
+          } catch (error) {
+            task = this.get(id);
+            if (task.items[index].removedBy) continue;
+            const failure = safeTaskText(error.message).slice(0, 1000);
+            const canSplitChatTimeout =
+              !this.closed &&
+              !controller.signal.aborted &&
+              currentItem.source.kind === 'chat' &&
+              currentItem.range &&
+              !currentItem.targetMessage &&
+              (currentItem.splitDepth || 0) < 2 &&
+              /timed out|超时/i.test(failure) &&
+              Date.parse(currentItem.range.to) - Date.parse(currentItem.range.from) > 2 * 3600_000;
+            if (canSplitChatTimeout) {
+              const startMs = Date.parse(currentItem.range.from),
+                endMs = Date.parse(currentItem.range.to),
+                mid = new Date(Math.floor((startMs + endMs) / 2)).toISOString();
+              const depth = (currentItem.splitDepth || 0) + 1;
+              const halves = [
+                { from: currentItem.range.from, to: mid },
+                { from: mid, to: currentItem.range.to },
+              ].map(range => ({
+                ...currentItem,
+                itemId: 'work-' + sha(canonical([currentItem.sourceId, range])).slice(0, 32),
+                range,
+                state: 'queued',
+                attempts: 0,
+                error: null,
+                snapshotId: null,
+                splitDepth: depth,
+                knownMessages: (currentItem.knownMessages || []).filter(
+                  hint =>
+                    Date.parse(hint.createdAt) >= Date.parse(range.from) &&
+                    Date.parse(hint.createdAt) < Date.parse(range.to)
+                ),
+              }));
+              task.items.splice(index, 1, ...halves);
+              this.save(task);
+              index--;
+              continue;
+            }
+            if (currentItem.targetMessage && !this.closed && !controller.signal.aborted)
+              for (const entryId of currentItem.repairFindingIds || [])
+                this.store.sync.recordFailure(entryId, failure);
+            const pendingItems =
+              !currentItem.targetMessage &&
+              task.runType !== 'full_check' &&
+              !this.closed &&
+              !controller.signal.aborted
+                ? acquisitionFailure(this.store, currentItem.source, {
+                    taskId: id,
+                    range: currentItem.range,
+                    error: failure,
+                  })
+                : this.store.sync.openItems(currentItem.sourceId);
+            task.items[index] = {
+              ...task.items[index],
+              state: this.closed
+                ? 'interrupted'
+                : controller.signal.aborted
+                  ? 'cancelled'
+                  : error.status === 409
+                    ? 'blocked'
+                    : 'failed',
+              error: failure,
+              readback: { status: 'skipped', issues: [], reason: failure },
+              pendingItems,
+              pendingCount: pendingItems.length,
+            };
+            this.save(task);
           }
-          if (item.targetMessage && !this.closed && !controller.signal.aborted)
-            for (const entryId of item.repairFindingIds || [])
-              this.store.sync.recordFailure(entryId, failure);
-          const pendingItems =
-            !item.targetMessage &&
-            task.runType !== 'full_check' &&
-            !this.closed &&
-            !controller.signal.aborted
-              ? acquisitionFailure(this.store, item.source, {
-                  taskId: id,
-                  range: item.range,
-                  error: failure,
-                })
-              : this.store.sync.openItems(item.sourceId);
-          task.items[index] = {
-            ...task.items[index],
-            state: this.closed
-              ? 'interrupted'
-              : controller.signal.aborted
-                ? 'cancelled'
-                : error.status === 409
-                  ? 'blocked'
-                  : 'failed',
-            error: failure,
-            readback: { status: 'skipped', issues: [], reason: failure },
-            pendingItems,
-            pendingCount: pendingItems.length,
-          };
-          this.save(task);
+        } finally {
+          releaseSource();
         }
       }
       task = this.get(id);
@@ -1634,8 +1694,26 @@ export class CollectionPipeline {
         .map(row => row.asset)
         .filter(Boolean)
     );
+    const assetsRoot = join(this.store.rawRoot, 'assets');
     for (const [name, file] of provided) {
-      if (permittedAssets.has(name)) installAsset(join(this.store.rawRoot, 'assets'), name, file);
+      if (permittedAssets.has(name)) installAsset(assetsRoot, name, file);
+    }
+    const preVerifiedAssets = new Set();
+    for (const name of permittedAssets) {
+      try {
+        if (provided.has(name)) {
+          const stats = lstatSync(join(assetsRoot, name));
+          if (stats.isFile() && stats.size > 0) {
+            this.catalog.library.verifiedAssets.set(name, stats.size + ':' + stats.mtimeMs);
+            preVerifiedAssets.add(name);
+          }
+        } else {
+          this.catalog.library.verifyAsset(name, { fresh: true });
+          preVerifiedAssets.add(name);
+        }
+      } catch {
+        // Leave corrupted or missing references out of preVerifiedAssets so readback reports them.
+      }
     }
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1694,6 +1772,7 @@ export class CollectionPipeline {
         localOriginal: item.source.kind === 'manual',
         repairFindingIds: item.repairFindingIds,
         targetMessage: item.targetMessage,
+        preVerifiedAssets,
       });
       if ((historyUnchanged || systemOnlyChat) && outcome.readback?.status === 'passed')
         outcome.zeroContentChange = true;

@@ -2509,6 +2509,11 @@ dialog::backdrop {
 
 .workspace {
   --workspace-sticky-top: 0px;
+  --heading-height: initial;
+  --reader-height: initial;
+  --primary-height: initial;
+  --viewbar-height: initial;
+  --auxiliary-top: initial;
 }
 .ontology-toolbar {
   position: sticky;

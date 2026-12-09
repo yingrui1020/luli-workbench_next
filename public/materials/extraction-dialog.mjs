@@ -35,6 +35,91 @@ const span = range =>
   range?.from && range?.to
     ? `${local(range.from).replace('T', ' ')} 至 ${local(range.to).replace('T', ' ')} 前（北京时间）`
     : '范围待核对';
+const KNOWLEDGE_PAGE_SIZE = 40;
+const EXTRACTION_STATUS_FILTERS = [
+  ['all', '全部状态'],
+  ['pending', '未提炼或有新版'],
+  ['unextracted', '仅未提炼'],
+  ['extracted', '已提炼'],
+];
+
+export function materialScaleCounts(item = {}) {
+  const blockCount = Number(item.blockCount ?? item.versions?.[0]?.blocks) || 0;
+  const imageCount = Number(item.imageCount) || 0;
+  return { blockCount, imageCount, oversized: blockCount > 800 || imageCount > 30 };
+}
+
+export function materialScaleText(item = {}) {
+  if (item.kind === 'chat') return '';
+  const { blockCount, imageCount } = materialScaleCounts(item);
+  return [blockCount > 0 ? `共 ${blockCount} 段` : '', imageCount > 0 ? `${imageCount} 张图` : '']
+    .filter(Boolean)
+    .join(' · ');
+}
+
+export function materialExtractionBadges(item = {}) {
+  const badges = [];
+  if (item.extractionStatus === 'extracted') {
+    const claims =
+      Number(item.publishedClaimCount) > 0 ? ` · 已产出 ${e(item.publishedClaimCount)} 条` : '';
+    badges.push(`<span class="badge is-success">当前版已提炼${claims}</span>`);
+  } else if (item.extractionStatus === 'updated') {
+    badges.push('<span class="badge amber">有新版待提炼</span>');
+  } else if (item.extractionStatus === 'unextracted') {
+    badges.push('<span class="badge">未提炼</span>');
+  }
+  if (materialScaleCounts(item).oversized) {
+    badges.push('<span class="badge amber">篇幅较大</span>');
+  }
+  if (item.pausedRunId) {
+    badges.push('<span class="badge amber">已有暂停进度</span>');
+  }
+  return badges.join(' ');
+}
+
+export function filterExtractionItems(items = [], statusFilter = 'all') {
+  if (!statusFilter || statusFilter === 'all') return items;
+  if (!items.some(item => item?.extractionStatus)) return items;
+  if (statusFilter === 'pending')
+    return items.filter(
+      item =>
+        !item.extractionStatus ||
+        item.extractionStatus === 'unextracted' ||
+        item.extractionStatus === 'updated'
+    );
+  if (statusFilter === 'unextracted')
+    return items.filter(item => !item.extractionStatus || item.extractionStatus === 'unextracted');
+  if (statusFilter === 'extracted')
+    return items.filter(item => item.extractionStatus === 'extracted');
+  return items;
+}
+
+export function knowledgeRows(
+  items = [],
+  { query = '', selectedIds = [], page = 0, pageSize = KNOWLEDGE_PAGE_SIZE, loading = false } = {}
+) {
+  if (loading) return '<p role="status">正在读取已发布知识…</p>';
+  const keyword = String(query || '')
+    .trim()
+    .toLowerCase();
+  const matches = (items || []).filter(
+    item => !keyword || `${item.name || ''} ${item.text || ''}`.toLowerCase().includes(keyword)
+  );
+  if (!matches.length)
+    return '<p class="empty">没有可选择的已发布知识。请先提炼并确认知识，或调整关键词。</p>';
+  const selectedSet = selectedIds instanceof Set ? selectedIds : new Set(selectedIds);
+  const totalPages = Math.max(1, Math.ceil(matches.length / pageSize));
+  const currentPage = Math.min(Math.max(0, Number(page) || 0), totalPages - 1);
+  const slice = matches.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
+  const rowsHtml = slice
+    .map(
+      item =>
+        `<label class="agent-knowledge-choice"><input type="checkbox" data-knowledge-select="${e(item.id)}" ${selectedSet.has(item.id) ? 'checked' : ''}><span><strong>${e(item.name)}</strong><small>${e(item.text)}</small></span></label>`
+    )
+    .join('');
+  const footerHtml = `<div class="list-footer" data-knowledge-pagination><span class="small muted">第 ${currentPage + 1}/${totalPages} 页（共 ${matches.length} 条，已选 ${selectedSet.size} 条）</span><div class="pagination"><button type="button" data-extract="knowledge-prev" ${currentPage <= 0 ? 'disabled' : ''}>上一页</button><button type="button" data-extract="knowledge-next" ${currentPage >= totalPages - 1 ? 'disabled' : ''}>下一页</button></div></div>`;
+  return rowsHtml + footerHtml;
+}
 
 export async function resolveSavedMaterials(api, ontology, ids) {
   const unique = [...new Set(ids)],
@@ -106,13 +191,15 @@ export function createExtractionDialog({
     returnFocus?.focus?.();
   }
   function metadata(item) {
+    const scale = materialScaleText(item);
+    const scalePart = scale ? ` · ${e(scale)}` : '';
     if (item.kind === 'document')
-      return `修改 ${time(item.revisedAt)} · 获取 ${time(item.fetchedAt)}${item.snapshotId ? '' : `<span class="row-summary">${item.versions?.length ?? 0} 份可用原文快照 · 本次固定使用最新可用内容</span>`}`;
+      return `修改 ${time(item.revisedAt)} · 获取 ${time(item.fetchedAt)}${scalePart}${item.snapshotId ? '' : `<span class="row-summary">${item.versions?.length ?? 0} 份可用原文快照 · 本次固定使用最新可用内容</span>`}`;
     if (item.kind === 'chat')
       return `允许时间范围 ${e(span(item.range))}<span class="row-summary">已获取 ${item.messages ?? '待核对'} 条消息${item.gaps?.length ? ' · 部分时段未获取' : ''}</span>`;
     if (item.kind === 'meeting')
-      return `会议 ${time(item.meeting?.time)}<span class="row-summary">文字稿：${readiness(item.meeting?.transcript)} · 录音：${readiness(item.meeting?.recording)}</span>`;
-    return `来源 ${e(item.url ? '外部材料' : '手工提供')} · 获取 ${time(item.fetchedAt)}<span class="row-summary">${item.eligible ? '原文可提炼' : e(item.reason)}</span>`;
+      return `会议 ${time(item.meeting?.time)}${scalePart}<span class="row-summary">文字稿：${readiness(item.meeting?.transcript)} · 录音：${readiness(item.meeting?.recording)}</span>`;
+    return `来源 ${e(item.url ? '外部材料' : '手工提供')} · 获取 ${time(item.fetchedAt)}${scalePart}<span class="row-summary">${item.eligible ? '原文可提炼' : e(item.reason)}</span>`;
   }
   function rangeError(item) {
     if (item.kind !== 'chat' || !item.eligible) return '';
@@ -222,7 +309,10 @@ export function createExtractionDialog({
         )
         .join(
           ''
-        )}</nav><div class="extraction-search"><label for="extraction-query">查找资料</label><input ${searchAttributes} id="extraction-query" name="materialQuery" value="${e(draft.q)}" placeholder="标题或摘要"><button type="button" class="query-action" data-extract="search">查找</button><span class="small muted">切换类型或翻页会保留选择</span></div><div class="extraction-table table-wrap"></div><footer class="list-footer"></footer>`;
+        )}</nav><div class="extraction-search"><label for="extraction-query">查找资料</label><input ${searchAttributes} id="extraction-query" name="materialQuery" value="${e(draft.q)}" placeholder="标题或摘要"><button type="button" class="query-action" data-extract="search">查找</button><select name="extractionFilter" aria-label="提炼状态">${EXTRACTION_STATUS_FILTERS.map(([val, label]) => `<option value="${val}" ${(draft.extractionFilter || 'all') === val ? 'selected' : ''}>${label}</option>`).join('')}</select><span class="small muted">切换类型或翻页会保留选择</span></div><div class="extraction-table table-wrap"></div><footer class="list-footer"></footer>`;
+    } else {
+      const statusSelect = node.querySelector('[name="extractionFilter"]');
+      if (statusSelect) statusSelect.value = draft.extractionFilter || 'all';
     }
     for (const tab of node.querySelectorAll('[data-extract="kind"]')) {
       const kind = tab.dataset.kind,
@@ -235,16 +325,18 @@ export function createExtractionDialog({
           ? Object.values(page.counts).reduce((a, b) => a + b, 0)
           : page.counts[kind] || 0;
     }
+    const visibleItems = filterExtractionItems(draft.items, draft.extractionFilter);
     const table = node.querySelector('.extraction-table');
     table.setAttribute('aria-busy', String(draft.loading));
     table.innerHTML = `<table class="data-table"><thead><tr><th scope="col">选择</th><th scope="col">资料标题</th><th scope="col">版本</th><th scope="col">完整性</th><th scope="col">原文与本次范围</th></tr></thead><tbody>${
       draft.loading
         ? '<tr><td colspan="5"><p role="status">正在读取资料…</p></td></tr>'
-        : draft.items
+        : visibleItems
             .map(item => {
               const checked = draft.selected.has(item.id),
-                range = draft.selected.get(item.id)?.range || item.range;
-              return `<tr><td><input type="checkbox" data-extract-select="${e(item.id)}" aria-label="选择 ${e(item.title)}" ${checked ? 'checked' : ''} ${item.eligible ? '' : 'disabled'}></td><td><span class="list-name">${e(item.title)}</span><span class="row-summary">${e(kinds[item.kind])}${item.selected ? ' · 已关联本体' : ''}</span>${!item.eligible ? `<span class="row-summary">不可选择：${e(item.reason)}</span>` : ''}</td><td>${materialVersion(item)}</td><td>${materialGaps(item) || '—'}</td><td>${metadata(item)}${!fromSelection && item.kind === 'chat' && checked ? rangeEditor(item, range) : ''}</td></tr>`;
+                range = draft.selected.get(item.id)?.range || item.range,
+                badges = materialExtractionBadges(item);
+              return `<tr><td><input type="checkbox" data-extract-select="${e(item.id)}" aria-label="选择 ${e(item.title)}" ${checked ? 'checked' : ''} ${item.eligible ? '' : 'disabled'}></td><td><span class="list-name">${e(item.title)}</span><span class="row-summary">${e(kinds[item.kind])}${item.selected ? ' · 已关联本体' : ''}${badges ? ' ' + badges : ''}</span>${!item.eligible ? `<span class="row-summary">不可选择：${e(item.reason)}</span>` : ''}</td><td>${materialVersion(item)}</td><td>${materialGaps(item) || '—'}</td><td>${metadata(item)}${!fromSelection && item.kind === 'chat' && checked ? rangeEditor(item, range) : ''}</td></tr>`;
             })
             .join('') ||
           '<tr><td colspan="5"><div class="empty">没有符合条件的资料。可以切换类型或调整关键词。</div></td></tr>'
@@ -258,18 +350,26 @@ export function createExtractionDialog({
     if (!node || !draft) return;
     node.hidden = draft.taskType !== 'maintenance';
     if (node.hidden) return;
-    const matches = (draft.knowledge || []).filter(
-      item =>
-        !draft.knowledgeQuery ||
-        (item.name + ' ' + item.text).toLowerCase().includes(draft.knowledgeQuery.toLowerCase())
-    );
+    const keyword = String(draft.knowledgeQuery || '')
+      .trim()
+      .toLowerCase();
+    const matchCount = (draft.knowledge || []).filter(
+      item => !keyword || `${item.name || ''} ${item.text || ''}`.toLowerCase().includes(keyword)
+    ).length;
+    const maxPage = Math.max(0, Math.ceil(matchCount / KNOWLEDGE_PAGE_SIZE) - 1);
+    draft.knowledgePage = Math.min(Math.max(0, Number(draft.knowledgePage) || 0), maxPage);
     if (!node.querySelector('.extraction-search')) {
       node.innerHTML = `<div class="work-heading"><h3>本次核对的知识</h3><span class="small muted" data-knowledge-count></span></div><p class="small muted">勾选知识后带入可用依据，可在下方调整本次资料。</p><div class="extraction-search"><label for="knowledge-query">查找知识</label><input ${searchAttributes} id="knowledge-query" value="${e(draft.knowledgeQuery || '')}" placeholder="知识名称或正文"><button type="button" class="query-action" data-extract="knowledge-search">查找</button><button type="button" class="inline-action" data-extract="knowledge-reload">重新读取</button></div><div class="agent-knowledge-options"></div>`;
     }
     node.querySelector('[data-knowledge-count]').textContent =
       `已选 ${draft.knowledgeIds.length} 条`;
-    node.querySelector('.agent-knowledge-options').innerHTML =
-      `${draft.knowledgeLoading ? '<p role="status">正在读取已发布知识…</p>' : matches.map(item => `<label class="agent-knowledge-choice"><input type="checkbox" data-knowledge-select="${e(item.id)}" ${draft.knowledgeIds.includes(item.id) ? 'checked' : ''}><span><strong>${e(item.name)}</strong><small>${e(item.text)}</small></span></label>`).join('') || '<p class="empty">没有可选择的已发布知识。请先提炼并确认知识，或调整关键词。</p>'}`;
+    node.querySelector('.agent-knowledge-options').innerHTML = knowledgeRows(draft.knowledge, {
+      query: draft.knowledgeQuery,
+      selectedIds: draft.knowledgeIds,
+      page: draft.knowledgePage,
+      pageSize: KNOWLEDGE_PAGE_SIZE,
+      loading: draft.knowledgeLoading,
+    });
   }
   async function fetchKnowledge() {
     if (!draft || draft.taskType !== 'maintenance') return;
@@ -367,6 +467,9 @@ export function createExtractionDialog({
             q: draft.q,
             offset: draft.offset,
             limit: 20,
+            ...(draft.extractionFilter && draft.extractionFilter !== 'all'
+              ? { extractionStatus: draft.extractionFilter }
+              : {}),
             ...modeParams(),
           })
       );
@@ -405,7 +508,7 @@ export function createExtractionDialog({
       )
       .join(
         ''
-      )}</select></label>${onBack ? '' : `<label class="field"><span>任务类型</span><select name="taskType"><option value="extract" ${draft.taskType === 'extract' ? 'selected' : ''}>提炼业务知识</option><option value="maintenance" ${draft.taskType === 'maintenance' ? 'selected' : ''}>核对已有知识</option></select></label>`}</div><label class="field"><span data-instruction-label>${fromSelection ? (draft.taskType === 'maintenance' ? '核对要求' : '提炼主题') : '本次选题与要求'}</span><textarea name="instruction" required rows="2" placeholder="${fromSelection ? '例如，整理大促期间的备货规则和交接责任' : '这次希望提炼什么问题、主题或业务规则？'}">${e(draft.instruction)}</textarea></label></div><section class="agent-task-basis" data-knowledge-picker></section>${scope}${renderConcurrency({ agents: draft.agents, mode: draft.concurrencyMode, itemCount: draft.selected.size })}<div class="orchestration-key"><span>综述更新</span><label class="checkbox"><input type="checkbox" name="updateOverview"${draft.updateOverview ? ' checked' : ''}><span>本次提炼并发布完成后，顺带自动更新业务综述</span></label></div><p class="form-error" role="alert"></p></div><footer class="extraction-footer"><label class="checkbox"><input type="checkbox" name="confirmSourceScope" required><span data-scope-consent>我已核对本次使用的资料和时段，同意把尚未关联的资料加入目标本体。</span></label><div class="form-actions extraction-submit-row"><span class="small muted" data-submit-hint>${e(progressHint)}</span>${onBack ? '<button type="button" data-extract="back">上一步</button>' : '<button type="button" data-extract="close">取消</button>'}<button type="submit" class="primary">生成候选</button></div></footer></form>`;
+      )}</select></label>${onBack ? '' : `<label class="field"><span>任务类型</span><select name="taskType"><option value="extract" ${draft.taskType === 'extract' ? 'selected' : ''}>提炼业务知识</option><option value="maintenance" ${draft.taskType === 'maintenance' ? 'selected' : ''}>核对已有知识</option></select></label>`}</div><label class="field"><span data-instruction-label>${fromSelection ? (draft.taskType === 'maintenance' ? '核对要求' : '提炼主题') : '本次选题与要求'}</span><textarea name="instruction" required rows="2" placeholder="${fromSelection ? '例如，整理大促期间的备货规则和交接责任' : '这次希望提炼什么问题、主题或业务规则？'}">${e(draft.instruction)}</textarea></label></div><section class="agent-task-basis" data-knowledge-picker></section>${scope}${renderConcurrency({ agents: draft.agents, mode: draft.concurrencyMode, itemCount: draft.selected.size })}<div class="orchestration-key"><span>综述更新</span><label class="checkbox"><input type="checkbox" name="updateOverview"${draft.updateOverview ? ' checked' : ''}><span>本次提炼并发布完成后，顺带自动更新业务综述</span></label></div><p class="form-error" role="alert"></p></div><footer class="extraction-footer"><label class="checkbox"><input type="checkbox" name="forceFullRecheck"${draft.force ? ' checked' : ''}><span>重新全量核对已提炼过的无变化段落</span></label><label class="checkbox"><input type="checkbox" name="confirmSourceScope" required><span data-scope-consent>我已核对本次使用的资料和时段，同意把尚未关联的资料加入目标本体。</span></label><div class="form-actions extraction-submit-row"><span class="small muted" data-submit-hint>${e(progressHint)}</span>${onBack ? '<button type="button" data-extract="back">上一步</button>' : '<button type="button" data-extract="close">取消</button>'}<button type="submit" class="primary">生成候选</button></div></footer></form>`;
     modal.setAttribute('aria-labelledby', 'extraction-title');
     renderList();
     renderKnowledge();
@@ -503,15 +606,18 @@ export function createExtractionDialog({
       kind,
       taskType,
       q: '',
+      extractionFilter: 'all',
       offset: 0,
       selected: new Map(),
       items: [],
       instruction: '',
+      force: false,
       loading: false,
       requestId: null,
       knowledgeIds: [],
       knowledge: [],
       knowledgeQuery: '',
+      knowledgePage: 0,
       knowledgeLoading: false,
       busy: false,
     };
@@ -589,11 +695,21 @@ export function createExtractionDialog({
     }
     if (action === 'knowledge-search') {
       draft.knowledgeQuery = modal.querySelector('#knowledge-query').value.trim();
+      draft.knowledgePage = 0;
+      renderKnowledge();
+      return;
+    }
+    if (action === 'knowledge-prev' || action === 'knowledge-next') {
+      draft.knowledgePage = Math.max(
+        0,
+        (draft.knowledgePage || 0) + (action === 'knowledge-next' ? 1 : -1)
+      );
       renderKnowledge();
       return;
     }
     if (action === 'knowledge-reload') {
       dirty();
+      draft.knowledgePage = 0;
       await fetchKnowledge();
       return;
     }
@@ -677,6 +793,18 @@ export function createExtractionDialog({
       draft.updateOverview = node.checked;
       draft.requestId = null;
       remember();
+      return;
+    }
+    if (node.name === 'forceFullRecheck') {
+      draft.force = node.checked;
+      draft.requestId = null;
+      remember();
+      return;
+    }
+    if (node.name === 'extractionFilter') {
+      draft.extractionFilter = node.value || 'all';
+      draft.offset = 0;
+      await fetchPage();
       return;
     }
     if (fromSelection && node.name === 'confirmSourceScope') {
@@ -804,7 +932,9 @@ export function createExtractionDialog({
     if (!draft || event.target.id !== 'extraction-form') return;
     event.preventDefault();
     if (draft.busy || draft.loadingSelection || draft.loading) return;
-    const confirmSourceScope = new FormData(event.target).has('confirmSourceScope'),
+    const formData = new FormData(event.target),
+      confirmSourceScope = formData.has('confirmSourceScope'),
+      force = formData.has('forceFullRecheck'),
       submit = modal.querySelector('[type="submit"]');
     submit.disabled = true;
     modal.querySelector('.form-error[role="alert"]').textContent = '';
@@ -850,7 +980,7 @@ export function createExtractionDialog({
           ? { knowledgeIds: draft.knowledgeIds, knowledgeGeneration: draft.knowledgeGeneration }
           : {}),
         requestId: draft.requestId,
-        force: true,
+        force,
       });
       const ontologyId = draft.ontologyId;
       draft.busy = false;

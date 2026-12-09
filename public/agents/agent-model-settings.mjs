@@ -185,7 +185,11 @@ export function createAgentModelController({ api, render, onSettings, toast, onA
     draw();
     pending = Promise.allSettled([
       Promise.all([api('/api/agent/models'), readAgentDirectory(api)])
-        .then(([settings, directory]) => ({ ...settings, ...directory }))
+        .then(([settings, directory]) => {
+          if (!directory && !settings?.agents?.length)
+            state.catalogError ||= 'Agent 清单目录暂时无法读取';
+          return { ...settings, ...directory };
+        })
         .then(
           snapshot => accept(snapshot, { reset }),
           error => {
@@ -355,7 +359,13 @@ function ruleFields(rules) {
     .join('');
 }
 
-function agentModelInputs(mode, custom, defaults, catalog) {
+export function agentModelInputs(
+  mode,
+  custom,
+  defaults,
+  catalog,
+  { catalogError = '', effortCleared = false } = {}
+) {
   const inherited = mode !== 'override';
   const value =
     (inherited ? defaults?.[mode === 'default_review' ? 'review' : 'execute'] : null) || custom;
@@ -365,19 +375,27 @@ function agentModelInputs(mode, custom, defaults, catalog) {
     ...new Set([value.model, ...models.map(model => model.id)].filter(Boolean)),
   ];
   const effortOptions = [...new Set([value.effort, ...(selected?.efforts || [])].filter(Boolean))];
-  return [
+  const showEffortHint = !inherited && (!value.effort || effortCleared);
+  const fieldsHtml = [
     ['模型', 'model', modelOptions],
     ['推理强度', 'effort', effortOptions],
   ]
     .map(
       ([label, key, items]) =>
         `<label class="field"><span>${label}</span><select name="${key}" ${inherited ? 'disabled' : 'required'}>
-        ${value[key] ? '' : '<option value="">请选择</option>'}${options(items, value[key])}</select></label>`
+        ${value[key] ? '' : '<option value="">请选择</option>'}${options(items, value[key])}</select>${key === 'effort' && showEffortHint ? '<small class="form-error" role="status">该模型不支持原推理强度，请重新选择。</small>' : ''}</label>`
     )
     .join('');
+  const catalogNotice = catalogError
+    ? `<p class="form-error" role="alert">${e(catalogError)}；已保存的模型配置仍保留。${b('重试获取模型目录', 'agent-config-reload-catalog', '', 'inline-action')}</p>`
+    : '';
+  return fieldsHtml + catalogNotice;
 }
 
-export function agentConfigView(agent, { defaults, catalog, publicationPolicies } = {}) {
+export function agentConfigView(
+  agent,
+  { defaults, catalog, catalogError, publicationPolicies } = {}
+) {
   const mode = agent.modelMode || 'default_execute';
   const model = effectiveAgentModel(agent, defaults);
   const chosenIcon = iconChoices.some(item => item.key === agent.icon) ? agent.icon : 'robot';
@@ -457,7 +475,7 @@ export function agentConfigView(agent, { defaults, catalog, publicationPolicies 
             )
             .join('')}
         </select></label>
-        <div class="agent-model-fields" data-agent-model-inputs>${agentModelInputs(mode, model, defaults, catalog)}</div>
+        <div class="agent-model-fields" data-agent-model-inputs>${agentModelInputs(mode, model, defaults, catalog, { catalogError })}</div>
         <dl class="agent-configuration-facts"><dt>触发方式</dt><dd>${e(agent.executionMode || '未配置')}</dd></dl>
         ${ruleFields(agent.rules)}
         ${policyFields}
@@ -561,26 +579,40 @@ export function createAgentConfigController({ api, getSnapshot, onSaved, toast }
     if (!dialog.open) dialog.showModal();
     dialog.querySelector('[name="name"]')?.focus();
     if (!snapshot.catalog) {
-      api('/api/agent/models/catalog')
-        .then(catalog => {
-          if (opened !== serial || !dialog.open) return;
-          snapshot.catalog = catalog;
-          drawModelInputs();
-        })
-        .catch(() => {});
+      loadCatalog(opened);
     }
   }
-  function drawModelInputs() {
+  function loadCatalog(opened = serial, refresh = false) {
+    api('/api/agent/models/catalog' + (refresh ? '?refresh=1' : ''))
+      .then(catalog => {
+        if (opened !== serial || !dialog.open) return;
+        snapshot.catalog = catalog;
+        snapshot.catalogError = '';
+        drawModelInputs();
+      })
+      .catch(err => {
+        if (opened !== serial || !dialog.open) return;
+        snapshot.catalogError = err?.message || '可用模型目录读取失败';
+        drawModelInputs();
+      });
+  }
+  function drawModelInputs({ effortCleared = false } = {}) {
     const mode = dialog.querySelector('[name="modelMode"]').value;
     dialog.querySelector('[data-agent-model-inputs]').innerHTML = agentModelInputs(
       mode,
       custom,
       snapshot.defaults,
-      snapshot.catalog
+      snapshot.catalog,
+      { catalogError: snapshot.catalogError, effortCleared }
     );
   }
   dialog.addEventListener('click', event => {
     if (event.target.closest('[data-config-close]')) close();
+    if (event.target.closest('[data-action="agent-config-reload-catalog"]')) {
+      snapshot.catalogError = '';
+      drawModelInputs();
+      loadCatalog(serial, true);
+    }
   });
   dialog.addEventListener('keydown', event => trapDialogFocus(dialog, event));
   dialog.addEventListener('cancel', event => {
@@ -590,13 +622,23 @@ export function createAgentConfigController({ api, getSnapshot, onSaved, toast }
   dialog.addEventListener('change', event => {
     const { name, value } = event.target;
     if (name === 'modelMode') drawModelInputs();
-    if (name === 'effort') custom.effort = value;
+    if (name === 'effort') {
+      custom.effort = value;
+      drawModelInputs();
+      dialog.querySelector('[name="effort"]')?.focus();
+    }
     if (name === 'model') {
       custom.model = value;
       const efforts = snapshot.catalog?.models?.find(model => model.id === value)?.efforts;
-      if (efforts && !efforts.includes(custom.effort)) custom.effort = '';
-      drawModelInputs();
-      dialog.querySelector('[name="model"]').focus();
+      let cleared = false;
+      if (efforts && custom.effort && !efforts.includes(custom.effort)) {
+        custom.effort = '';
+        cleared = true;
+      } else if (efforts && !efforts.includes(custom.effort)) {
+        custom.effort = '';
+      }
+      drawModelInputs({ effortCleared: cleared });
+      dialog.querySelector('[name="model"]')?.focus();
     }
   });
   dialog.addEventListener('submit', async event => {

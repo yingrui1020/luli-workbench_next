@@ -556,7 +556,7 @@ test('selected knowledge maintenance requires every current record page and reje
         ontologyId: 'ops',
         name: '待核对规则',
         objectId: 'topic',
-        text: '有据可查的业务规则。'.repeat(300),
+        text: '有据可查的业务规则。'.repeat(1195),
         evidence,
       },
       {

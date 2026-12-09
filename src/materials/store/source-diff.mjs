@@ -28,7 +28,6 @@ export function contextOf(snapshot, id) {
     before: blocks.slice(Math.max(0, index - 2), index).map(contents),
     after: blocks.slice(index + 1, index + 3).map(contents),
     publishedAt: snapshot.source?.publishedAt || null,
-    revisedAt: snapshot.source?.revisedAt || null,
     sourceScope: snapshot.source?.scope || null,
   };
 }
@@ -143,16 +142,67 @@ const sensitivePatterns = [
   ],
   [
     '范围、条件或否定',
-    /含|仅|不|未|除外|排除|取消|暂停|停止|调整|提升|降低|必须|禁止|改为|起|截止|截至|以内|以上|以下|以外|范围|适用|条件|只限|限于|无须|无需|无效|除非|否则/u,
+    /(?:不含|包含|内含|含(?!义|蓄)|仅限|仅供|仅为|仅|不得|不可|不予|不准|不能|不再|不限|不计|不退|不补|不(?!断|过|妨|久|但|料|愧|免|禁|懈)|未(?!来)|(?<![一发引提想收挂拉升崛])起(?!来|初|草|源|见|码|色)|止|除外|排除|取消|暂停|停止|调整|提升|降低|必须|禁止|改为|截止|截至|以内|以上|以下|以外|范围|适用|条件|只限|限于|无须|无需|无效|除非|否则|豁免|例外)/u,
   ],
 ];
 
+function sliceLocalContext(text, start, end, pad = 5) {
+  let left = start;
+  while (left > Math.max(0, start - pad) && text[left - 1] !== '\n' && text[left - 1] !== '|')
+    left--;
+  let right = end;
+  while (right < Math.min(text.length, end + pad) && text[right] !== '\n' && text[right] !== '|')
+    right++;
+  return text.slice(left, right);
+}
+
+function singlePairSnippets(before, after) {
+  let prefix = 0;
+  const minLen = Math.min(before.length, after.length);
+  while (prefix < minLen && before[prefix] === after[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    before[before.length - 1 - suffix] === after[after.length - 1 - suffix]
+  )
+    suffix++;
+  const beforeEnd = before.length - suffix;
+  const afterEnd = after.length - suffix;
+  if (prefix >= beforeEnd && prefix >= afterEnd) return [];
+  return [
+    sliceLocalContext(before, prefix, beforeEnd, 5),
+    sliceLocalContext(after, prefix, afterEnd, 5),
+  ].filter(Boolean);
+}
+
+function diffPairSnippets(beforeRaw, afterRaw) {
+  const before = beforeRaw.normalize('NFKC');
+  const after = afterRaw.normalize('NFKC');
+  if (before === after) return [];
+  if (before.includes(' | ') && after.includes(' | ')) {
+    const beforeCells = before.split(' | ');
+    const afterCells = after.split(' | ');
+    if (beforeCells.length === afterCells.length) {
+      return beforeCells.flatMap((cell, index) =>
+        cell === afterCells[index] ? [] : singlePairSnippets(cell, afterCells[index])
+      );
+    }
+  }
+  return singlePairSnippets(before, after);
+}
+
 export function detectSensitiveMinorChanges(diffEntries) {
-  const snippets = diffEntries.flatMap(({ beforeText, afterText, deletedText }) =>
-    [beforeText, afterText, deletedText]
-      .filter(value => typeof value === 'string')
-      .map(value => value.normalize('NFKC'))
-  );
+  const snippets = diffEntries.flatMap(({ beforeText, afterText, deletedText }) => {
+    const current = [];
+    if (typeof beforeText === 'string' && typeof afterText === 'string') {
+      current.push(...diffPairSnippets(beforeText, afterText));
+    } else {
+      for (const value of [beforeText, afterText])
+        if (typeof value === 'string') current.push(value.normalize('NFKC'));
+    }
+    if (typeof deletedText === 'string') current.push(deletedText.normalize('NFKC'));
+    return current;
+  });
   const reasons = sensitivePatterns
     .filter(([, pattern]) => snippets.some(text => pattern.test(text)))
     .map(([label]) => label);
@@ -166,6 +216,8 @@ const tableIdOf = block =>
   block.sheet ??
   (block.type === 'table-row' ? block.id.match(/^(.+)-r\d+$/)?.[1] : null) ??
   null;
+const isTableRowBlock = block =>
+  ['row', 'sheet-row', 'table-row'].includes(block.type) && tableIdOf(block) !== null;
 const originalText = block => block.text ?? (block.cells || []).join(' | ');
 const sectionOf = block => block.sectionHeading ?? block.heading ?? '';
 const normalizeSpaces = value => {
@@ -196,11 +248,261 @@ function diffContent(snapshot, block) {
   );
 }
 
+function rowContentSignature(snapshot, block) {
+  return canonical(
+    normalizeSpaces({
+      type: block.type,
+      heading: sectionOf(block),
+      text: originalText(block),
+      cells: block.cells,
+      tableId: tableIdOf(block),
+      columnLabels: block.columnLabels,
+      mergeSpans: block.cellDetails?.map(cell => [cell.rowSpan || 1, cell.colSpan || 1]),
+      dictionaryEntries: dictionaryMeaning(snapshot, block),
+    })
+  );
+}
+
+function dpLcsPairs(oldKeys, newKeys) {
+  const n = oldKeys.length,
+    m = newKeys.length;
+  const width = m + 1;
+  const dp = new Uint16Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i * width + j] =
+        oldKeys[i] === newKeys[j]
+          ? dp[(i + 1) * width + j + 1] + 1
+          : Math.max(dp[(i + 1) * width + j], dp[i * width + j + 1]);
+    }
+  }
+  const pairs = [];
+  let i = 0,
+    j = 0;
+  while (i < n && j < m) {
+    if (oldKeys[i] === newKeys[j]) {
+      pairs.push([i++, j++]);
+    } else if (dp[(i + 1) * width + j] >= dp[i * width + j + 1]) i++;
+    else j++;
+  }
+  return pairs;
+}
+
+function patienceAnchors(oldKeys, newKeys) {
+  const oldCounts = new Map(),
+    newCounts = new Map(),
+    oldPos = new Map(),
+    newPos = new Map();
+  for (let i = 0; i < oldKeys.length; i++) {
+    const k = oldKeys[i];
+    oldCounts.set(k, (oldCounts.get(k) || 0) + 1);
+    oldPos.set(k, i);
+  }
+  for (let j = 0; j < newKeys.length; j++) {
+    const k = newKeys[j];
+    newCounts.set(k, (newCounts.get(k) || 0) + 1);
+    newPos.set(k, j);
+  }
+  const candidates = [];
+  for (const [k, count] of oldCounts) {
+    if (count === 1 && newCounts.get(k) === 1) candidates.push([oldPos.get(k), newPos.get(k)]);
+  }
+  if (!candidates.length) return [];
+  candidates.sort((a, b) => a[0] - b[0]);
+  const tails = [],
+    prev = new Int32Array(candidates.length).fill(-1);
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const target = candidates[idx][1];
+    let lo = 0,
+      hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (candidates[tails[mid]][1] < target) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) prev[idx] = tails[lo - 1];
+    tails[lo] = idx;
+  }
+  const anchors = [];
+  for (let cur = tails.at(-1); cur !== undefined && cur >= 0; cur = prev[cur])
+    anchors.push(candidates[cur]);
+  return anchors.reverse();
+}
+
+export function orderedLcsPairs(oldItems, newItems, keyOf) {
+  const oldKeys = oldItems.map(item => keyOf(item, 'old')),
+    newKeys = newItems.map(item => keyOf(item, 'new'));
+  function solve(oStart, oEnd, nStart, nEnd) {
+    const pairs = [];
+    while (oStart < oEnd && nStart < nEnd && oldKeys[oStart] === newKeys[nStart]) {
+      pairs.push([oStart++, nStart++]);
+    }
+    let suffix = 0;
+    while (
+      oStart < oEnd - suffix &&
+      nStart < nEnd - suffix &&
+      oldKeys[oEnd - 1 - suffix] === newKeys[nEnd - 1 - suffix]
+    )
+      suffix++;
+    const oMidEnd = oEnd - suffix,
+      nMidEnd = nEnd - suffix;
+    const oLen = oMidEnd - oStart,
+      nLen = nMidEnd - nStart;
+    if (oLen > 0 && nLen > 0) {
+      if (oLen * nLen <= 160000) {
+        for (const [i, j] of dpLcsPairs(
+          oldKeys.slice(oStart, oMidEnd),
+          newKeys.slice(nStart, nMidEnd)
+        ))
+          pairs.push([oStart + i, nStart + j]);
+      } else {
+        const anchors = patienceAnchors(
+          oldKeys.slice(oStart, oMidEnd),
+          newKeys.slice(nStart, nMidEnd)
+        ).map(([i, j]) => [oStart + i, nStart + j]);
+        if (anchors.length) {
+          let prevO = oStart,
+            prevN = nStart;
+          for (const [aO, aN] of anchors) {
+            pairs.push(...solve(prevO, aO, prevN, aN), [aO, aN]);
+            prevO = aO + 1;
+            prevN = aN + 1;
+          }
+          pairs.push(...solve(prevO, oMidEnd, prevN, nMidEnd));
+        } else {
+          const nextByKey = new Map();
+          for (let j = nMidEnd - 1; j >= nStart; j--) {
+            const list = nextByKey.get(newKeys[j]) || [];
+            list.push(j);
+            nextByKey.set(newKeys[j], list);
+          }
+          let cursor = nStart;
+          for (let i = oStart; i < oMidEnd && cursor < nMidEnd; i++) {
+            const positions = nextByKey.get(oldKeys[i]);
+            if (!positions) continue;
+            while (positions.length && positions.at(-1) < cursor) positions.pop();
+            if (positions.length) {
+              const matchedJ = positions.pop();
+              pairs.push([i, matchedJ]);
+              cursor = matchedJ + 1;
+            }
+          }
+        }
+      }
+    }
+    for (let k = suffix - 1; k >= 0; k--) pairs.push([oEnd - 1 - k, nEnd - 1 - k]);
+    return pairs;
+  }
+  return solve(0, oldKeys.length, 0, newKeys.length);
+}
+
+function rowSimilarity(oldBlock, newBlock) {
+  const aCells = (oldBlock.cells || String(originalText(oldBlock)).split('|'))
+    .map(c => plain(String(c || '')))
+    .filter(Boolean);
+  const bCells = (newBlock.cells || String(originalText(newBlock)).split('|'))
+    .map(c => plain(String(c || '')))
+    .filter(Boolean);
+  if (aCells.length && bCells.length && aCells[0] === bCells[0]) return 0.8;
+  const a = plain(originalText(oldBlock)),
+    b = plain(originalText(newBlock));
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return a === b ? 1 : 0;
+  const bigrams = new Map();
+  for (let i = 0; i < a.length - 1; i++) {
+    const bg = a.slice(i, i + 2);
+    bigrams.set(bg, (bigrams.get(bg) || 0) + 1);
+  }
+  let shared = 0;
+  for (let i = 0; i < b.length - 1; i++) {
+    const bg = b.slice(i, i + 2);
+    const count = bigrams.get(bg) || 0;
+    if (count > 0) {
+      bigrams.set(bg, count - 1);
+      shared++;
+    }
+  }
+  return (2 * shared) / (a.length - 1 + b.length - 1);
+}
+
+export function pairTableGap(oldGap, newGap) {
+  if (!oldGap.length || !newGap.length)
+    return { paired: [], deleted: [...oldGap], added: [...newGap] };
+  if (oldGap.length === newGap.length)
+    return {
+      paired: oldGap.map((oldRow, index) => [oldRow, newGap[index]]),
+      deleted: [],
+      added: [],
+    };
+  const paired = [],
+    deleted = [],
+    added = [];
+  let oIdx = 0,
+    nIdx = 0;
+  while (oIdx < oldGap.length && nIdx < newGap.length) {
+    let bestO = -1,
+      bestN = -1,
+      bestScore = 0.35;
+    const oLimit = Math.min(oldGap.length, oIdx + 8);
+    const nLimit = Math.min(newGap.length, nIdx + 8);
+    for (let i = oIdx; i < oLimit; i++) {
+      for (let j = nIdx; j < nLimit; j++) {
+        const score = rowSimilarity(oldGap[i], newGap[j]);
+        if (score > bestScore) {
+          bestScore = score;
+          bestO = i;
+          bestN = j;
+        }
+      }
+    }
+    if (bestO < 0) break;
+    while (oIdx < bestO) deleted.push(oldGap[oIdx++]);
+    while (nIdx < bestN) added.push(newGap[nIdx++]);
+    paired.push([oldGap[bestO], newGap[bestN]]);
+    oIdx = bestO + 1;
+    nIdx = bestN + 1;
+  }
+  while (oIdx < oldGap.length) deleted.push(oldGap[oIdx++]);
+  while (nIdx < newGap.length) added.push(newGap[nIdx++]);
+  return { paired, deleted, added };
+}
+
+function distinctNonEmptyCellCount(rows) {
+  const seen = new Set();
+  for (const row of rows) {
+    const rawCells = Array.isArray(row.cells)
+      ? row.cells
+      : String(originalText(row) || '').split('|');
+    for (const cell of rawCells) {
+      const cleaned = plain(String(cell ?? ''));
+      if (cleaned) seen.add(cleaned);
+    }
+  }
+  return seen.size;
+}
+
 function tableHeaders(blocks) {
-  return Map.groupBy(
-    blocks.filter(block => block.row === 1 && tableIdOf(block) !== null),
+  const byTable = Map.groupBy(
+    blocks.filter(block => tableIdOf(block) !== null && [1, 2].includes(rowNumber(block))),
     tableIdOf
   );
+  const headers = new Map();
+  for (const [tableId, rows] of byTable) {
+    const row1 = rows.filter(block => rowNumber(block) === 1);
+    const row2 = rows.filter(block => rowNumber(block) === 2);
+    const count1 = distinctNonEmptyCellCount(row1);
+    const count2 = distinctNonEmptyCellCount(row2);
+    if (!row1.length) {
+      if (count2 > 1) headers.set(tableId, row2);
+    } else if (count1 <= 1 && count2 > 1) {
+      const nonEmptyRow1 = row1.filter(block => plain(originalText(block)));
+      headers.set(tableId, [...nonEmptyRow1, ...row2]);
+    } else {
+      headers.set(tableId, row1);
+    }
+  }
+  return headers;
 }
 
 function imageContents(snapshot) {
@@ -235,6 +537,14 @@ export function buildBeforeAfterDiff(previousSnapshot, currentSnapshot) {
     for (const header of rows) headerBlockIds.add(header.id);
     return rows.length ? rows.map(originalText).join('\n') : null;
   };
+  const includeCommentOrigin = block => {
+    if (
+      (block?.type === 'comment' || String(block?.id || '').startsWith('comment-')) &&
+      block.originBlock &&
+      (after.has(block.originBlock) || before.has(block.originBlock))
+    )
+      headerBlockIds.add(block.originBlock);
+  };
   const context = (block, headers) => ({
     blockId: block.id,
     sectionHeading: sectionOf(block),
@@ -243,31 +553,119 @@ export function buildBeforeAfterDiff(previousSnapshot, currentSnapshot) {
     tableId: tableIdOf(block),
     row: rowNumber(block),
   });
-  const sensitivityText = block =>
-    [originalText(block), ...(block.cells || []), ...(block.columnLabels || [])].join('\n');
+  const recordChangedSensitivity = (oldBlock, newBlock) => {
+    if (
+      Array.isArray(oldBlock.cells) &&
+      Array.isArray(newBlock.cells) &&
+      oldBlock.cells.length === newBlock.cells.length
+    ) {
+      const cellDiffs = [];
+      for (let i = 0; i < newBlock.cells.length; i++) {
+        const beforeCell = String(oldBlock.cells[i] ?? '');
+        const afterCell = String(newBlock.cells[i] ?? '');
+        if (plain(beforeCell) !== plain(afterCell))
+          cellDiffs.push({ beforeText: beforeCell, afterText: afterCell });
+      }
+      if (cellDiffs.length) {
+        sensitivityEntries.push(...cellDiffs);
+        return;
+      }
+    }
+    sensitivityEntries.push({
+      beforeText: originalText(oldBlock),
+      afterText: originalText(newBlock),
+    });
+  };
+
+  const oldTables = Map.groupBy(beforeBlocks.filter(isTableRowBlock), tableIdOf);
+  const newTables = Map.groupBy(afterBlocks.filter(isTableRowBlock), tableIdOf);
+  const alignedTableChanges = new Map();
+  const alignedNewMatched = new Set();
+  const alignedOldMatched = new Set();
+  const alignedTableAdded = new Set();
+  const alignedTableDeleted = new Set();
+
+  for (const tableId of new Set([...oldTables.keys(), ...newTables.keys()])) {
+    const oldRows = oldTables.get(tableId) || [];
+    const newRows = newTables.get(tableId) || [];
+    const lcs = orderedLcsPairs(oldRows, newRows, (row, side) =>
+      rowContentSignature(side === 'old' ? previous : currentSnapshot, row)
+    );
+    let prevO = -1,
+      prevN = -1;
+    for (const [oIdx, nIdx] of [...lcs, [oldRows.length, newRows.length]]) {
+      const gap = pairTableGap(oldRows.slice(prevO + 1, oIdx), newRows.slice(prevN + 1, nIdx));
+      for (const [oldRow, newRow] of gap.paired) {
+        alignedOldMatched.add(oldRow.id);
+        alignedNewMatched.add(newRow.id);
+        alignedTableChanges.set(newRow.id, oldRow);
+      }
+      for (const delRow of gap.deleted) alignedTableDeleted.add(delRow.id);
+      for (const addRow of gap.added) alignedTableAdded.add(addRow.id);
+      if (oIdx < oldRows.length && nIdx < newRows.length) {
+        alignedOldMatched.add(oldRows[oIdx].id);
+        alignedNewMatched.add(newRows[nIdx].id);
+      }
+      prevO = oIdx;
+      prevN = nIdx;
+    }
+  }
+
   for (const block of afterBlocks) {
+    if (isTableRowBlock(block)) {
+      if (alignedTableAdded.has(block.id)) {
+        includeHeaders(oldHeaders, tableIdOf(block));
+        added.push({ ...context(block, newHeaders), afterText: originalText(block) });
+        sensitivityEntries.push({ afterText: originalText(block) });
+      } else if (alignedTableChanges.has(block.id)) {
+        const old = alignedTableChanges.get(block.id);
+        const oldHeader = includeHeaders(oldHeaders, tableIdOf(old));
+        const details = context(block, newHeaders);
+        changed.push({
+          ...details,
+          tableHeaderRow: details.tableHeaderRow ?? oldHeader,
+          beforeText: originalText(old),
+          afterText: originalText(block),
+        });
+        recordChangedSensitivity(old, block);
+      }
+      continue;
+    }
     const old = before.get(block.id);
     if (!old) {
       includeHeaders(oldHeaders, tableIdOf(block));
+      includeCommentOrigin(block);
       added.push({ ...context(block, newHeaders), afterText: originalText(block) });
-      sensitivityEntries.push({ afterText: sensitivityText(block) });
+      sensitivityEntries.push({ afterText: originalText(block) });
     } else if (diffContent(previous, old) !== diffContent(currentSnapshot, block)) {
       const oldHeader = includeHeaders(oldHeaders, tableIdOf(old));
       const details = context(block, newHeaders);
+      includeCommentOrigin(block);
+      includeCommentOrigin(old);
       changed.push({
         ...details,
         tableHeaderRow: details.tableHeaderRow ?? oldHeader,
         beforeText: originalText(old),
         afterText: originalText(block),
       });
-      sensitivityEntries.push({
-        beforeText: sensitivityText(old),
-        afterText: sensitivityText(block),
-      });
+      recordChangedSensitivity(old, block);
     }
   }
   for (const block of beforeBlocks) {
+    if (isTableRowBlock(block)) {
+      if (!alignedTableDeleted.has(block.id)) continue;
+      const details = context(block, oldHeaders);
+      const newHeader = includeHeaders(newHeaders, tableIdOf(block));
+      deleted.push({
+        ...details,
+        tableHeaderRow: details.tableHeaderRow ?? newHeader,
+        deletedText: originalText(block),
+      });
+      sensitivityEntries.push({ deletedText: originalText(block) });
+      continue;
+    }
     if (after.has(block.id)) continue;
+    includeCommentOrigin(block);
     const details = context(block, oldHeaders);
     const newHeader = includeHeaders(newHeaders, tableIdOf(block));
     deleted.push({
@@ -275,12 +673,32 @@ export function buildBeforeAfterDiff(previousSnapshot, currentSnapshot) {
       tableHeaderRow: details.tableHeaderRow ?? newHeader,
       deletedText: originalText(block),
     });
-    sensitivityEntries.push({ deletedText: sensitivityText(block) });
+    sensitivityEntries.push({ deletedText: originalText(block) });
+  }
+  const oldCommentsById = new Map(
+    (previous.comments || []).map((c, idx) => [
+      String(c.comment_id ?? c.id ?? idx),
+      canonical(normalizeSpaces(c)),
+    ])
+  );
+  for (const [idx, comment] of (currentSnapshot.comments || []).entries()) {
+    const cid = String(comment.comment_id ?? comment.id ?? idx);
+    if (oldCommentsById.get(cid) !== canonical(normalizeSpaces(comment))) {
+      const anchor =
+        comment.blockId ||
+        comment.originBlock ||
+        afterBlocks.find(b => b.commentId === cid || b.id === 'comment-' + cid)?.originBlock;
+      if (anchor && (after.has(anchor) || before.has(anchor))) headerBlockIds.add(anchor);
+    }
   }
   // A pure reorder may change how readers interpret steps even when each block is unchanged.
+  const blockSequenceKey = block =>
+    isTableRowBlock(block) ? `table:${tableIdOf(block)}` : `block:${block.id}`;
+  const collapseTableRuns = list =>
+    list.filter((item, idx) => !item.startsWith('table:') || item !== list[idx - 1]);
   const orderChanged =
-    canonical(beforeBlocks.map(block => block.id)) !==
-    canonical(afterBlocks.map(block => block.id));
+    canonical(collapseTableRuns(beforeBlocks.map(blockSequenceKey))) !==
+    canonical(collapseTableRuns(afterBlocks.map(blockSequenceKey)));
   const commentsChanged =
     canonical(normalizeSpaces(previous.comments || [])) !==
     canonical(normalizeSpaces(currentSnapshot.comments || []));
@@ -292,11 +710,29 @@ export function buildBeforeAfterDiff(previousSnapshot, currentSnapshot) {
     added,
     headerBlockIds: [...headerBlockIds],
     sensitiveCheck: detectSensitiveMinorChanges(sensitivityEntries),
-    zeroContentChange: !changed.length && !orderChanged && !commentsChanged && !imagesChanged,
+    zeroContentChange:
+      !changed.length &&
+      !added.length &&
+      !deleted.length &&
+      !orderChanged &&
+      !commentsChanged &&
+      !imagesChanged,
   };
 }
 
-export function buildChatIncrementalSlice(snapshot, watermark) {
+export function chatMessageDigest(block) {
+  return digest({
+    deleted: block.deleted === true,
+    edited: block.edited === true,
+    text: block.deleted === true ? '' : plain(block.text || ''),
+  });
+}
+
+export function buildChatIncrementalSlice(
+  snapshot,
+  watermark,
+  { includeAdjacentContext = false } = {}
+) {
   const blocks = chatMessageBlocks(snapshot);
   const byReference = new Map();
   for (const block of blocks) {
@@ -306,12 +742,35 @@ export function buildChatIncrementalSlice(snapshot, watermark) {
   const boundary = materialTime(watermark?.lastMessageAt);
   const processed =
     watermark?.processedMessageIds == null ? null : new Set(watermark.processedMessageIds);
+  const digests = watermark?.messageDigests;
+  const getPriorDigest = id =>
+    digests instanceof Map
+      ? digests.get(id)
+      : digests && Object.hasOwn(digests, id)
+        ? digests[id]
+        : undefined;
   const lastIndex =
     boundary === null && watermark?.lastMessageId
       ? blocks.findIndex(block => (block.messageId || block.id) === watermark.lastMessageId)
       : -1;
+  const isRevisedProcessed = (block, id) => {
+    if (!watermark) return false;
+    const priorDigest = getPriorDigest(id);
+    if (priorDigest !== undefined) {
+      const textOnlyDigest = digest(block.deleted === true ? '' : plain(block.text || ''));
+      return priorDigest !== chatMessageDigest(block) && priorDigest !== textOnlyDigest;
+    }
+    const wasProcessed = processed !== null ? processed.has(id) : !watermark.snapshotId;
+    if (!wasProcessed) return false;
+    if (block.deleted !== true && block.edited !== true) return false;
+    const updatedTime = materialTime(block.updatedAt);
+    return boundary !== null
+      ? updatedTime !== null && updatedTime > boundary
+      : updatedTime !== null;
+  };
   const newBlocks = blocks.filter((block, index) => {
     const id = block.messageId || block.id;
+    if (isRevisedProcessed(block, id)) return true;
     if (id === watermark?.lastMessageId) return false;
     const time = materialTime(block.createdAt);
     const later = boundary !== null ? time !== null && time > boundary : index > lastIndex;
@@ -332,6 +791,18 @@ export function buildChatIncrementalSlice(snapshot, watermark) {
       latestMessageId = block.messageId || block.id;
       latestMessageAt = block.createdAt ?? null;
       latestTime = time;
+    }
+  }
+  if (includeAdjacentContext && newBlocks.length) {
+    const firstNew = newBlocks[0];
+    const hasExplicitReply = [firstNew.replyTo, firstNew.parentId, firstNew.parent_id].some(
+      ref => ref && byReference.has(ref)
+    );
+    if (!hasExplicitReply) {
+      const firstIndex = blocks.findIndex(b => b.id === firstNew.id);
+      for (const prev of blocks.slice(Math.max(0, firstIndex - 2), firstIndex)) {
+        if (!newIds.has(prev.id)) replyIds.add(prev.id);
+      }
     }
   }
   return {

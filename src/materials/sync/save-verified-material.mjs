@@ -99,6 +99,27 @@ function atLeast(revision, target) {
   );
 }
 
+const EMBEDDED_UNREAD_TYPES = new Set([
+  'iframe',
+  'diagram',
+  'meego',
+  'synced_reference',
+  'calendar_event',
+  'isv',
+  'bitable',
+  'mindnote',
+  'native-18',
+  'native-29',
+]);
+
+function hasReadableDocumentBody(snapshot) {
+  return (snapshot.blocks || []).some(
+    row =>
+      !['title', 'comment', 'image-ocr', 'component-placeholder'].includes(row.type) &&
+      Boolean(String(row.text ?? (row.cells || []).join('')).trim())
+  );
+}
+
 // The native document tree identifies the current files even when a file or a
 // separate embedded view is unavailable. Other acquisition failures still need
 // a fresh, complete capture before they can replace the visible original.
@@ -128,13 +149,15 @@ function pendingDocumentFiles(snapshot, gaps) {
   );
   const embeddedOnly =
     unread.length > 0 &&
-    unread.every(([type]) => ['iframe', 'diagram', 'meego'].includes(type)) &&
-    !files.some(row => row.archiveState === 'pending' && !row.asset);
+    unread.every(([type]) => EMBEDDED_UNREAD_TYPES.has(type)) &&
+    !files.some(row => row.archiveState === 'pending' && !row.asset) &&
+    hasReadableDocumentBody(snapshot);
   if (
     coverage.warnings?.length ||
     !unread.length ||
-    !unread.every(([type]) =>
-      ['file', 'image', 'img', 'whiteboard', 'iframe', 'diagram', 'meego'].includes(type)
+    !unread.every(
+      ([type]) =>
+        ['file', 'image', 'img', 'whiteboard'].includes(type) || EMBEDDED_UNREAD_TYPES.has(type)
     ) ||
     (!embeddedOnly &&
       !files.some(row => row.archiveState === 'pending' || row.representation === 'source_link'))
@@ -246,6 +269,7 @@ export function saveVerifiedMaterial(
     historical = false,
     repairFindingIds = [],
     targetMessage,
+    preVerifiedAssets,
   }
 ) {
   const db = store.db;
@@ -259,6 +283,7 @@ export function saveVerifiedMaterial(
     localOriginal,
     legacyChatArchive,
     targetMessage,
+    preVerifiedAssets,
   };
   const previous = store.findIdentity(source.identity) || store.getSource(source.id);
   const revision = normalized.source?.revision ?? null;

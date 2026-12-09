@@ -270,7 +270,12 @@ export class AgentRuntime {
     this.repo.ensureScope(batch.ontologyId, [], definition);
     const id = randomUUID();
     const at = new Date().toISOString();
-    const requestKey = batch.id + '-' + stage;
+    const baseKey = batch.id + '-' + stage;
+    const requestKey = this.repo.db
+      .prepare('SELECT 1 FROM agent_runs WHERE request_key=?')
+      .get(baseKey)
+      ? `${baseKey}-${id.slice(0, 8)}`
+      : baseKey;
     const run = {
       ontologyId: batch.ontologyId,
       epoch: batch.epoch,
@@ -756,6 +761,9 @@ export class AgentRuntime {
       });
       if (run.threadId) {
         const proposals = (run.changes || []).filter(c => c.proposalId).map(c => c.proposalId);
+        const extractedSoFar = !prompt.includes('"extractedSoFar"')
+          ? this.extractedSoFar(run)
+          : undefined;
         prompt +=
           '\n继续同一个工作台任务。此前的会话已经结束。已保存的候选可按编号核对；先前已交付的原文仍可按冻结版本打开，请补读与未完成结论有关的段落。' +
           JSON.stringify({
@@ -763,6 +771,7 @@ export class AgentRuntime {
             proposalIds: proposals.slice(-24),
             proposalCount: proposals.length,
             businessMatch: run.businessMatch,
+            ...(extractedSoFar?.length ? { extractedSoFar } : {}),
           });
       }
     }
@@ -784,6 +793,43 @@ export class AgentRuntime {
     control.turnTranscript = session.transcript;
     control.session = session;
     return session.done;
+  }
+  extractedSoFar(run, limit = 60) {
+    const summaryById = new Map();
+    const addRecord = r => {
+      if (!r?.id || summaryById.has(r.id) || summaryById.size >= limit) return;
+      const scope = r.scope || r.fields?.category || r.category || undefined;
+      summaryById.set(r.id, {
+        id: r.id,
+        kind: r.kind,
+        name: r.name,
+        ...(r.aliases?.length ? { aliases: r.aliases } : {}),
+        ...(scope && (typeof scope !== 'object' || Object.keys(scope).length) ? { scope } : {}),
+      });
+    };
+    if (
+      this.store?.db
+        ?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposals'")
+        .get()
+    ) {
+      const pendingRows = this.store.db
+        .prepare(
+          "SELECT payload FROM proposals WHERE ontology=? AND state='pending' AND json_extract(payload,'$.runId')=? ORDER BY rowid DESC"
+        )
+        .all(run.ontologyId, run.id);
+      for (const row of pendingRows) {
+        for (const r of JSON.parse(row.payload).records || []) addRecord(r);
+      }
+    }
+    const adoptedIds = new Set(
+      (run.changes || []).filter(c => c.state === 'adopted').flatMap(c => c.recordIds || [])
+    );
+    if (adoptedIds.size) {
+      for (const r of this.store?.snapshot?.records || []) {
+        if (adoptedIds.has(r.id)) addRecord(r);
+      }
+    }
+    return [...summaryById.values()];
   }
   source(run, id, snapshotId = null) {
     const versions = run.sourceVersions.filter(source => this.store.data.sameSource(source.id, id)),

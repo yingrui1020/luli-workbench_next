@@ -66,29 +66,33 @@ export class ReviewedPublication {
     const { store, agent } = this;
     const policy = store.publicationPolicy(ontologyId);
     if ((!policy?.enabled && !policy?.overviewEnabled) || store.sourceRemovalBusy) return;
-    const changes = store.db
-      .prepare(
-        "SELECT count(*) AS n,max(updated_at) AS changed FROM proposals WHERE ontology=? AND state='pending'"
-      )
-      .get(ontologyId);
-    const runs = store.db
-      .prepare(
-        "SELECT count(*) AS n,max(updated_at) AS changed FROM agent_runs WHERE ontology=? AND status IN ('partial','completed','stopped','interrupted','failed')"
-      )
-      .get(ontologyId);
-    const signature = JSON.stringify([
-      store.publication().generation,
-      changes,
-      runs,
-      policy.epoch,
-      policy.dirty,
-      policy.scheduled,
-      store.data.state?.manifest?.cursor,
-      agent.repo.definition().version,
-    ]);
+    const computeSignature = p => {
+      const changes = store.db
+        .prepare(
+          "SELECT count(*) AS n,max(updated_at) AS changed FROM proposals WHERE ontology=? AND state='pending'"
+        )
+        .get(ontologyId);
+      const runs = store.db
+        .prepare(
+          "SELECT count(*) AS n,max(updated_at) AS changed FROM agent_runs WHERE ontology=? AND status IN ('partial','completed','stopped','interrupted','failed')"
+        )
+        .get(ontologyId);
+      return JSON.stringify([
+        store.publication().generation,
+        changes,
+        runs,
+        p.epoch,
+        p.dirty,
+        p.scheduled,
+        store.data.state?.manifest?.cursor,
+        agent.repo.definition().version,
+      ]);
+    };
+    const signature = computeSignature(policy);
     let error = policy.error;
+    let evaluated = false;
     if (this.last.get(ontologyId) !== signature) {
-      this.last.set(ontologyId, signature);
+      evaluated = true;
       error = null;
       const publish = choices => {
         if (!choices.length) return;
@@ -105,7 +109,10 @@ export class ReviewedPublication {
         }
       };
       const rechecks = [];
-      const plan = store.automaticPublicationPlan(ontologyId, id => rechecks.push(id));
+      const rawPlan = store.automaticPublicationPlan(ontologyId, id => rechecks.push(id));
+      const plan = store.orderPublicationChoices
+        ? store.orderPublicationChoices(ontologyId, rawPlan)
+        : rawPlan;
       for (let i = 0; i < plan.length; i += 500) publish(plan.slice(i, i + 500));
       for (const id of rechecks) {
         const run = agent.repo.getRun(id);
@@ -127,8 +134,16 @@ export class ReviewedPublication {
       store.db
         .prepare('UPDATE reviewed_publication SET error=? WHERE ontology=?')
         .run(error, ontologyId);
+    if (evaluated) {
+      if (!error) {
+        const latestPolicy = store.publicationPolicy(ontologyId) || policy;
+        this.last.set(ontologyId, computeSignature(latestPolicy));
+      } else {
+        this.last.delete(ontologyId);
+      }
+    }
     const next = store.publicationPolicy(ontologyId);
-    if (!next.overviewEnabled || store.overviewAwaitingConfirmation(ontologyId)) return;
+    if (!next?.overviewEnabled || store.overviewAwaitingConfirmation(ontologyId)) return;
     if (next.covered && next.overview_run && next.covered < next.scheduled) {
       const noChange = store.db
         .prepare(
@@ -164,17 +179,35 @@ export class ReviewedPublication {
       }
     }
     if (next.dirty > next.scheduled && agent.repo.definition().enabled) {
-      // Briefly coalesce decisions already in flight with the new edition.
-      const decision = store.db
+      // Wait for all in-flight extraction/maintenance tasks (including single business_update runs
+      // and orchestrated batches) to settle so we coalesce into a single incremental overview.
+      const activeExtraction = store.db
         .prepare(
-          "SELECT 1 FROM agent_runs WHERE ontology=? AND status IN ('queued','reading','running') AND json_extract(payload,'$.decisionParent') IS NOT NULL AND updated_at>? AND created_at>? LIMIT 1"
+          `SELECT 1 FROM agent_runs
+           WHERE ontology=?
+             AND status IN ('queued','reading','running')
+             AND COALESCE(json_extract(payload,'$.taskType'),'extract') <> 'overview'
+             AND COALESCE(json_extract(payload,'$.legacy'),0)=0
+             AND json_extract(payload,'$.archivedAt') IS NULL
+             AND COALESCE(json_extract(payload,'$.epoch'),0)=?
+           LIMIT 1`
         )
-        .get(
-          ontologyId,
-          new Date(Date.now() - 10 * 60000).toISOString(),
-          new Date(Date.now() - 30 * 60000).toISOString()
-        );
-      if (decision) return;
+        .get(ontologyId, next.epoch || 0);
+      if (activeExtraction) return;
+      if (store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='agent_batches'").get()) {
+        const activeBatch = store.db
+          .prepare(
+            `SELECT 1 FROM agent_batches
+             WHERE ontology=?
+               AND status IN ('queued','running')
+               AND COALESCE(json_extract(payload,'$.managed'),0)=1
+               AND json_extract(payload,'$.deletedAt') IS NULL
+               AND COALESCE(json_extract(payload,'$.epoch'),0)=?
+             LIMIT 1`
+          )
+          .get(ontologyId, next.epoch || 0);
+        if (activeBatch) return;
+      }
       const previous = next.overview_run && agent.repo.getRun(next.overview_run);
       if (!previous || !['queued', 'reading', 'running'].includes(previous.status)) {
         const run = agent.create(
@@ -242,6 +275,7 @@ export class ReviewedPublication {
       try {
         this.sync(ontology);
       } catch (error) {
+        this.last.delete(ontology);
         this.store.db
           .prepare('UPDATE reviewed_publication SET error=? WHERE ontology=?')
           .run(error.message, ontology);

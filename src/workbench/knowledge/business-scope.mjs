@@ -165,11 +165,21 @@ export function businessContext(store, run) {
           Number(usesSource(b)) - Number(usesSource(a))
       )
       .filter((item, index) => index < 24 || affected.has(item.id))
-      .map(({ id, name, objectId }) => ({
-        id,
-        name,
-        objectId,
-        affectedBlocks: affected.get(id) || [],
+      .map(claim => ({
+        id: claim.id,
+        name: claim.name,
+        objectId: claim.objectId,
+        text: String(claim.text || claim.body || '').slice(0, 260),
+        scope:
+          claim.scope?.label ||
+          (claim.scope && typeof claim.scope === 'object'
+            ? Object.keys(claim.scope).length
+              ? claim.scope
+              : null
+            : claim.scope) ||
+          null,
+        validFrom: claim.validFrom || null,
+        affectedBlocks: affected.get(claim.id) || [],
       })),
     pendingEvidence: pendingEvidence.slice(0, 12),
     sourceChanges: run.sourceVersions.map(({ id, diff }) => ({
@@ -372,45 +382,85 @@ export async function scheduleBusinessUpdates(agent) {
       current.continuousFrom !== ontology.continuousFrom
     )
       continue;
+    const due = [];
+    for (const m of catalog) {
+      if (
+        m.usage !== 'active' ||
+        !m.blockCount ||
+        !m.recordToken ||
+        !store.data.isActive(m.id) ||
+        store.materialRelations.edge(ontology.id, m.id, m.snapshotId)?.active === 0 ||
+        (definition.scope.sourceIds.length &&
+          !definition.scope.sourceIds.some(id => store.data.sameSource(id, m.id)))
+      )
+        continue;
+      const id = m.id + '/' + m.snapshotId;
+      const collection = collectionCoverage?.get(ontology.id);
+      if (collection?.records.has(id)) {
+        versions[id] = m.recordToken;
+        continue;
+      }
+      if (collection?.inFlight.has(m.id)) {
+        deferred = true;
+        if (saved?.versions[id]) versions[id] = saved.versions[id];
+        continue;
+      }
+      versions[id] = m.recordToken;
+      if (
+        saved ? saved.versions[id] === m.recordToken : !arrived.has(id) && !changedSources.has(m.id)
+      )
+        continue;
+      due.push({
+        sourceId: m.id,
+        snapshotId: m.snapshotId,
+        versionToken: m.recordToken,
+      });
+    }
+    if (due.length > 1 && typeof agent.orchestrator?.followUp === 'function') {
+      const syncRunId =
+        'business-' + ontology.id + '-' + (ontology.epoch || 0) + '-' + manifest.cursor;
+      try {
+        await agent.orchestrator.followUp({
+          syncRunId,
+          ontologyId: ontology.id,
+          title: '持续更新资料整理',
+          items: due,
+          concurrencyMode: 'auto',
+          updateOverview: Boolean(store.publicationPolicy(ontology.id)?.overviewEnabled),
+          automatic: true,
+        });
+      } catch (error) {
+        const created = agent.repo.findBatchBySyncRun?.(syncRunId);
+        if (created && created.collectionReady === false) {
+          agent.repo.updateBatch(created.id, {
+            collectionReady: true,
+            syncRunId: null,
+            pendingSync: false,
+          });
+          if (!created.prepRunId) await agent.orchestrator.advanceSafely?.(created.id);
+          queueMicrotask(() => agent.pump?.());
+        } else throw error;
+      }
+      store.db.exec('SAVEPOINT queue_business_updates');
+      try {
+        repo.metadata(key, JSON.stringify({ cursor: manifest.cursor, versions, deferred }));
+        store.db.exec('RELEASE queue_business_updates');
+      } catch (error) {
+        store.db.exec('ROLLBACK TO queue_business_updates');
+        store.db.exec('RELEASE queue_business_updates');
+        throw error;
+      }
+      continue;
+    }
     store.db.exec('SAVEPOINT queue_business_updates');
     try {
-      for (const m of catalog) {
-        if (
-          m.usage !== 'active' ||
-          !m.blockCount ||
-          !m.recordToken ||
-          !store.data.isActive(m.id) ||
-          store.materialRelations.edge(ontology.id, m.id, m.snapshotId)?.active === 0 ||
-          (definition.scope.sourceIds.length &&
-            !definition.scope.sourceIds.some(id => store.data.sameSource(id, m.id)))
-        )
-          continue;
-        const id = m.id + '/' + m.snapshotId;
-        const collection = collectionCoverage?.get(ontology.id);
-        if (collection?.records.has(id)) {
-          versions[id] = m.recordToken;
-          continue;
-        }
-        if (collection?.inFlight.has(m.id)) {
-          deferred = true;
-          if (saved?.versions[id]) versions[id] = saved.versions[id];
-          continue;
-        }
-        versions[id] = m.recordToken;
-        if (
-          saved
-            ? saved.versions[id] === m.recordToken
-            : !arrived.has(id) && !changedSources.has(m.id)
-        )
-          continue;
-        const materialSelection = [
-          { sourceId: m.id, snapshotId: m.snapshotId, versionToken: m.recordToken },
-        ];
+      for (const item of due) {
+        const materialSelection = [item];
         const requestKey = 'business-' + sha(canonical([key, materialSelection]));
         repo.createRun(
           {
             ontologyId: ontology.id,
-            sourceIds: [m.id],
+            sourceIds: [item.sourceId],
             materialSelection,
             taskType: 'extract',
             refresh: false,

@@ -745,6 +745,26 @@ export class AgentRepository {
       )
         throw new AppError('请先确认并发布知识，再整理综述');
     }
+    const directoryAgent =
+      !definition.skills || !definition.contextReads
+        ? (() => {
+            try {
+              return this.getAgent(definition.id || AGENT_ID);
+            } catch {
+              return null;
+            }
+          })()
+        : null;
+    const frozenDefinition = directoryAgent
+      ? {
+          ...definition,
+          skills:
+            definition.skills ?? directoryAgent.skills.map(({ id, enabled }) => ({ id, enabled })),
+          contextReads:
+            definition.contextReads ??
+            directoryAgent.contextReads.map(({ id, enabled }) => ({ id, enabled })),
+        }
+      : definition;
     const id = randomUUID(),
       createdAt = now(),
       payload = {
@@ -757,7 +777,7 @@ export class AgentRepository {
         contract: taskContract(clean.taskType),
         epoch: ontology.epoch || 0,
         trigger,
-        definition,
+        definition: frozenDefinition,
         phase: '等待执行',
         attempt: 1,
         threadId: null,
@@ -1211,6 +1231,13 @@ export class AgentRepository {
   read(runId, sourceId, snapshotId, kind, ids) {
     const insert = this.db.prepare('INSERT OR IGNORE INTO agent_read_ledger VALUES(?,?,?,?,?)');
     for (const id of ids) insert.run(runId, sourceId, snapshotId, kind, id);
+  }
+  unread(runId, sourceId, snapshotId, kind, ids) {
+    if (!ids?.length) return;
+    const del = this.db.prepare(
+      'DELETE FROM agent_read_ledger WHERE run_id=? AND source_id=? AND snapshot_id=? AND kind=? AND item_id=?'
+    );
+    for (const id of ids) del.run(runId, sourceId, snapshotId, kind, id);
   }
   readIds(runId, sourceId, snapshotId, kind) {
     return this.db

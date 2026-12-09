@@ -696,7 +696,7 @@ export function adoptionPolicy(record, existing, { actor = 'agent', verification
   return { review: [...new Set(review)], notices: [...new Set(notices)] };
 }
 
-export function linkedGroups(records) {
+export function linkedGroups(records, { publishedIds = null } = {}) {
   const byId = new Map(records.map(record => [record.id, record]));
   const adjacency = new Map(records.map(record => [record.id, new Set()]));
   const types = records.filter(record => record.kind === 'type');
@@ -708,7 +708,7 @@ export function linkedGroups(records) {
         .flat()
         .filter(value => typeof value === 'string'),
     ])
-      if (byId.has(id)) {
+      if (byId.has(id) && !(publishedIds?.has(id) && byId.get(id)?.kind !== 'type')) {
         adjacency.get(record.id).add(id);
         adjacency.get(id).add(record.id);
       }

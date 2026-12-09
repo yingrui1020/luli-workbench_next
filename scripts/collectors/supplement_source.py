@@ -39,8 +39,45 @@ def comment_block(thread):
     if (thread.get('relation') or {}).get('content_deleted'):return None
     try:
         values=json.loads((thread.get('relation') or {}).get('relation','{}'))
-        return next((v.get('positionInfo',{}).get('blockID') for v in values.values() if v.get('positionInfo',{}).get('blockID')),None)
-    except Exception:return None
+        found=next((v.get('positionInfo',{}).get('blockID') for v in values.values() if isinstance(v,dict) and v.get('positionInfo',{}).get('blockID')),None)
+        if found:return found
+    except Exception:pass
+    extra=thread.get('extra')
+    if isinstance(extra,dict) and isinstance(extra.get('content_anchor_id'),str) and extra['content_anchor_id'].strip():
+        return extra['content_anchor_id'].strip()
+    for reply in (thread.get('reply_list') or {}).get('replies') or []:
+        r_extra=reply.get('extra') if isinstance(reply,dict) else None
+        if isinstance(r_extra,dict) and isinstance(r_extra.get('content_anchor_id'),str) and r_extra['content_anchor_id'].strip():
+            return r_extra['content_anchor_id'].strip()
+    return None
+
+def format_comment_time(value):
+    if value is None or value == '':return ''
+    try:
+        n=float(value)
+        dt=datetime.datetime.fromtimestamp(n/1000 if n>1e11 else n,datetime.timezone(datetime.timedelta(hours=8)))
+        return dt.strftime('%Y-%m-%d %H:%M:%S')
+    except (ValueError,TypeError,OverflowError):
+        return str(value).strip()
+
+def format_comment_thread(thread):
+    replies=(thread.get('reply_list') or {}).get('replies') or []
+    lines=[]
+    for r in replies:
+        if not isinstance(r,dict):continue
+        body=(r.get('text') or '').strip()
+        if not body:continue
+        author_obj=r.get('author') if isinstance(r.get('author'),dict) else {}
+        author=r.get('user_name') or r.get('author_name') or author_obj.get('name') or r.get('user_id') or ''
+        stamp=format_comment_time(r.get('create_time') or r.get('update_time'))
+        meta=' '.join(part for part in (str(author).strip(),stamp) if part)
+        lines.append(f'[{meta}] {body}' if meta else body)
+    if not lines:return ''
+    solved=thread.get('is_solved')
+    if isinstance(solved,bool):
+        status_tag='[已解决]' if solved else '[未解决]'
+        return status_tag+'\n'+'\n'.join(lines)
+    return '\n'.join(lines)
 
 def read_comment_page(args):
     for wait in (2,8,20):
@@ -100,7 +137,7 @@ def media_one(c,assets):
     if not token or not re.fullmatch(r'[A-Za-z0-9_-]+',token):return {**m,'error':'图片缺少可读取标识'}
     try:
         with tempfile.TemporaryDirectory(prefix='luli-media-') as tmp:
-            from collect_archive import CliReadError,cli_result,resource_path
+            from collect_archive import CliReadError,cli_result,image_dimensions,resource_path
             def fetch(action,filename,extra=()):
                 return cli_result(['docs',action,'--token',token,'--output',filename,*extra],tmp,timeout=90)['data']
             if c['type']=='whiteboard':
@@ -125,6 +162,8 @@ def media_one(c,assets):
             digest=hashlib.sha256(data).hexdigest();name=digest+extensions[mime];dest=assets/name
             if not dest.exists():dest.write_bytes(data);dest.chmod(0o400)
             m.update(asset=name,mime=mime,size=len(data),version=digest)
+            dims=image_dimensions(data)
+            if dims:m.update(width=dims[0],height=dims[1])
             binary=pathlib.Path(__file__).with_name('image-ocr')
             if binary.exists():
                 result=subprocess.run([str(binary),str(dest)],capture_output=True,text=True,timeout=120)
@@ -133,6 +172,8 @@ def media_one(c,assets):
                     if ocr.get('ok'):m['ocr']={'method':'macOS Vision','capturedAt':now(),'lines':ocr.get('lines',[]),'assetVersion':digest}
                     else:m['ocrError']='文字识别失败，可查看原图'
                 except Exception:m['ocrError']='文字识别失败，可查看原图'
+            if dims and dims[0]<72 and dims[1]<72 and c.get('type')!='whiteboard' and not m.get('ocr',{}).get('lines'):
+                m['decorative']=True
             return m
     except Exception as e:return {**m,'error':str(e)[:200]}
 
@@ -282,8 +323,11 @@ def enrich(source,normalized,data_root,parts=None,reuse_comments=False,*,defer_a
         lines=m.get('ocr',{}).get('lines',[])
         if lines:blocks.append({'id':'ocr-'+m['id'],'type':'image-ocr','heading':m.get('heading','图片'),'text':'\n'.join(l['text'] for l in lines),'originBlock':m['id'],'asset':m['asset']})
     for t in threads:
-        text='\n'.join(r.get('text','') for r in (t.get('reply_list') or {}).get('replies') or [])
-        if text:blocks.append({'id':'comment-'+t['comment_id'],'type':'comment','heading':'评论 / '+(t.get('quote') or ''),'text':text,'originBlock':t.get('blockId'),'commentId':t['comment_id']})
+        text=format_comment_thread(t)
+        if text:
+            c_block={'id':'comment-'+t['comment_id'],'type':'comment','heading':'评论 / '+(t.get('quote') or ''),'text':text,'originBlock':t.get('blockId'),'commentId':t['comment_id']}
+            if isinstance(t.get('is_solved'),bool):c_block['isSolved']=t['is_solved']
+            blocks.append(c_block)
     if xml:
         existing={b['id'] for b in blocks};order={e.get('id'):i for i,e in enumerate(ET.fromstring('<root>'+xml+'</root>').iter()) if e.get('id')}
         for m in media:

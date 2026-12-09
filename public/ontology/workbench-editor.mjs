@@ -29,6 +29,88 @@ const split = value =>
     .map(item => item.trim())
     .filter(Boolean);
 const get = (form, key) => String(form.get(key) || '').trim();
+const CLAIM_RELATION_OPTION_LIMIT = 60;
+
+export function filterClaimRelationOptions(
+  records = [],
+  item = {},
+  query = '',
+  limit = CLAIM_RELATION_OPTION_LIMIT
+) {
+  const selectedIds = new Set(
+    [...(item.supersedes || []), ...(item.exceptionOf ? [item.exceptionOf] : [])].filter(Boolean)
+  );
+  const anchors = new Set(
+    [item.objectId, item.fromId, item.toId, item.personId, item.roleId, item.orgUnitId].filter(
+      Boolean
+    )
+  );
+  const keyword = String(query || '')
+    .trim()
+    .toLowerCase();
+  const allClaims = (records || []).filter(
+    rec => rec && rec.kind === 'claim' && !rec.mergedInto && rec.id !== item.id
+  );
+  const isSameAnchor = rec =>
+    anchors.size > 0 &&
+    [rec.objectId, rec.fromId, rec.toId, rec.personId, rec.roleId, rec.orgUnitId].some(id =>
+      anchors.has(id)
+    );
+  const chosen = [];
+  const seen = new Set();
+  const push = rec => {
+    if (!seen.has(rec.id)) {
+      seen.add(rec.id);
+      chosen.push([rec.id, rec.name || rec.id]);
+    }
+  };
+  for (const rec of allClaims) {
+    if (selectedIds.has(rec.id)) push(rec);
+  }
+  const matching = keyword
+    ? allClaims.filter(rec => `${rec.name || ''} ${rec.text || ''}`.toLowerCase().includes(keyword))
+    : allClaims;
+  for (const rec of matching) {
+    if (chosen.length >= limit + selectedIds.size) break;
+    if (isSameAnchor(rec)) push(rec);
+  }
+  for (const rec of matching) {
+    if (chosen.length >= limit + selectedIds.size) break;
+    push(rec);
+  }
+  return { options: chosen, total: allClaims.length, matchCount: matching.length };
+}
+
+export function directedRepairFields({ findings = [], items = [] } = {}) {
+  const findingRows = findings
+    .map(f => {
+      const desc = String(f?.description || f?.summary || '').trim();
+      if (!desc) return '';
+      return `<label class="checkbox"><input type="checkbox" name="directedFinding" value="${e(desc)}" data-directed-snippet="${e('处理审查意见：' + desc)}"><span>${e(desc)}</span></label>`;
+    })
+    .filter(Boolean);
+  const itemRows = items
+    .map(it => {
+      const title = String(it?.name || it?.title || it?.id || '').trim();
+      if (!title) return '';
+      const idPart = it.id && it.id !== title ? `（${it.id}）` : '';
+      const issueNote = it.issues?.length ? ` · ${it.issues[0]}` : '';
+      return `<label class="checkbox"><input type="checkbox" name="directedItem" value="${e(it.id || title)}" data-directed-snippet="${e('指定修订条目：' + title + idPart)}"><span>${e(title + idPart + issueNote)}</span></label>`;
+    })
+    .filter(Boolean);
+  return (
+    (findingRows.length
+      ? `<fieldset class="agent-fieldset"><legend>尚未通过的审查意见（勾选自动带入说明）</legend>${findingRows.join('')}</fieldset>`
+      : '') +
+    (itemRows.length
+      ? `<fieldset class="agent-fieldset"><legend>待审候选条目（勾选指定修订对象）</legend>${itemRows.join('')}</fieldset>`
+      : '') +
+    field('需要修订的条目、具体修法或新依据', 'instruction', '', {
+      textarea: true,
+      required: true,
+    })
+  );
+}
 export function createEditor({
   state,
   api,
@@ -83,6 +165,16 @@ export function createEditor({
     try {
       const saved = JSON.parse(sessionStorage.getItem(draftKey()) || 'null');
       if (!saved) return;
+      if (context.record?.kind === 'claim') {
+        const draftSupersedes = saved.values
+          .filter(([name]) => name === 'supersedes')
+          .map(([, val]) => val);
+        const draftException = saved.values.find(([name]) => name === 'exceptionOf')?.[1] || '';
+        refreshClaimRelationSelects({
+          supersedes: draftSupersedes,
+          exceptionOf: draftException,
+        });
+      }
       for (const [key, value] of saved.values) {
         const fields = [...modal.querySelectorAll('[name]')].filter(node => node.name === key);
         for (const node of fields) {
@@ -334,20 +426,26 @@ export function createEditor({
         ['normal', '普通'],
         ['important', '重要'],
       ]) +
-      select(
-        '替代的已有知识',
-        'supersedes',
-        item.supersedes || [],
-        options(['claim']).filter(([id]) => id !== item.id),
-        { multiple: true }
-      ) +
-      select(
-        '例外所对应的通用规则',
-        'exceptionOf',
-        item.exceptionOf || '',
-        options(['claim']).filter(([id]) => id !== item.id),
-        { empty: '不作为既有规则的例外' }
-      ) +
+      (() => {
+        const { options: claimChoices, total } = filterClaimRelationOptions(
+          state.data.records,
+          item,
+          ''
+        );
+        const filterBox =
+          total > CLAIM_RELATION_OPTION_LIMIT
+            ? `<label class="field"><span>筛选关联知识（同对象优先，共 ${total} 条，默认显示前 ${CLAIM_RELATION_OPTION_LIMIT} 条）</span><input type="text" data-claim-relation-filter autocomplete="off" placeholder="输入名称或正文关键词筛选替代知识与通用规则…"></label>`
+            : `<label class="field"><span>筛选关联知识</span><input type="text" data-claim-relation-filter autocomplete="off" placeholder="输入关键词快速筛选已有知识…"></label>`;
+        return (
+          filterBox +
+          select('替代的已有知识', 'supersedes', item.supersedes || [], claimChoices, {
+            multiple: true,
+          }) +
+          select('例外所对应的通用规则', 'exceptionOf', item.exceptionOf || '', claimChoices, {
+            empty: '不作为既有规则的例外',
+          })
+        );
+      })() +
       evidenceEditor()
     );
   }
@@ -1025,18 +1123,53 @@ export function createEditor({
       });
       return true;
     }
-    if (action === 'agent-directed') {
+    if (action === 'archive-stale-proposals') {
       show(
-        '定向修订',
+        '一键清理已停止/失败任务的旧草稿',
         form(
-          field('需要修订的条目、具体修法或新依据', 'instruction', '', {
-            textarea: true,
-            required: true,
-          }),
-          '启动定向修订'
+          '<p>将归档清理当前本体中已停止或执行失败任务遗留的旧草稿。已发布的正式知识及正在运行任务的候选不受影响。</p>',
+          '确认清理'
         ),
-        { purpose: 'agent-directed', key: data.id }
+        { purpose: 'archive-stale', key: 'archive-stale' },
+        { readOnly: true }
       );
+      queueMicrotask(() => modal.querySelector('[data-action="close"]')?.focus());
+      return true;
+    }
+    if (action === 'agent-directed') {
+      const detail = state.agentDetail?.id === data.id ? state.agentDetail : null;
+      const fullRun = await api('/api/agent/run?id=' + encodeURIComponent(data.id)).catch(
+        () => detail
+      );
+      const rawFindings =
+        fullRun?.qualityReview?.findings ||
+        detail?.qualityReview?.findings ||
+        (fullRun?.history?.calls || detail?.history?.calls || [])
+          .filter(c => c.stage === 'review')
+          .at(-1)?.review?.findings ||
+        [];
+      const findings = rawFindings.filter(
+        f => f && f.verdict !== 'passed' && (f.description || f.summary)
+      );
+      const historyItems = (fullRun?.history?.items || detail?.history?.items || []).filter(
+        it => it && (it.state === 'pending' || it.state === '尚未发布')
+      );
+      const proposalRecords = !historyItems.length
+        ? (state.data?.proposals || [])
+            .filter(p => p.state === 'pending' && p.runId === data.id)
+            .flatMap(p => p.records || [])
+        : [];
+      const seenItems = new Set();
+      const items = [...historyItems, ...proposalRecords].filter(it => {
+        const key = it?.id || it?.name;
+        if (!key || seenItems.has(key)) return false;
+        seenItems.add(key);
+        return true;
+      });
+      show('定向修订', form(directedRepairFields({ findings, items }), '启动定向修订'), {
+        purpose: 'agent-directed',
+        key: data.id,
+      });
       return true;
     }
     if (action === 'agent-instruct') {
@@ -1353,6 +1486,8 @@ export function createEditor({
         force: form.has('force'),
         requestId: context.requestId || (context.requestId = crypto.randomUUID()),
       });
+    if (purpose === 'archive-stale')
+      return api('/api/proposals/archive-stale', { ontologyId: state.ontology });
     if (purpose === 'agent-directed')
       return api('/api/agent/control', {
         id: context.key,
@@ -1391,9 +1526,11 @@ export function createEditor({
       toast(
         purpose === 'agent-directed'
           ? '已提交定向修订'
-          : purpose === 'agent-run'
-            ? '任务已启动，后台继续执行'
-            : '已保存'
+          : purpose === 'archive-stale'
+            ? '已清理旧草稿'
+            : purpose === 'agent-run'
+              ? '任务已启动，后台继续执行'
+              : '已保存'
       );
       if (purpose === 'agent-run') go('agents', result.id);
       if (purpose === 'person-link')
@@ -1426,9 +1563,80 @@ export function createEditor({
       submit.textContent = originalText;
     }
   });
-  modal.addEventListener('input', remember);
+  function refreshClaimRelationSelects(override = {}) {
+    const supSelect = modal.querySelector('select[name="supersedes"]');
+    const excSelect = modal.querySelector('select[name="exceptionOf"]');
+    if (!supSelect && !excSelect) return;
+    const query = modal.querySelector('[data-claim-relation-filter]')?.value || '';
+    const currentSup =
+      override.supersedes ??
+      (supSelect ? [...supSelect.selectedOptions].map(opt => opt.value).filter(Boolean) : []);
+    const currentExc = override.exceptionOf ?? (excSelect?.value || '');
+    const draftItem = {
+      ...(context?.record || {}),
+      objectId: modal.querySelector('[name="objectId"]')?.value ?? context?.record?.objectId ?? '',
+      fromId: modal.querySelector('[name="fromId"]')?.value ?? context?.record?.fromId ?? '',
+      toId: modal.querySelector('[name="toId"]')?.value ?? context?.record?.toId ?? '',
+      personId: modal.querySelector('[name="personId"]')?.value ?? context?.record?.personId ?? '',
+      roleId: modal.querySelector('[name="roleId"]')?.value ?? context?.record?.roleId ?? '',
+      orgUnitId:
+        modal.querySelector('[name="orgUnitId"]')?.value ?? context?.record?.orgUnitId ?? '',
+      supersedes: currentSup,
+      exceptionOf: currentExc,
+    };
+    const { options: claimChoices } = filterClaimRelationOptions(
+      state.data.records,
+      draftItem,
+      query
+    );
+    const supSet = new Set(currentSup);
+    if (supSelect) {
+      supSelect.innerHTML = claimChoices
+        .map(
+          ([id, label]) =>
+            `<option value="${e(id)}" ${supSet.has(id) ? 'selected' : ''}>${e(label)}</option>`
+        )
+        .join('');
+    }
+    if (excSelect) {
+      excSelect.innerHTML =
+        '<option value="">不作为既有规则的例外</option>' +
+        claimChoices
+          .map(
+            ([id, label]) =>
+              `<option value="${e(id)}" ${currentExc === id ? 'selected' : ''}>${e(label)}</option>`
+          )
+          .join('');
+    }
+  }
+  modal.addEventListener('input', event => {
+    if (event.target.matches('[data-claim-relation-filter]')) {
+      refreshClaimRelationSelects();
+      return;
+    }
+    remember();
+  });
   modal.addEventListener('change', event => {
     const node = event.target;
+    if (node.dataset.directedSnippet) {
+      const textarea = modal.querySelector('[name="instruction"]');
+      if (textarea) {
+        const snippet = node.dataset.directedSnippet;
+        const lines = textarea.value
+          .split('\n')
+          .map(line => line.trim())
+          .filter(Boolean);
+        if (node.checked && !lines.includes(snippet)) {
+          lines.push(snippet);
+          textarea.value = lines.join('\n');
+        } else if (!node.checked && lines.includes(snippet)) {
+          textarea.value = lines.filter(line => line !== snippet).join('\n');
+        }
+      }
+    }
+    if (['objectId', 'fromId', 'toId', 'personId', 'roleId', 'orgUnitId'].includes(node.name)) {
+      refreshClaimRelationSelects();
+    }
     if (node.name === 'evidenceBlock') {
       const block = context.citationPage?.blocks.find(block => block.id === node.value);
       if (block) modal.querySelector('[name="evidenceQuote"]').value = block.text.slice(0, 800);

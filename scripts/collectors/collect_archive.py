@@ -3,7 +3,7 @@
 Only configured sources are read. Raw content is data, never shell instructions.
 Each published bundle is immutable; index publication happens last.
 """
-import argparse,base64,datetime,fcntl,hashlib,json,mimetypes,os,pathlib,re,shutil,subprocess,sys,tempfile,urllib.parse
+import argparse,base64,datetime,fcntl,hashlib,json,mimetypes,os,pathlib,re,shutil,struct,subprocess,sys,tempfile,urllib.parse
 from capture_source import capture,ENV,LARK_BIN,ReadError,COMMANDS
 
 TZ=datetime.timezone(datetime.timedelta(hours=8))
@@ -130,11 +130,56 @@ def attachment_format(data,name):
     elif data.startswith((b'GIF87a',b'GIF89a')):ext,mime='gif','image/gif'
     elif data[:4]==b'RIFF' and data[8:12]==b'WEBP':ext,mime='webp','image/webp'
     return ext,mime
+def image_dimensions(data):
+    if not isinstance(data,(bytes,bytearray)):return None
+    if data.startswith(b'\x89PNG\r\n\x1a\n') and len(data)>=24:
+        w,h=struct.unpack('>II',data[16:24])
+        return (w,h) if w>0 and h>0 else None
+    if data.startswith((b'GIF87a',b'GIF89a')) and len(data)>=10:
+        w,h=struct.unpack('<HH',data[6:10])
+        return (w,h) if w>0 and h>0 else None
+    if data[:4]==b'RIFF' and data[8:12]==b'WEBP' and len(data)>=30:
+        chunk=data[12:16]
+        if chunk==b'VP8 ':
+            w,h=struct.unpack('<HH',data[26:30])
+            w,h=w&0x3fff,h&0x3fff
+            return (w,h) if w>0 and h>0 else None
+        if chunk==b'VP8L' and len(data)>=25:
+            b0,b1,b2,b3=data[21:25]
+            w=((b1&0x3F)<<8|b0)+1
+            h=((b3&0x0F)<<10|b2<<2|(b1>>6))+1
+            return (w,h) if w>0 and h>0 else None
+        if chunk==b'VP8X':
+            w=int.from_bytes(data[24:27],'little')+1
+            h=int.from_bytes(data[27:30],'little')+1
+            return (w,h) if w>0 and h>0 else None
+    if data.startswith(b'\xff\xd8'):
+        idx=2;n=len(data)
+        while idx+4<=n:
+            if data[idx]!=0xFF:break
+            while idx<n and data[idx]==0xFF:idx+=1
+            if idx>=n:break
+            marker=data[idx];idx+=1
+            if marker in (0xD8,0xD9):continue
+            if idx+2>n:break
+            seg_len=struct.unpack('>H',data[idx:idx+2])[0]
+            if seg_len<2 or idx+seg_len>n:break
+            if marker in (0xC0,0xC1,0xC2,0xC3,0xC5,0xC6,0xC7,0xC9,0xCA,0xCB,0xCD,0xCE,0xCF) and seg_len>=7:
+                h,w=struct.unpack('>HH',data[idx+3:idx+7])
+                return (w,h) if w>0 and h>0 else None
+            idx+=seg_len
+    return None
 def attach(data,name,assets):
     if len(data)>10*1024*1024 or sum(len(v) for v in assets.values())+len(data)>20*1024*1024:raise RuntimeError('附件超过试点容量，原文已保留并标记缺口')
     ext,mime=attachment_format(data,name)
     filename=sha(data)+'.'+ext;assets[filename]=data
-    return {'asset':filename,'mime':mime,'name':name,'size':len(data),'version':sha(data)}
+    meta={'asset':filename,'mime':mime,'name':name,'size':len(data),'version':sha(data)}
+    if mime.startswith('image/'):
+        dims=image_dimensions(data)
+        if dims:
+            meta['width'],meta['height']=dims
+            if dims[0]<72 and dims[1]<72:meta['decorative']=True
+    return meta
 def stage_chat_attachment(file,cwd,staging_root,assets):
     path=resource_path(file['local_path'],cwd)
     size=path.stat().st_size
@@ -143,7 +188,8 @@ def stage_chat_attachment(file,cwd,staging_root,assets):
     if size>2*1024*1024*1024:raise RuntimeError('单个附件超过 2 GB 归档容量')
     name=pathlib.Path(file['local_path']).name
     with path.open('rb') as stream:
-        ext,mime=attachment_format(stream.read(16),name)
+        header=stream.read(65536)
+        ext,mime=attachment_format(header[:16],name)
         stream.seek(0)
         digest=hashlib.sha256()
         for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
@@ -154,7 +200,13 @@ def stage_chat_attachment(file,cwd,staging_root,assets):
         target=pathlib.Path(staging_root)/filename
         shutil.copyfile(path,target);target.chmod(0o400)
         assets[filename]={'staged':True,'size':size}
-    return {'asset':filename,'mime':mime,'name':name,'size':size,'version':checksum}
+    meta={'asset':filename,'mime':mime,'name':name,'size':size,'version':checksum}
+    if mime.startswith('image/'):
+        dims=image_dimensions(header)
+        if dims:
+            meta['width'],meta['height']=dims
+            if dims[0]<72 and dims[1]<72:meta['decorative']=True
+    return meta
 def message_resource_keys(message):
     """Return resource identifiers from message metadata without opening any files."""
     if message.get('deleted') is True:
@@ -247,14 +299,44 @@ def raw_chat_message(source, message_id, window, cwd):
     if item.get('msg_type') == 'merge_forward' and not item['deleted']:
         # Only a direct, platform-linked constituent belongs to this forwarded copy.
         # Never follow its original chat or turn a constituent into a timeline entry.
-        children = []
+        by_upper = {}
         for row in items:
-            if not isinstance(row,dict) or row.get('upper_message_id') != message_id or row in matches:
-                continue
-            child = {'type':row.get('msg_type'),'deleted':row.get('deleted') is True}
-            if not child['deleted']:
-                child['content'] = message_content(row)
-            children.append(child)
+            if isinstance(row,dict) and row not in matches and row.get('upper_message_id'):
+                by_upper.setdefault(row['upper_message_id'],[]).append(row)
+        def extract_forwarded(parent_id,seen_ids):
+            children = []
+            for row in by_upper.get(parent_id,[]):
+                cid = row.get('message_id')
+                if cid and cid in seen_ids:
+                    continue
+                next_seen = seen_ids | ({cid} if cid else set())
+                deleted_child = row.get('deleted') is True
+                child_type = row.get('msg_type') or row.get('message_type')
+                child = {'type':child_type,'deleted':deleted_child}
+                if cid:
+                    child['messageId'] = cid
+                if row.get('create_time') is not None:
+                    child['create_time'] = row['create_time']
+                    try:
+                        child['createdAt'] = parse_time(row['create_time']).isoformat()
+                    except Exception:
+                        pass
+                sender = row.get('sender')
+                if isinstance(sender,dict):
+                    safe_sender = {k:sender[k] for k in ('id','id_type','sender_type','name','open_id') if k in sender and sender[k] is not None}
+                    if safe_sender:
+                        child['sender'] = safe_sender
+                if not deleted_child:
+                    nested = extract_forwarded(cid,next_seen) if cid and child_type == 'merge_forward' else []
+                    if nested:
+                        child['forwardedMessages'] = nested
+                    content_val = message_content(row)
+                    child['content'] = content_val
+                    if isinstance(content_val,str):
+                        child['text'] = content_val
+                children.append(child)
+            return children
+        children = extract_forwarded(message_id,{message_id})
         if children:
             item = {**item,'forwardedMessages':children}
     return item
@@ -265,19 +347,204 @@ def raw_fields(row):
             and all(isinstance(row.get(flag), bool) for flag in ('updated','deleted'))
             and (row.get('deleted') or row.get('msg_type',row.get('message_type')) != 'text' or message_content(row) is not None))
 
+def extract_mentions(row):
+    mentions = row.get('mentions')
+    if not isinstance(mentions,list):
+        return []
+    result = []
+    for item in mentions:
+        if not isinstance(item,dict):
+            continue
+        raw_id = item.get('id')
+        uid = raw_id.get('open_id') or raw_id.get('user_id') if isinstance(raw_id,dict) else raw_id if isinstance(raw_id,str) else item.get('open_id')
+        name = item.get('name') or item.get('user_name') or ''
+        key = item.get('key') or ''
+        entry = {}
+        if isinstance(uid,str) and uid:
+            entry['id'] = uid
+            if uid.startswith('ou_'):
+                entry['openId'] = uid
+        if isinstance(name,str) and name:
+            entry['name'] = name
+        if isinstance(key,str) and key:
+            entry['key'] = key
+        if entry:
+            result.append(entry)
+    return result
+
+def resolve_mentions(text,row):
+    if not isinstance(text,str) or not text:
+        return text
+    for m in extract_mentions(row):
+        key = m.get('key')
+        name = m.get('name')
+        if key and name and key in text:
+            text = text.replace(key,'@'+name.lstrip('@'))
+    return text
+
+def _render_post_body(post_obj):
+    if not isinstance(post_obj,dict):
+        return None
+    if 'content' not in post_obj and 'title' not in post_obj:
+        if isinstance(post_obj.get('post'),dict):
+            return _render_post_body(post_obj['post'])
+        for locale in ('zh_cn','en_us','ja_jp'):
+            if isinstance(post_obj.get(locale),dict):
+                return _render_post_body(post_obj[locale])
+        first_dict = next((v for v in post_obj.values() if isinstance(v,dict) and ('content' in v or 'title' in v)),None)
+        if first_dict:
+            return _render_post_body(first_dict)
+        return None
+    lines = []
+    title = post_obj.get('title')
+    if isinstance(title,str) and title.strip():
+        lines.append(title.strip())
+    paragraphs = post_obj.get('content')
+    if isinstance(paragraphs,list):
+        for para in paragraphs:
+            elems = para if isinstance(para,list) else [para] if isinstance(para,dict) else []
+            parts = []
+            for elem in elems:
+                if not isinstance(elem,dict):
+                    continue
+                tag = elem.get('tag')
+                if tag in ('text','md','code_block'):
+                    parts.append(str(elem.get('text','')))
+                elif tag == 'a':
+                    label = str(elem.get('text') or '').strip()
+                    href = str(elem.get('href') or '').strip()
+                    if href and label and label != href:
+                        parts.append(f'{label} ({href})')
+                    elif href or label:
+                        parts.append(href or label)
+                elif tag == 'at':
+                    uname = elem.get('user_name') or elem.get('name') or elem.get('text') or elem.get('user_id') or ''
+                    uname = str(uname).strip()
+                    if uname.startswith('@_'):
+                        parts.append(uname)
+                    elif uname:
+                        parts.append('@'+uname.lstrip('@'))
+                elif tag == 'img':
+                    parts.append('[图片]')
+                elif tag == 'media':
+                    parts.append('[媒体]')
+                elif tag == 'emotion':
+                    parts.append(f"[{elem.get('emoji_type','表情')}]")
+                elif tag == 'hr':
+                    parts.append('---')
+                elif isinstance(elem.get('text'),str):
+                    parts.append(elem['text'])
+            joined = ''.join(parts).strip()
+            if joined:
+                lines.append(joined)
+    return '\n'.join(lines)
+
+def _render_interactive_card(card_obj):
+    if not isinstance(card_obj,dict):
+        return None
+    lines = []
+    def add_line(val):
+        if isinstance(val,str):
+            s = val.strip()
+            if s and (not lines or lines[-1] != s):
+                lines.append(s)
+        elif isinstance(val,dict):
+            if isinstance(val.get('content'),str):
+                add_line(val['content'])
+            elif isinstance(val.get('text'),str):
+                add_line(val['text'])
+    header = card_obj.get('header')
+    if isinstance(header,dict):
+        add_line(header.get('title'))
+        add_line(header.get('subtitle'))
+    if 'title' in card_obj:
+        add_line(card_obj.get('title'))
+    def walk_elements(node):
+        if isinstance(node,list):
+            if node and all(isinstance(e,dict) and e.get('tag') in ('text','a','at','md','img') and 'elements' not in e for e in node):
+                row_parts = []
+                for e in node:
+                    tag = e.get('tag')
+                    if tag in ('text','md'):
+                        row_parts.append(str(e.get('text') or e.get('content') or ''))
+                    elif tag == 'a':
+                        label = str(e.get('text') or '').strip()
+                        href = str(e.get('href') or e.get('url') or '').strip()
+                        row_parts.append(f'{label} ({href})' if href and label and label != href else (href or label))
+                    elif tag == 'at':
+                        u = str(e.get('user_name') or e.get('name') or e.get('user_id') or '').strip()
+                        row_parts.append(u if u.startswith('@_') else ('@'+u.lstrip('@') if u else ''))
+                if ''.join(row_parts).strip():
+                    add_line(''.join(row_parts))
+                return
+            for child in node:
+                walk_elements(child)
+            return
+        if not isinstance(node,dict):
+            return
+        tag = node.get('tag')
+        if tag in ('markdown','lark_md','plain_text'):
+            add_line(node.get('content') if 'content' in node else node.get('text'))
+            return
+        if tag == 'a':
+            label = str(node.get('text') or '').strip()
+            href = str(node.get('href') or node.get('url') or '').strip()
+            add_line(f'{label} ({href})' if href and label and label != href else (href or label))
+            return
+        if tag == 'div':
+            if 'text' in node:
+                walk_elements(node['text']) if isinstance(node['text'],dict) and node['text'].get('tag') else add_line(node['text'])
+            for field in node.get('fields') or []:
+                if isinstance(field,dict) and 'text' in field:
+                    walk_elements(field['text']) if isinstance(field['text'],dict) and field['text'].get('tag') else add_line(field['text'])
+            return
+        if tag == 'button':
+            btn_label = node.get('text')
+            txt = btn_label.get('content','') if isinstance(btn_label,dict) else btn_label if isinstance(btn_label,str) else ''
+            url = node.get('url') if isinstance(node.get('url'),str) else ''
+            if txt.strip():
+                add_line(f"{txt.strip()} ({url.strip()})" if url.strip() else txt.strip())
+            return
+        for key in ('header','elements','columns','actions','body'):
+            if key in node:
+                if key == 'header' and isinstance(node['header'],dict):
+                    add_line(node['header'].get('title'))
+                    add_line(node['header'].get('subtitle'))
+                else:
+                    walk_elements(node[key])
+    if isinstance(card_obj.get('body'),dict) and 'elements' in card_obj['body']:
+        walk_elements(card_obj['body']['elements'])
+    if 'elements' in card_obj:
+        walk_elements(card_obj['elements'])
+    return '\n'.join(lines) if lines else '[卡片消息]'
+
 def message_content(row):
     body = row.get('body')
     value = body.get('content',row.get('content')) if isinstance(body,dict) else row.get('content')
-    if not isinstance(value,str):
-        return value
-    if row.get('msg_type',row.get('message_type')) == 'text':
+    kind = row.get('msg_type',row.get('message_type'))
+    if kind == 'sticker' and not row.get('deleted'):
+        return '[表情包]'
+    parsed = value if isinstance(value,dict) else None
+    if isinstance(value,str):
         try:
-            content = json.loads(value)
-            if isinstance(content,dict) and isinstance(content.get('text'),str):
-                return content['text']
+            candidate = json.loads(value)
+            if isinstance(candidate,dict):
+                parsed = candidate
         except ValueError:
-            pass
-    return value
+            parsed = None
+    if kind == 'text':
+        if isinstance(parsed,dict) and isinstance(parsed.get('text'),str):
+            return resolve_mentions(parsed['text'],row)
+        return resolve_mentions(value,row) if isinstance(value,str) else value
+    if kind == 'post' and isinstance(parsed,dict):
+        rendered = _render_post_body(parsed)
+        if rendered is not None:
+            return resolve_mentions(rendered,row)
+    if kind == 'interactive' and isinstance(parsed,dict):
+        rendered = _render_interactive_card(parsed)
+        if rendered is not None:
+            return resolve_mentions(rendered,row)
+    return resolve_mentions(value,row) if isinstance(value,str) else value
 
 def revision_key(row):
     return (row.get('update_time'),row.get('deleted'),row.get('updated'),message_content(row))
@@ -375,8 +642,10 @@ def message_candidates(source, window, cwd, native, companion, known, check_time
         if isinstance(row.get('sender'),dict) and isinstance(helper.get('sender'),dict):
             if row['sender'].get('id') == helper['sender'].get('id'):
                 value['sender'] = {**helper['sender'],**row['sender']}
-        for key in ('thread_id','parent_id','message_app_link'):
+        for key in ('thread_id','parent_id','message_app_link','mentions'):
             if not value.get(key) and helper.get(key): value[key]=helper[key]
+        if not deleted and not uncertain and value.get('mentions') and isinstance(value.get('content'),str):
+            value['content'] = resolve_mentions(value['content'],value)
         if deleted or uncertain:
             value.pop('forwardedMessages',None)
             value.pop('body',None)
@@ -446,11 +715,27 @@ def chat(source,window,cwd,parts=None,staging_root=None,thread_ids=(),known_mess
     attachment_complete=downloads and thread_downloads and pagination_complete
     if wanted_attachments and (not downloads or not thread_downloads):errors.append('当前 CLI 不支持全部消息及回复的资源自动下载；附件覆盖存在缺口')
     elif not pagination_complete:errors.append('消息分页未完成；附件覆盖存在缺口')
-    assets={};media=[];attachments=[];blocks=[]
+    assets={};media=[];attachments=[];blocks=[];people_map={}
+    def record_chat_person(uid,name):
+        if isinstance(uid,str) and re.fullmatch(r'ou_[A-Za-z0-9_-]+',uid):
+            bucket=people_map.setdefault(uid,set())
+            if isinstance(name,str) and name.strip():bucket.add(name.strip())
     for m in selected:
         content=m.get('content');text='' if content is None else content if isinstance(content,str) else dump(content)
         message_type=m.get('msg_type') or m.get('message_type')
-        blocks.append({'id':m['message_id'],'type':'message','heading':str(m.get('create_time',''))+' '+(m.get('sender',{}).get('name') or '未知发言人'),'text':text,'messageId':m['message_id'],'messageType':message_type,'sender':m.get('sender'),'createdAt':m.get('create_time'),'updatedAt':m.get('update_time'),'threadId':m.get('thread_id'),'parentId':m.get('parent_id'),'edited':m.get('updated'),'deleted':m.get('deleted',False),'revisionSource':m.get('revisionSource'),'revisionReadAt':m.get('revisionReadAt'),'revisionUncertain':m.get('revisionUncertain'),'url':m.get('message_app_link')})
+        sender=m.get('sender')
+        if isinstance(sender,dict):
+            sid=sender.get('open_id') or sender.get('id') or (sender.get('sender_id') or {}).get('open_id')
+            record_chat_person(sid,sender.get('name'))
+        mentions_list=extract_mentions(m)
+        for ment in mentions_list:
+            record_chat_person(ment.get('openId') or ment.get('id'),ment.get('name'))
+        block={'id':m['message_id'],'type':'message','heading':str(m.get('create_time',''))+' '+(m.get('sender',{}).get('name') or '未知发言人'),'text':text,'messageId':m['message_id'],'messageType':message_type,'sender':sender,'createdAt':m.get('create_time'),'updatedAt':m.get('update_time'),'threadId':m.get('thread_id'),'parentId':m.get('parent_id'),'edited':m.get('updated'),'deleted':m.get('deleted',False),'revisionSource':m.get('revisionSource'),'revisionReadAt':m.get('revisionReadAt'),'revisionUncertain':m.get('revisionUncertain'),'url':m.get('message_app_link')}
+        if mentions_list:
+            block['mentions']=mentions_list
+        if message_type=='sticker':
+            block['decorative']=True
+        blocks.append(block)
         if m.get('forwardedMessages'):
             blocks[-1]['forwardedMessages']=m['forwardedMessages']
         if m.get('deleted') is True or m.get('revisionUncertain'):
@@ -462,6 +747,9 @@ def chat(source,window,cwd,parts=None,staging_root=None,thread_ids=(),known_mess
             try:
                 saved=stage_chat_attachment(r,cwd,staging_root,assets) if staging_root else attach(resource(r['local_path'],cwd),pathlib.Path(r['local_path']).name,assets)
                 item={'id':m['message_id']+'-resource-'+str(i),'messageId':m['message_id'],**saved}
+                if message_type=='sticker':
+                    item['decorative']=True
+                    item['messageType']='sticker'
                 (media if item['mime'].startswith('image/') else attachments).append(item)
             except (RuntimeError,OSError,TypeError,ValueError) as error:
                 reason=str(error) if isinstance(error,RuntimeError) else '无法读取或写入附件文件'
@@ -491,7 +779,8 @@ def chat(source,window,cwd,parts=None,staging_root=None,thread_ids=(),known_mess
     page_records=bounded_pages(raw,'messages');reply_records=bounded_pages(thread_pages,'messages')
     original={'messages':selected,'pageResults':page_records,'threadPageResults':reply_records,'nativePageResults':bounded_pages(native_pages,'items'),
               'window':window,'pagination':{'pages':len(native_pages),'threadPages':len(thread_pages),'complete':pagination_complete,'hasMore':False if pagination_complete else None,'timeWindow':window,'threadTimeFilter':'local'}}
-    n={'source':{'title':source['title'],'coverage':{'messages':len(selected),'pages':len(raw),'threads':len(threads),'complete':not errors,'warnings':errors,'paginationComplete':pagination_complete,'media':{'total':len(media),'saved':len(media),'totalKnown':attachment_complete},'attachments':len(attachments),'attachmentsCoverage':{'complete':attachment_complete,'automaticDownload':downloads and thread_downloads,'totalKnown':attachment_complete,'window':window}}},'blocks':blocks,'media':media,'attachments':attachments,'comments':[],'components':[],'people':[],'original':original}
+    chat_people=[{'openId':uid,'aliases':sorted(names)} for uid,names in people_map.items()]
+    n={'source':{'title':source['title'],'coverage':{'messages':len(selected),'pages':len(raw),'threads':len(threads),'complete':not errors,'warnings':errors,'paginationComplete':pagination_complete,'media':{'total':len(media),'saved':len(media),'totalKnown':attachment_complete},'attachments':len(attachments),'attachmentsCoverage':{'complete':attachment_complete,'automaticDownload':downloads and thread_downloads,'totalKnown':attachment_complete,'window':window}}},'blocks':blocks,'media':media,'attachments':attachments,'comments':[],'components':[],'people':chat_people,'original':original}
     coverage=n['source']['coverage']
     coverage['unidentifiedMessages']=len(unknown)
     coverage['messageIssues']=[{'messageId':row['message_id'],'createdAt':parse_time(row['create_time']).isoformat(),

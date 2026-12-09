@@ -36,7 +36,12 @@ function callRecords(run, usage) {
   const reviews = completedReviews(run);
   if (run.qualityReview && !reviews.includes(run.qualityReview) && run.qualityReview.threadId)
     reviews.push(run.qualityReview);
-  const reviewMap = new Map(reviews.map((q, i) => [q.threadId, { q, round: i + 1 }]));
+  const reviewMap = new Map();
+  for (const [i, q] of reviews.entries()) {
+    for (const tid of q.threadIds || [q.threadId]) {
+      if (tid) reviewMap.set(tid, { q, round: i + 1 });
+    }
+  }
   const knownAttempts = usage.turns
     .filter(t => t.businessRound != null)
     .sort((a, b) => a.attempt - b.attempt);
@@ -808,15 +813,28 @@ function batchTimeline(batch, prep, lanes, wrap, overview = null) {
 
 function incompleteBatchTasks(batch, histories) {
   if (batch.status !== 'partial') return [];
-  // A lane can recover from an earlier failed call. The batch closes on its final run.
-  const laneIds = batch.lanes?.map(lane => lane.currentRunId) ?? [
-    ...(batch.laneRunIds || []),
-    ...(batch.lightRunIds || []),
-  ];
+  // Inspect all non-escalated runs across each lane rather than only currentRunId.
+  const escalated = new Set((batch.lanes || []).flatMap(lane => lane.escalatedRunIds || []));
+  const lightSet = new Set(batch.lightRunIds || []);
+  const laneIds = batch.lanes
+    ? batch.lanes.flatMap(lane => {
+        const ids = lane.runIds?.length
+          ? lane.runIds
+          : lane.currentRunId
+            ? [lane.currentRunId]
+            : [];
+        return ids.filter(
+          id =>
+            !escalated.has(id) && !(lightSet.has(id) && ids.length > 1 && id !== lane.currentRunId)
+        );
+      })
+    : [...(batch.laneRunIds || []), ...(batch.lightRunIds || [])];
   const tasks = [];
   for (const runId of new Set([batch.prepRunId, ...laneIds, batch.wrapRunId].filter(Boolean))) {
     const { run, history } = histories.get(runId) || {};
-    if (!['partial', 'failed', 'stopped', 'cancelled', 'interrupted'].includes(run?.status))
+    if (
+      !['partial', 'failed', 'stopped', 'cancelled', 'interrupted', 'waiting'].includes(run?.status)
+    )
       continue;
     tasks.push({
       runId,

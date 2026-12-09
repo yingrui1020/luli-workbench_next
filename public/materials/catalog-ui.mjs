@@ -80,6 +80,7 @@ import {
   attentionLabel,
   collectionSteps,
   followUpInput,
+  hasActiveCollectionTasks,
   renderBatchSync,
   renderFollowUp,
   updateFollowUpFields,
@@ -2986,6 +2987,7 @@ export function createCatalog({
       else if (
         (route.view === 'collection' ||
           (route.view === 'collections' && route.tab !== 'policies')) &&
+        hasActiveCollectionTasks(route.view, data) &&
         !modal?.open
       )
         poll = setTimeout(() => load({ quiet: true }), 5000);
@@ -3313,7 +3315,7 @@ export function createCatalog({
         };
         const step2 = `<section class="sync-follow-up-section"><h3>步骤 2 · 本体整理（可选）</h3>
           ${followUpFields(orchestration, settings, {
-            enabled: true,
+            enabled: Boolean(settings?.ontologyFollowUp?.enabled),
             itemCount: batch ? context.selected.size : 2,
             label: batch ? '步骤 1 验收完成后触发步骤 2' : '补齐验收通过后触发步骤 2',
           })}</section>`;
@@ -3372,6 +3374,7 @@ export function createCatalog({
           }),
           { submit: '发起此步骤', context: { action: 'sync-launch', task, orchestration } }
         );
+        updateFollowUpFields(modal.querySelector('#catalog-form'), orchestration?.agents || []);
         return;
       }
       node.disabled = true;
@@ -3403,6 +3406,9 @@ export function createCatalog({
               concurrencyMode: data.step2.concurrencyMode || 'auto',
               deferPendingGaps: data.step2.deferPendingGaps !== false,
               updateOverview: !!data.step2.updateOverview,
+              guardOversized: data.step2.guardOversized !== false,
+              maxAutoBlocks: data.step2.maxAutoBlocks ?? 800,
+              maxAutoImages: data.step2.maxAutoImages ?? 30,
             },
           }),
         });
@@ -4160,12 +4166,29 @@ export function createCatalog({
         return;
       }
       if (c.action === 'sync-launch') {
-        const { ontologyId, concurrencyMode } = followUpInput(
+        const {
+          ontologyId,
+          concurrencyMode,
+          deferPendingGaps,
+          updateOverview,
+          guardOversized,
+          maxAutoBlocks,
+          maxAutoImages,
+        } = followUpInput(
           new FormData(form),
-          form.querySelector('[data-ontology-follow-up]')
+          form.querySelector('[data-ontology-follow-up]'),
+          c.task.step2 || {}
         );
         if (!ontologyId) throw Error('请选择目标本体');
-        await controlStep2(c.task, 'launch', { ontologyId, concurrencyMode });
+        await controlStep2(c.task, 'launch', {
+          ontologyId,
+          concurrencyMode,
+          deferPendingGaps,
+          updateOverview,
+          guardOversized,
+          maxAutoBlocks,
+          maxAutoImages,
+        });
         modal.close();
         await load({ quiet: true });
         return;
@@ -4567,7 +4590,11 @@ export function createCatalog({
       syncBatchSelection(batch);
       return;
     }
-    if (['followUpEnabled', 'followUpOntology', 'concurrencyMode'].includes(target.name)) {
+    if (
+      ['followUpEnabled', 'followUpOntology', 'concurrencyMode', 'guardOversized'].includes(
+        target.name
+      )
+    ) {
       const orchestration =
         target.form?.id === 'sync-settings-form' ? data?.orchestration : modalContext.orchestration;
       updateFollowUpFields(target.form, orchestration?.agents || []);

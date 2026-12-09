@@ -524,6 +524,16 @@ export function renderFollowUp({
   const ontologyId = known ? value.ontologyId : value.ontologyId ? '' : ontologies[0]?.id || '';
   const enabled = !!value.enabled && ontologies.length > 0;
   const disabled = optional && !enabled;
+  const guardOversized = value.guardOversized !== false;
+  const maxAutoBlocks =
+    Number.isFinite(Number(value.maxAutoBlocks)) && Number(value.maxAutoBlocks) > 0
+      ? Number(value.maxAutoBlocks)
+      : 800;
+  const maxAutoImages =
+    Number.isFinite(Number(value.maxAutoImages)) && Number(value.maxAutoImages) >= 0
+      ? Number(value.maxAutoImages)
+      : 30;
+  const thresholdDisabled = disabled || !guardOversized;
   return `<div class="orchestration-follow-up" data-ontology-follow-up>
     ${optional ? `<div class="orchestration-key"><span>触发方式</span><label class="checkbox"><input type="checkbox" name="followUpEnabled"${checkbox(enabled)}${ontologies.length ? '' : ' disabled'}><span>${e(label)}</span></label></div>` : ''}
     <label class="orchestration-key"><span>目标本体</span><select name="followUpOntology" required ${disabled ? 'disabled' : ''}>
@@ -534,12 +544,13 @@ export function renderFollowUp({
       )}
     </select></label>
     ${renderConcurrency({ agents, mode: value.concurrencyMode || 'auto', itemCount, disabled })}
-    ${
-      optional
-        ? `<div class="orchestration-key"><span>待补项处理</span><label class="checkbox">
-      <input type="checkbox" name="deferPendingGaps"${checkbox(value.deferPendingGaps !== false)}${disabled ? ' disabled' : ''}><span>存在待补项的资料暂缓进入步骤 2</span></label></div>`
-        : ''
-    }
+    <div class="orchestration-key"><span>待补项处理</span><label class="checkbox">
+      <input type="checkbox" name="deferPendingGaps"${checkbox(value.deferPendingGaps !== false)}${disabled ? ' disabled' : ''}><span>${optional ? '存在待补项的资料暂缓进入步骤 2' : '存在待补项时暂缓该资料进入本体'}</span></label></div>
+    <div class="orchestration-key"><span>超长资料保护</span><div class="sync-plan-fields">
+      <label class="checkbox"><input type="checkbox" name="guardOversized"${checkbox(guardOversized)}${disabled ? ' disabled' : ''}><span>超长资料暂缓自动提炼（转人工确认）</span></label>
+      <label class="field"><span>单份段落上限</span><input type="number" name="maxAutoBlocks" min="1" step="1" value="${e(maxAutoBlocks)}"${thresholdDisabled ? ' disabled' : ''}></label>
+      <label class="field"><span>必看图片上限</span><input type="number" name="maxAutoImages" min="0" step="1" value="${e(maxAutoImages)}"${thresholdDisabled ? ' disabled' : ''}></label>
+    </div></div>
     <div class="orchestration-key"><span>综述更新</span><label class="checkbox">
       <input type="checkbox" name="updateOverview"${checkbox(!!value.updateOverview)}${disabled ? ' disabled' : ''}><span>本批整理并发布完成后，自动更新业务综述</span></label></div>
   </div>`;
@@ -549,12 +560,22 @@ export function updateFollowUpFields(form, agents, count) {
   const group = form?.querySelector('[data-ontology-follow-up]');
   if (!group) return;
   const enable = group.querySelector('[name="followUpEnabled"]');
+  let step2Enabled = true;
   if (enable) {
     enable.disabled = !group.querySelector(
       '[name="followUpOntology"] option[value]:not([value=""])'
     );
+    step2Enabled = !enable.disabled && enable.checked;
     for (const input of group.querySelectorAll('select, input:not([name="followUpEnabled"])'))
-      input.disabled = enable.disabled || !enable.checked;
+      input.disabled = !step2Enabled;
+  }
+  const guard = group.querySelector('[name="guardOversized"]');
+  if (guard) {
+    const thresholdDisabled = !step2Enabled || !guard.checked;
+    for (const name of ['maxAutoBlocks', 'maxAutoImages']) {
+      const input = group.querySelector(`[name="${name}"]`);
+      if (input) input.disabled = thresholdDisabled;
+    }
   }
   refreshConcurrency(group, agents, count);
 }
@@ -562,6 +583,20 @@ export function updateFollowUpFields(form, agents, count) {
 export function followUpInput(values, group, prior = {}) {
   const control = name => group?.querySelector(`[name="${name}"]`);
   const optional = control('followUpEnabled');
+  const guardControl = control('guardOversized');
+  const guardOversized = guardControl
+    ? guardControl.checked
+    : values?.has?.('guardOversized')
+      ? !['false', '0'].includes(String(values.get('guardOversized')))
+      : (prior.guardOversized ?? true);
+  const rawBlocks =
+    values?.get?.('maxAutoBlocks') ?? control('maxAutoBlocks')?.value ?? prior.maxAutoBlocks;
+  const parsedBlocks = Number.parseInt(rawBlocks, 10);
+  const maxAutoBlocks = Number.isFinite(parsedBlocks) && parsedBlocks > 0 ? parsedBlocks : 800;
+  const rawImages =
+    values?.get?.('maxAutoImages') ?? control('maxAutoImages')?.value ?? prior.maxAutoImages;
+  const parsedImages = Number.parseInt(rawImages, 10);
+  const maxAutoImages = Number.isFinite(parsedImages) && parsedImages >= 0 ? parsedImages : 30;
   return {
     enabled: optional ? values.has('followUpEnabled') : true,
     ontologyId:
@@ -577,7 +612,40 @@ export function followUpInput(values, group, prior = {}) {
         : 'auto',
     deferPendingGaps: control('deferPendingGaps')?.checked ?? prior.deferPendingGaps ?? true,
     updateOverview: control('updateOverview')?.checked ?? prior.updateOverview ?? false,
+    guardOversized,
+    maxAutoBlocks,
+    maxAutoImages,
   };
+}
+
+export function readFollowUp(root, prior = {}) {
+  const form = root?.tagName === 'FORM' ? root : root?.querySelector?.('form');
+  const group = root?.matches?.('[data-ontology-follow-up]')
+    ? root
+    : root?.querySelector?.('[data-ontology-follow-up]');
+  return followUpInput(form ? new FormData(form) : new URLSearchParams(), group, prior);
+}
+
+const isCollectionTaskActive = task => {
+  if (!task) return false;
+  if (['queued', 'running'].includes(task.phase)) return true;
+  if (['queued', 'running'].includes(task.currentPhase)) return true;
+  if (['queued', 'running'].includes(task.step1?.status)) return true;
+  const step2Status = task.step2?.status;
+  if (['running', 'triggered', 'queued'].includes(step2Status)) return true;
+  if (
+    step2Status === 'pending' &&
+    (['queued', 'running', 'waiting'].includes(task.phase) || (task.step1Items?.length ?? 0) > 0)
+  )
+    return true;
+  return false;
+};
+
+export function hasActiveCollectionTasks(view, data) {
+  if (!data) return false;
+  if (view === 'collection') return isCollectionTaskActive(data);
+  if (view === 'collections') return (data.items || []).some(isCollectionTaskActive);
+  return false;
 }
 
 export function materialVersion(item) {

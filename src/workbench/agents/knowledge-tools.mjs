@@ -18,7 +18,7 @@ export const KNOWLEDGE_TOOLS = [
   ...packetTools,
   tool(
     'revise_candidate',
-    '修订本任务的候选。patches 传记录 id 和改动字段，withdrawIds 撤回无依据的记录，renameIds 可将本批尚未发布的业务草稿对象按 {旧编号: 新编号} 改名并自动同步同批所有关联引用。若已引用的对象更新，用 get_record 分页读完，确认仍支持本条后以 referenceHashes 提交对象 id 和当前 hash，再送独立审查。',
+    '在提炼阶段或返工阶段修订本任务的候选。patches 传记录 id 和改动字段，withdrawIds 撤回无依据的记录，renameIds 可将本批尚未发布的业务草稿对象按 {旧编号: 新编号} 改名并自动同步同批所有关联引用。若已引用的对象更新，用 get_record 分页读完，确认仍支持本条后以 referenceHashes 提交对象 id 和当前 hash，再送独立审查。',
     {
       proposalId: string,
       expectedHash: string,
@@ -271,12 +271,28 @@ export const KNOWLEDGE_TOOLS = [
     'description',
   ]),
   tool(
+    'dispose_blocks',
+    '轻量核销已读取但无需新建或修改知识的原文块（如重复口径、背景说明、闲聊寒暄或排版辅助），记录位置与原因供覆盖核查。',
+    {
+      sourceId: string,
+      snapshotId: string,
+      blockIds: { type: 'array', items: string, minItems: 1, maxItems: 80 },
+      kind: {
+        type: 'string',
+        enum: ['duplicate', 'background', 'chatter', 'formatting'],
+      },
+      reason: string,
+    },
+    ['sourceId', 'blockIds', 'kind', 'reason']
+  ),
+  tool(
     'finish',
-    '读完本次范围后完成任务。提炼任务逐份提交 sourceCoverage（每份用 1–2 句中文概括核心内容，系统自动写回资料库摘要）及原文缺口',
+    '读完本次范围后完成任务。提炼任务逐份提交 sourceCoverage（填写本资料已提炼的章节要点、跳过范围及未覆盖原因（前两句将同步作为资料库摘要））及原文缺口',
     {
       summary: string,
       sourceCoverage: {
         type: 'array',
+        description: '本资料已提炼的章节要点、跳过范围及未覆盖原因（前两句将同步作为资料库摘要）',
         items: {
           type: 'object',
           properties: { sourceId: string, summary: string },
@@ -286,7 +302,7 @@ export const KNOWLEDGE_TOOLS = [
       },
       skippedItems: {
         type: 'array',
-        maxItems: 60,
+        maxItems: 200,
         items: {
           type: 'object',
           properties: {

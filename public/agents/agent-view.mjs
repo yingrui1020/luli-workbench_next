@@ -79,13 +79,28 @@ export function agentView(state) {
     })
     .join('');
   const tools = listActions({
-    tools: b('默认模型设置', 'agent-model-open'),
+    tools: utilityButton('刷新列表', 'agent-refresh'),
+    secondary: b('默认模型设置', 'agent-model-open'),
     primary: extractButton,
   });
+  const ontologies =
+    state.data?.ontologies || (state.data?.records || []).filter(r => r.kind === 'ontology');
+  const currentOntology = ontologies.find(o => o.id === state.ontology) || ontologies[0];
+  const policy =
+    state.publicationPolicy ||
+    state.data?.publicationPolicy ||
+    (state.data?.publicationPolicies || []).find(
+      p => p.ontologyId === (currentOntology?.id || state.ontology)
+    ) ||
+    null;
+  const autoPublishOn = Boolean(policy?.enabled);
+  const autoOverviewOn = Boolean(policy?.overviewEnabled ?? state.data?.overviewEnabled);
+  const policyStrip = `<section class="rh-paper rh-batch-panel" aria-label="当前本体发布策略"><div class="list-toolbar"><div><strong>本体发布策略</strong>${currentOntology ? `<span class="small muted"> · ${e(currentOntology.name)}</span>` : ''}</div><div class="head-actions"><span>审查通过后自动发布：${runStatus(autoPublishOn ? 'completed' : 'cancelled', autoPublishOn ? '已开启' : '已关闭')}</span>${b(autoPublishOn ? '关闭自动发布' : '开启自动发布', 'agent-toggle-autopublish', '', 'inline-action')}<span>自动更新业务综述：${runStatus(autoOverviewOn ? 'completed' : 'cancelled', autoOverviewOn ? '已开启' : '已关闭')}</span>${b(autoOverviewOn ? '关闭综述自动更新' : '开启综述自动更新', 'agent-toggle-overview', '', 'inline-action')}${b('发布规则配置', 'agent-detail', 'data-id="independent-reviewer"', 'inline-action')}</div></div></section>`;
   return (
     header +
     `<div id="agent-panel-list" class="workspace-body" role="tabpanel" aria-labelledby="agent-tab-list">
     <div class="list-toolbar"><span class="small muted">共 ${agents.length} 个独立 Agent</span>${tools}</div>
+    ${policyStrip}
     <section class="agent-model-panel"><div class="agent-table-wrap">
       <table class="agent-directory-table"><thead><tr><th>Agent</th><th>职责</th><th>作业手册与上下文</th><th>模型与推理强度</th><th>状态</th><th>操作</th></tr></thead>
       <tbody>${rows || '<tr><td colspan="6">暂无 Agent</td></tr>'}</tbody></table>

@@ -17,6 +17,9 @@ export const defaultOntologyFollowUp = Object.freeze({
   concurrencyMode: 'auto',
   deferPendingGaps: true,
   updateOverview: false,
+  guardOversized: true,
+  maxAutoBlocks: 800,
+  maxAutoImages: 30,
 });
 const timePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const fields = new Set(['inherit', ...Object.keys(defaults)]);
@@ -41,13 +44,22 @@ export function patchOntologyFollowUp(existing, patch) {
     typeof patch !== 'object' ||
     Array.isArray(patch) ||
     Object.keys(patch).some(key => !Object.hasOwn(defaultOntologyFollowUp, key)) ||
-    ['enabled', 'deferPendingGaps', 'updateOverview'].some(
+    ['enabled', 'deferPendingGaps', 'updateOverview', 'guardOversized'].some(
       key => Object.hasOwn(patch, key) && typeof patch[key] !== 'boolean'
     ) ||
     (Object.hasOwn(patch, 'ontologyId') &&
       patch.ontologyId !== null &&
       typeof patch.ontologyId !== 'string') ||
-    (Object.hasOwn(patch, 'concurrencyMode') && !['auto', 'single'].includes(patch.concurrencyMode))
+    (Object.hasOwn(patch, 'concurrencyMode') &&
+      !['auto', 'single'].includes(patch.concurrencyMode)) ||
+    (Object.hasOwn(patch, 'maxAutoBlocks') &&
+      (!Number.isInteger(patch.maxAutoBlocks) ||
+        patch.maxAutoBlocks < 100 ||
+        patch.maxAutoBlocks > 20000)) ||
+    (Object.hasOwn(patch, 'maxAutoImages') &&
+      (!Number.isInteger(patch.maxAutoImages) ||
+        patch.maxAutoImages < 5 ||
+        patch.maxAutoImages > 500))
   )
     throw new AppError('本体整理设置无效');
   return { ...existing, ...patch };

@@ -33,12 +33,16 @@ def capture_workspace():
 def transcript_blocks(text):
     blocks=[];current=None
     for line in text.splitlines():
-        match=re.match(r'^(.*?)\s+(\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?)$',line.strip().strip('*').strip())
-        if match:
+        cleaned=line.strip().strip('*').strip()
+        match=re.match(r'^(.*?)\s+(?:(\d{1,2}):)?(\d{1,2}):(\d{2}(?:\.\d+)?)$',cleaned)
+        label=match[1].strip().strip('*').strip() if match else ''
+        if match and label and not re.fullmatch(r'\d{4}[-/.]\d{1,2}[-/.]\d{1,2}',label):
             if current:blocks.append(current)
-            label=match[1].strip().strip('*')
+            hours=int(match[2]) if match[2] is not None else 0
+            minutes=int(match[3])
+            seconds=float(match[4])
             current={'id':'transcript-'+str(len(blocks)+1),'type':'transcript','speakerId':label,'speaker':label,
-                     'startMs':round((int(match[2])*3600+int(match[3])*60+float(match[4]))*1000),'text':''}
+                     'startMs':round((hours*3600+minutes*60+seconds)*1000),'text':''}
         elif current:current['text']+=('\n' if current['text'] else '')+line
         elif line.strip():blocks.append({'id':'metadata-'+str(len(blocks)+1),'type':'meeting-metadata','text':line})
     if current:blocks.append(current)
@@ -221,6 +225,12 @@ def meeting(source,policy,cwd,staging_root=None,previous=None,identity=None,targ
             except Exception as error:recording='unavailable';warnings.append(str(error)[:400])
         elif 'recording' in absent:recording='absent'
         else:recording='unknown'
+    if not has_speech(blocks) and isinstance(note_markdown,str) and note_markdown.strip():
+        topic_heading=metadata.get('topic') or source.get('title') or '会议纪要'
+        blocks=[b for b in blocks if b.get('type')!='note-summary']+[
+            {'id':'note-summary-1','type':'note-summary','heading':f'{topic_heading} / [飞书智能纪要]',
+             'text':'[飞书智能纪要]\n'+note_markdown.strip(),'origin':'feishu_smart_note'}
+        ]
     acquired={'transcript':'acquired' if has_speech(blocks) else 'unavailable','summary':'acquired' if summary is not None else 'unavailable','recording':recording,
               'roster':'acquired' if raw.get('participants',{}).get('participants') else 'unavailable'}
     for part in list(acquired):

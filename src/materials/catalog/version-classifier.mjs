@@ -1,12 +1,31 @@
-import { canonical } from '../../shared/storage-utils.mjs';
+import { canonical, plain } from '../../shared/storage-utils.mjs';
+import { orderedLcsPairs, pairTableGap } from '../store/source-diff.mjs';
 
 const same = (a, b) => canonical(a) === canonical(b);
 const heading = row => /^(h[1-9]\d*|heading(?:[-_]?[1-9]\d*)?)$/i.test(row.type || '');
-const tableRow = row => ['row', 'sheet-row'].includes(row.type);
+const tableRow = row => ['row', 'sheet-row', 'table-row'].includes(row.type);
+const tableKeyOf = row =>
+  tableRow(row)
+    ? (row.tableId ??
+      row.table ??
+      row.sheet ??
+      (row.type === 'table-row' ? row.id?.match(/^(.+)-r\d+$/)?.[1] : null) ??
+      null)
+    : null;
 const body = snapshot =>
   (snapshot.blocks || []).filter(
     row =>
-      !['title', 'comment', 'image', 'img', 'image-ocr', 'attachment', 'file'].includes(row.type) &&
+      ![
+        'title',
+        'comment',
+        'image',
+        'img',
+        'image-ocr',
+        'attachment',
+        'file',
+        'component-placeholder',
+      ].includes(row.type) &&
+      !row.inTableCell &&
       (!row.cellId || tableRow(row))
   );
 const rowText = row => (row.cells ? canonical(row.cells) : String(row.text || '').trim());
@@ -32,7 +51,7 @@ const structure = snapshot => {
   const blocks = body(snapshot);
   const bitable = snapshot.original?.bitable;
   return {
-    headings: blocks.filter(heading).map(row => [row.type, row.id]),
+    headings: blocks.filter(heading).map(row => [row.type, row.id, plain(row.text)]),
     tables: (snapshot.tables || []).map(table => [
       table.sheet || table.id || table.token,
       table.name,
@@ -48,7 +67,10 @@ const structure = snapshot => {
     ],
     mergedCells: blocks
       .filter(row => row.cellDetails?.some(cell => cell.rowSpan > 1 || cell.colSpan > 1))
-      .map(row => [row.id, row.cellDetails.map(cell => [cell.rowSpan, cell.colSpan])]),
+      .map(row => [
+        row.table || row.sheet || row.id,
+        row.cellDetails.map(cell => [cell.rowSpan, cell.colSpan]),
+      ]),
     view: bitable && { fields: bitable.fields, filter: bitable.view?.filter },
   };
 };
@@ -144,12 +166,48 @@ function bodyChange(previous, next) {
   };
   const before = passages(previous),
     after = passages(next);
-  const changes = changedUnits(before, after, unit);
-  const oldIds = new Set(before.map(row => row.id));
-  const newIds = new Set(after.map(row => row.id));
+  const beforeNonTable = before.filter(row => tableKeyOf(row) === null),
+    afterNonTable = after.filter(row => tableKeyOf(row) === null);
+  const changes = changedUnits(beforeNonTable, afterNonTable, unit);
+  const oldTables = Map.groupBy(
+    before.filter(row => tableKeyOf(row) !== null),
+    tableKeyOf
+  );
+  const newTables = Map.groupBy(
+    after.filter(row => tableKeyOf(row) !== null),
+    tableKeyOf
+  );
+  for (const tableId of new Set([...oldTables.keys(), ...newTables.keys()])) {
+    const oldRows = oldTables.get(tableId) || [],
+      newRows = newTables.get(tableId) || [];
+    const lcs = orderedLcsPairs(oldRows, newRows, row => canonical(unit(row)));
+    let prevO = -1,
+      prevN = -1;
+    for (const [oIdx, nIdx] of [...lcs, [oldRows.length, newRows.length]]) {
+      const gap = pairTableGap(oldRows.slice(prevO + 1, oIdx), newRows.slice(prevN + 1, nIdx));
+      for (const [oldRow, newRow] of gap.paired) {
+        const oldUnit = unit(oldRow),
+          newUnit = unit(newRow);
+        if (!same(oldUnit, newUnit)) changes.push([oldUnit, newUnit]);
+      }
+      for (const delRow of gap.deleted) changes.push([unit(delRow), null]);
+      for (const addRow of gap.added) changes.push([null, unit(addRow)]);
+      prevO = oIdx;
+      prevN = nIdx;
+    }
+  }
+  const seqToken = row => (tableKeyOf(row) !== null ? `table:${tableKeyOf(row)}` : `id:${row.id}`);
+  const collapseSeq = entries =>
+    entries
+      .map(seqToken)
+      .filter((token, idx, arr) => !token.startsWith('table:') || token !== arr[idx - 1]);
+  const oldSeq = collapseSeq(before),
+    newSeq = collapseSeq(after);
+  const oldSeqSet = new Set(oldSeq),
+    newSeqSet = new Set(newSeq);
   const reordered = !same(
-    before.filter(row => newIds.has(row.id)).map(row => row.id),
-    after.filter(row => oldIds.has(row.id)).map(row => row.id)
+    oldSeq.filter(token => newSeqSet.has(token)),
+    newSeq.filter(token => oldSeqSet.has(token))
   );
   const recordChanges = changedUnits(rows(previous), rows(next), row => row.values).length;
   const total = Math.max(
@@ -201,7 +259,11 @@ function summaryContents(value) {
 }
 
 export const meetingSummary = snapshot =>
-  summaryContents(snapshot.derived?.summary ?? snapshot.original?.summaryDocument);
+  summaryContents(
+    snapshot.derived?.summary ??
+      snapshot.derived?.noteMarkdown ??
+      snapshot.original?.summaryDocument
+  );
 
 function files(snapshot, comments) {
   const found = new Map();
@@ -232,7 +294,13 @@ function fileChanges(previous, next, comments = false) {
   };
 }
 function comments(snapshot) {
-  const reply = row => [row.id || row.reply_id, row.text, row.content, row.extra?.image_list];
+  const reply = row => [
+    row.id || row.comment_id || row.reply_id,
+    row.is_solved,
+    row.text,
+    row.content,
+    row.extra?.image_list,
+  ];
   const entries = snapshot.comments || [];
   return entries.length
     ? entries.map(row => [...reply(row), (row.replies || row.reply_list?.replies || []).map(reply)])

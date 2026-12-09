@@ -319,7 +319,7 @@ test('并发控件按数量和队列选择展示调度 Agent，资料显示版�
   assert.equal(dispatchAgent(renamed, 'auto', 1).id, manager.id);
   assert.match(
     renderFollowUp({ agents: renamed, ontologies, value: { enabled: true } }),
-    /目标本体[\s\S]*活动运营[\s\S]*Agent 并发数/
+    /目标本体[\s\S]*活动运营[\s\S]*Agent 并发数[\s\S]*超长资料暂缓自动提炼（转人工确认）[\s\S]*单份段落上限[\s\S]*必看图片上限/
   );
   const markup = renderBatchSync({
     items: [
@@ -340,6 +340,9 @@ test('并发控件按数量和队列选择展示调度 Agent，资料显示版�
       concurrencyMode: 'single',
       deferPendingGaps: true,
       updateOverview: false,
+      guardOversized: true,
+      maxAutoBlocks: 800,
+      maxAutoImages: 30,
     }
   );
 });

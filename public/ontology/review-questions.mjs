@@ -99,10 +99,21 @@ export function questionsView(state, action) {
         '</p>'
     )
     .join('');
+  const pendingDrafts = (state.data.proposals || []).filter(p => p.state === 'pending');
+  const readySet = new Set(work.readyIds || []);
+  const draftRows = pendingDrafts
+    .map(p => {
+      const count = (p.records || []).length;
+      const statusText = readySet.has(p.id) ? '已过审待确认' : '未过审或未完结';
+      return `<div class="notice-row"><div class="toolbar compact">${action(p.title || p.id, p.id)}<div class="head-actions"><span class="small muted">${count} 项 · ${statusText}</span>${b('不采纳', 'review', attr('id', p.id) + ' data-decision="dismissed"', 'inline-action')}</div></div>${p.reason ? `<p class="small muted">${e(p.reason)}</p>` : ''}</div>`;
+    })
+    .join('');
+  const unfinishedDrafts = `<details class="section rh-unfinished-drafts"><summary>待审与未完结草稿（${pendingDrafts.length}）</summary><div class="toolbar compact"><span class="small muted">可查看单条草稿详情或不采纳废草稿，也可批量清理已停止或失败任务遗留的旧草稿。</span>${b('一键清理已停止/失败任务的旧草稿', 'archive-stale-proposals', pendingDrafts.length ? '' : 'disabled', 'secondary')}</div>${draftRows || '<p class="muted">当前没有待审或未完结草稿。</p>'}</details>`;
   return `<section class="section"><h2>待回答的业务问题 · ${groups.length}</h2>${cards || '<p class="muted">当前没有需要你回答的业务问题。</p>'}</section>
     ${protectedRows ? '<section class="section"><h3>需确认的人工维护内容</h3>' + protectedRows + '</section>' : ''}
     ${missing ? '<details class="section"><summary>待补充原始依据 · ' + work.evidenceRequests.length + '</summary>' + missing + '</details>' : ''}
     ${held ? '<details class="section"><summary>已暂停的返工 · ' + work.attention.length + '</summary>' + held + '</details>' : ''}
+    ${unfinishedDrafts}
     ${work.automatic?.error ? '<p class="form-error">' + e(work.automatic.error) + '</p>' : ''}`;
 }
 export function createQuestionController({ state, api, load, toast }) {

@@ -2,7 +2,7 @@ import { readFileSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { AppError, sha } from '../../shared/storage-utils.mjs';
 import { hashFile } from '../sync/collection-assets.mjs';
-import { dictionaryBlock } from '../../shared/dictionary-evidence.mjs';
+import { dictionaryBlock, forwardedMessagesText } from '../../shared/dictionary-evidence.mjs';
 import { documentBlockWithAsset } from '../catalog/document-assets.mjs';
 
 const pageNumber = (value, fallback, max) =>
@@ -46,6 +46,7 @@ export function materialText(item) {
     ...(item.cells || []).map(materialText),
     ...(item.elements || []).map(materialText),
     ...(item.replies || item.reply_list?.replies || []).map(materialText),
+    ...(item.deleted ? [] : [forwardedMessagesText(item.forwardedMessages)]),
   ]
     .filter(v => typeof v === 'string' && v)
     .join('\n');

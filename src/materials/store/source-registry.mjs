@@ -221,7 +221,9 @@ export class SourceRegistry {
       return this.setReferenceScope(input, { actor });
     if (
       typeof origin.sourceId !== 'string' ||
-      typeof origin.snapshotId !== 'string' ||
+      (origin.snapshotId !== null &&
+        origin.snapshotId !== undefined &&
+        typeof origin.snapshotId !== 'string') ||
       !(typeof origin.revision === 'string' || Number.isSafeInteger(origin.revision))
     )
       throw new AppError('请提供可核对的来源、已保存版本和在线修订号');
@@ -230,8 +232,7 @@ export class SourceRegistry {
       !source ||
       source.kind !== 'document' ||
       !this.inScope(source.id) ||
-      !origin.snapshotId ||
-      source.snapshotId !== origin.snapshotId ||
+      (origin.snapshotId ?? null) !== (source.snapshotId ?? null) ||
       origin.revision == null
     )
       throw new AppError('待核对的引用须来自当前范围内的已保存文档', 409);
@@ -243,7 +244,7 @@ export class SourceRegistry {
       String(observed.revision) !== String(origin.revision) ||
       !Array.isArray(observed.references) ||
       !this.inScope(source.id) ||
-      this.store.getSource(source.id)?.snapshotId !== origin.snapshotId
+      (this.store.getSource(source.id)?.snapshotId ?? null) !== (origin.snapshotId ?? null)
     )
       throw new AppError('在线文档或使用范围已变化，请重新核对引用', 409);
     return this.setReferenceScope(input, { actor, observed });
@@ -284,7 +285,15 @@ export class SourceRegistry {
           known.push({ sourceId: source.id, componentId: c.id, documentId, blockId });
       }
     }
-    const allowedOrigins = observed ? known.concat(observed.references) : known;
+    const observedRefs = observed
+      ? observed.references.map(ref => ({
+          sourceId: input.onlineSource.sourceId,
+          componentId: ref.componentId,
+          documentId: ref.documentId,
+          blockId: ref.blockId,
+        }))
+      : [];
+    const allowedOrigins = known.concat(observedRefs);
     for (const pair of allowed)
       if (
         !allowedOrigins.some(
@@ -293,7 +302,7 @@ export class SourceRegistry {
       )
         throw new AppError('只能授权当前范围中已经明确引用的原文块');
     const exclusions = excluded.map(value => {
-      const item = known.find(
+      const item = allowedOrigins.find(
         item => item.sourceId === value.sourceId && item.componentId === value.componentId
       );
       if (!item || !plain(value.reason)) throw new AppError('排除项必须对应当前原文中的明确引用块');

@@ -48,12 +48,16 @@ test('initializes six independent agents and reads their built-in skill files', 
       assert.equal(skill.scope, '内置');
     }
   }
-  for (const id of ['ontology-coordinator', 'light-verifier'])
-    assert.deepEqual(repo.resolveAgentModel(id), {
-      model: 'gpt-6.2-sol',
-      effort: 'xhigh',
-      source: 'override',
-    });
+  assert.deepEqual(repo.resolveAgentModel('ontology-coordinator'), {
+    model: 'gpt-6.2-sol',
+    effort: 'high',
+    source: 'override',
+  });
+  assert.deepEqual(repo.resolveAgentModel('light-verifier'), {
+    model: 'gpt-6.1-sol',
+    effort: 'low',
+    source: 'override',
+  });
   assert.deepEqual(repo.resolveAgentModel('ontology-manager'), {
     model: 'gpt-6.1-sol',
     effort: 'high',

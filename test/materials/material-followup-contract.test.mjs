@@ -13,6 +13,9 @@ const followUp = {
   concurrencyMode: 'auto',
   deferPendingGaps: true,
   updateOverview: false,
+  guardOversized: true,
+  maxAutoBlocks: 800,
+  maxAutoImages: 30,
 };
 const monday = Date.parse('2026-11-23T00:00:00Z');
 const document = title => ({ title, url: 'https://example.larkoffice.com/docx/' + title });
@@ -123,12 +126,21 @@ test('定时整理配置读取兼容旧设置，写入校验四个字段并保�
   assert.deepEqual(saved.checkStrategy, defaults.checkStrategy);
   const changed = await request(path, {
     version: saved.version,
-    ontologyFollowUp: { ontologyId: null, deferPendingGaps: false },
+    ontologyFollowUp: {
+      ontologyId: null,
+      deferPendingGaps: false,
+      guardOversized: false,
+      maxAutoBlocks: 1200,
+      maxAutoImages: 50,
+    },
   });
   assert.deepEqual(changed.ontologyFollowUp, {
     ...expected,
     ontologyId: null,
     deferPendingGaps: false,
+    guardOversized: false,
+    maxAutoBlocks: 1200,
+    maxAutoImages: 50,
   });
   for (const invalid of [
     null,
@@ -137,6 +149,13 @@ test('定时整理配置读取兼容旧设置，写入校验四个字段并保�
     { ontologyId: {} },
     { concurrencyMode: 'parallel' },
     { deferPendingGaps: 'true' },
+    { guardOversized: 'yes' },
+    { maxAutoBlocks: 99 },
+    { maxAutoBlocks: 20001 },
+    { maxAutoBlocks: 800.5 },
+    { maxAutoImages: 4 },
+    { maxAutoImages: 501 },
+    { maxAutoImages: '30' },
   ]) {
     await request(path, { version: changed.version, ontologyFollowUp: invalid }, { status: 400 });
   }
@@ -244,7 +263,10 @@ test('批量更新运行中可取消和恢复步骤 2，最后状态决定是否
     const cancelled = await request(browserPath, { id: batch.id, action: 'cancel' }, { session });
     assert.equal(cancelled.phase, 'running');
     assert.equal(cancelled.step2.status, 'cancelled');
-    assert.equal((await step2(batch.id, 'restore')).step2.status, 'pending');
+    assert.equal(cancelled.step2.enabled, false);
+    const restored = await step2(batch.id, 'restore');
+    assert.equal(restored.step2.status, 'pending');
+    assert.equal(restored.step2.enabled, true);
   } finally {
     gate.resolve();
     await running;

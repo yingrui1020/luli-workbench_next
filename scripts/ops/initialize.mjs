@@ -14,7 +14,14 @@ try {
   );
   const bind = r => ({
     ...r,
-    evidence: (r.evidence || []).map(e => ({ ...e, snapshotId: map.get(e.sourceId).snapshotId })),
+    evidence: (r.evidence || []).map(e => {
+      const source = e?.sourceId ? map.get(e.sourceId) : null;
+      if (!source)
+        throw Error(
+          `记录 ${r.id || r.name || '未知记录'} 的依据缺少有效的 sourceId（${e?.sourceId || '未填写'}）`
+        );
+      return { ...e, snapshotId: source.snapshotId };
+    }),
     updatedAt: new Date().toISOString(),
   });
   const records = seed.records.map(bind);

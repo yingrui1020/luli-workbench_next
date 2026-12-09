@@ -18,6 +18,9 @@ import {
   mergeReviewedRecord,
   incompatibleCandidateIds,
   closedSelection,
+  recordReviewProofs,
+  approvedRecords,
+  withSavedProofs,
 } from '../agents/agent-review-flow.mjs';
 import { MaterialRelations } from './material-relations.mjs';
 import {
@@ -881,6 +884,9 @@ export class KnowledgeStore extends Store {
       this.verifyEvidence(next, context);
       return next;
     });
+    const publishedIds = new Set(
+      this.snapshot.records.filter(r => r.kind !== 'type').map(r => r.id)
+    );
     const draftRows =
       context.actor === 'agent' && context.runId
         ? this.db
@@ -889,36 +895,36 @@ export class KnowledgeStore extends Store {
             .map(row => ({ ...JSON.parse(row.payload), id: row.id }))
             .filter(p => p.runId === context.runId)
         : [];
-    const joined = new Set(values.flatMap(r => [r.id, ...recordRefs(r)]));
+    const incomingIds = new Set(values.map(v => v.id));
+    const incomingRefs = new Set(values.flatMap(v => recordRefs(v)));
     const mergedDrafts = [];
-    let expanded = true;
-    while (expanded) {
-      expanded = false;
-      for (const draft of draftRows)
-        if (
-          !mergedDrafts.includes(draft) &&
-          draft.records.some(
-            r => joined.has(r.id) || recordRefs(r).some(id => values.some(v => v.id === id))
-          )
-        ) {
-          if (draft.amendments?.length)
-            fail('建议含人工修订，请保留人工版本并单独提交其他变更', 409);
-          mergedDrafts.push(draft);
-          for (const r of draft.records) {
-            joined.add(r.id);
-            if (!values.some(v => v.id === r.id)) values.push(r);
-          }
-          expanded = true;
+    for (const draft of draftRows) {
+      const sameRecordId = draft.records.some(r => incomingIds.has(r.id));
+      const standaloneUnpublishedObject =
+        !draft.records.some(r => r.kind === 'claim') &&
+        draft.records.every(r => !publishedIds.has(r.id)) &&
+        draft.records.some(r => incomingRefs.has(r.id));
+      if (sameRecordId || standaloneUnpublishedObject) {
+        if (draft.amendments?.length) fail('建议含人工修订，请保留人工版本并单独提交其他变更', 409);
+        mergedDrafts.push(draft);
+        for (const r of draft.records) {
+          if (!values.some(v => v.id === r.id)) values.push(r);
         }
+      }
     }
-    const combined = replace(this.snapshot.records, values);
+    const mergedDraftIds = new Set(mergedDrafts.map(d => d.id));
+    const siblingDraftRecords = draftRows
+      .filter(d => !mergedDraftIds.has(d.id))
+      .flatMap(d => d.records || [])
+      .filter(r => r?.id && !values.some(v => v.id === r.id));
+    const combined = replace(this.snapshot.records, [...siblingDraftRecords, ...values]);
     for (const value of values) this.validate(value, combined);
     if (values.some(record => record.kind === 'type'))
       for (const record of combined) this.validate(record, combined);
     const accepted = [],
       proposals = [],
       notices = [];
-    for (const group of linkedGroups(values)) {
+    for (const group of linkedGroups(values, { publishedIds })) {
       const policies = group.map(record =>
         adoptionPolicy(
           record,
@@ -1450,57 +1456,109 @@ export class KnowledgeStore extends Store {
     };
   }
 
-  proposalChangedReferences(proposal, recordsById, projectHistory = new Map()) {
+  #historicalRecord(id, expected, historyCache) {
+    if (!expected) return null;
+    if (!historyCache.has(id)) {
+      let versions = [];
+      try {
+        versions = this.history(id);
+      } catch {
+        /* Keep the change blocked if its baseline cannot be checked. */
+      }
+      historyCache.set(id, new Map(versions.map(({ record }) => [hash(record), record])));
+    }
+    return historyCache.get(id).get(expected) || null;
+  }
+
+  #harmlessExternalReferenceUpdate(previous, current, ontologyId) {
+    if (!current || current.status === 'deleted' || current.mergedInto) return false;
+    if (!inOntology(current, ontologyId)) return false;
+    if (!previous) return false;
+    if (
+      previous.kind !== current.kind ||
+      (previous.ontologyId || null) !== (current.ontologyId || null)
+    )
+      return false;
+    if (current.kind === 'person') {
+      return (
+        previous.name === current.name &&
+        (previous.body || '') === (current.body || '') &&
+        !current.mergedInto &&
+        canonical(previous.fields || {}) === canonical(current.fields || {})
+      );
+    }
+    if (current.kind === 'type') {
+      return (
+        previous.typeKey === current.typeKey &&
+        current.lifecycle !== 'deprecated' &&
+        (previous.fields || []).every(f =>
+          (current.fields || []).some(cf => canonical(cf) === canonical(f))
+        )
+      );
+    }
+    if (['ontology', 'schema', 'project'].includes(current.kind)) return false;
+    return Boolean(mergeReviewedRecord(previous, current));
+  }
+
+  proposalChangedReferences(proposal, recordsById, historyCache = new Map()) {
     const proposedRecords = proposal.records || [];
     const editedIds = new Set(proposedRecords.map(record => record.id));
     const changes = [];
     for (const [id, expected] of Object.entries(proposal.baseHashes || {})) {
       const current = recordsById.get(id);
       if (hash(current) === expected) continue;
-      // A sibling batch may have just published the same new object. Preserve its reviewed content and evidence.
-      if (expected === null && current && proposal.runId && proposal.type === 'change') {
-        const candidate = proposedRecords.find(r => r.id === id);
-        if (candidate && mergeReviewedRecord(current, candidate)) continue;
-        // A sibling proposal from the same run just published this newly referenced business object at v1.
-        if (
-          !editedIds.has(id) &&
-          current.version === 1 &&
-          this.db
-            .prepare(
-              "SELECT 1 FROM proposals WHERE ontology=? AND state='accepted' AND json_extract(payload,'$.runId')=? AND EXISTS(SELECT 1 FROM json_each(payload,'$.records') WHERE json_extract(value,'$.id')=?)"
-            )
-            .get(proposal.ontologyId, proposal.runId, id)
-        )
-          continue;
-      }
-
-      // A referenced project can gain index entries while the proposal's scope and evidence stay intact.
-      // Keep exact version checks when the proposal edits that project, or if its baseline is unavailable.
-      if (
-        expected &&
-        proposal.type === 'change' &&
-        current?.kind === 'project' &&
-        !editedIds.has(id)
-      ) {
-        if (!projectHistory.has(id)) {
-          let versions = [];
-          try {
-            versions = this.history(id);
-          } catch {
-            /* Keep the change blocked if its baseline cannot be checked. */
+      if (proposal.type === 'change') {
+        if (editedIds.has(id)) {
+          const candidate = proposedRecords.find(r => r.id === id);
+          if (
+            proposal.runId &&
+            current &&
+            candidate &&
+            current.status !== 'deleted' &&
+            !current.mergedInto &&
+            inOntology(current, proposal.ontologyId)
+          ) {
+            if (expected === null && mergeReviewedRecord(current, candidate)) continue;
+            if (expected) {
+              const previous = this.#historicalRecord(id, expected, historyCache);
+              if (
+                previous &&
+                mergeReviewedRecord(previous, current) &&
+                mergeReviewedRecord(current, candidate)
+              )
+                continue;
+            }
           }
-          projectHistory.set(id, new Map(versions.map(({ record }) => [hash(record), record])));
-        }
-        const previous = projectHistory.get(id).get(expected);
-        if (
-          onlyAppendedProjectReferences(previous, current) &&
-          proposedRecords.every(record =>
-            (record.evidence || []).every(
-              evidence => this.getSource(evidence.sourceId)?.snapshotId === evidence.snapshotId
-            )
+        } else {
+          // A sibling proposal or parallel lane may have just published a newly created business object.
+          if (
+            expected === null &&
+            proposal.runId &&
+            current &&
+            current.status !== 'deleted' &&
+            !current.mergedInto &&
+            inOntology(current, proposal.ontologyId) &&
+            !SYSTEM_KINDS.includes(current.kind)
           )
-        )
-          continue;
+            continue;
+          // A referenced project can gain index entries while the proposal's scope and evidence stay intact.
+          if (expected && current?.kind === 'project') {
+            const previous = this.#historicalRecord(id, expected, historyCache);
+            if (
+              onlyAppendedProjectReferences(previous, current) &&
+              proposedRecords.every(record =>
+                (record.evidence || []).every(
+                  evidence => this.getSource(evidence.sourceId)?.snapshotId === evidence.snapshotId
+                )
+              )
+            )
+              continue;
+          } else if (expected && current) {
+            const previous = this.#historicalRecord(id, expected, historyCache);
+            if (this.#harmlessExternalReferenceUpdate(previous, current, proposal.ontologyId))
+              continue;
+          }
+        }
       }
       changes.push({
         id,
@@ -1881,6 +1939,90 @@ export class KnowledgeStore extends Store {
       .get(ontologyId);
   }
 
+  orderPublicationChoices(ontologyId, choices, proposalsById = null) {
+    if (!Array.isArray(choices) || choices.length <= 1) return choices;
+    const lookup = id => {
+      if (proposalsById?.has(id)) return proposalsById.get(id);
+      const row = this.db
+        .prepare("SELECT payload FROM proposals WHERE id=? AND ontology=? AND state='pending'")
+        .get(id, ontologyId);
+      return row ? JSON.parse(row.payload) : null;
+    };
+    const entries = choices.map((choice, index) => {
+      const proposal = lookup(choice.id);
+      const allowed = choice.recordIds ? new Set(choice.recordIds) : null;
+      const records = (proposal?.records || []).filter(r => !allowed || allowed.has(r.id));
+      let tier = 2;
+      if (records.some(r => r.kind === 'type')) tier = 0;
+      else if (records.some(r => !SYSTEM_KINDS.includes(r.kind))) tier = 1;
+      else if (
+        records.some(
+          r =>
+            r.kind === 'claim' &&
+            (r.claimType === 'relation' || r.supersedes?.length || r.exceptionOf)
+        )
+      )
+        tier = 3;
+      else if (records.some(r => r.kind === 'ontology')) tier = 4;
+      return { choice, index, tier, records };
+    });
+    const producers = new Map();
+    for (const entry of entries) {
+      for (const r of entry.records) {
+        if (!producers.has(r.id)) producers.set(r.id, new Set());
+        producers.get(r.id).add(entry.index);
+      }
+    }
+    const outgoing = new Map(entries.map(e => [e.index, new Set()]));
+    const inDegree = new Map(entries.map(e => [e.index, 0]));
+    for (const entry of entries) {
+      const refs = new Set(
+        entry.records.flatMap(r => [
+          ...recordRefs(r),
+          ...Object.values(r.fields || {})
+            .flat()
+            .filter(v => typeof v === 'string'),
+        ])
+      );
+      for (const refId of refs) {
+        for (const fromIdx of producers.get(refId) || []) {
+          if (fromIdx === entry.index) continue;
+          if (!outgoing.get(fromIdx).has(entry.index)) {
+            outgoing.get(fromIdx).add(entry.index);
+            inDegree.set(entry.index, inDegree.get(entry.index) + 1);
+          }
+        }
+      }
+    }
+    const ready = entries
+      .filter(e => inDegree.get(e.index) === 0)
+      .sort((a, b) => a.tier - b.tier || a.index - b.index);
+    const ordered = [];
+    const seen = new Set();
+    while (ready.length) {
+      const next = ready.shift();
+      if (seen.has(next.index)) continue;
+      seen.add(next.index);
+      ordered.push(next.choice);
+      for (const targetIdx of outgoing.get(next.index)) {
+        const deg = inDegree.get(targetIdx) - 1;
+        inDegree.set(targetIdx, deg);
+        if (deg === 0) {
+          ready.push(entries[targetIdx]);
+          ready.sort((a, b) => a.tier - b.tier || a.index - b.index);
+        }
+      }
+    }
+    if (ordered.length < entries.length) {
+      for (const rest of entries
+        .filter(e => !seen.has(e.index))
+        .sort((a, b) => a.tier - b.tier || a.index - b.index)) {
+        ordered.push(rest.choice);
+      }
+    }
+    return ordered;
+  }
+
   automaticPublicationPlan(ontologyId, onPolicyRecheck) {
     const policy = this.publicationPolicy(ontologyId);
     if (!policy?.enabled && (!policy?.overviewEnabled || !policy.overview_run)) return [];
@@ -1908,7 +2050,8 @@ export class KnowledgeStore extends Store {
     const work = reviewWork(this.db, proposals);
     if (policy.enabled) for (const id of work.policyRechecks) onPolicyRecheck?.(id);
     const checks = new Map();
-    return proposals.flatMap(p => {
+    const proposalsById = new Map(proposals.map(p => [p.id, p]));
+    let plan = proposals.flatMap(p => {
       const recordIds = this.automaticSelection(
         p,
         work.readyRecords[p.id] || [],
@@ -1918,16 +2061,34 @@ export class KnowledgeStore extends Store {
       );
       return recordIds.length ? [{ id: p.id, expectedHash: p.expectedHash, recordIds }] : [];
     });
+    // Hold back claims that depend on a sibling draft business object not yet published or in plan.
+    let changed = true;
+    while (changed && plan.length) {
+      changed = false;
+      const availableIds = new Set([...current.keys(), ...plan.flatMap(c => c.recordIds)]);
+      plan = plan.flatMap(choice => {
+        const p = proposalsById.get(choice.id);
+        const kept = choice.recordIds.filter(recId => {
+          const rec = p.records.find(r => r.id === recId);
+          return rec ? recordRefs(rec).every(refId => availableIds.has(refId)) : false;
+        });
+        const closed = closedSelection(p, kept);
+        if (closed.length !== choice.recordIds.length) changed = true;
+        return closed.length ? [{ ...choice, recordIds: closed }] : [];
+      });
+    }
+    return this.orderPublicationChoices(ontologyId, plan, proposalsById);
   }
 
   autoPublishReviewed(ontologyId, choices) {
     const policy = this.publicationPolicy(ontologyId);
     if (!policy?.enabled && !policy?.overviewEnabled) fail('本体未启用审查后自动发布', 409);
+    const orderedChoices = this.orderPublicationChoices(ontologyId, choices);
     const input = {
       ontologyId,
-      proposals: choices,
+      proposals: orderedChoices,
       expectedGeneration: this.publication().generation,
-      operationId: 'auto-' + sha(canonical(choices)).slice(0, 48),
+      operationId: 'auto-' + sha(canonical(orderedChoices)).slice(0, 48),
     };
     const context = { actor: 'system' },
       op = this.receipt(input, context);
@@ -1996,8 +2157,10 @@ export class KnowledgeStore extends Store {
         fail('可发布的条目已变化，请重新核对', 409);
       const allowed = new Set(available);
       for (const r of p.records.filter(r => allowed.has(r.id))) {
+        const existing = current.get(r.id);
         const prior =
-          changes.get(r.id) || (p.baseHashes?.[r.id] === null ? current.get(r.id) : null);
+          changes.get(r.id) ||
+          (hash(existing) !== (p.baseHashes?.[r.id] ?? null) ? existing : null);
         const merged = mergeReviewedRecord(prior, r);
         if (!merged) fail('同编号候选的业务内容有差异，需独立核对 ' + r.id, 409);
         changes.set(r.id, merged);
@@ -2022,7 +2185,7 @@ export class KnowledgeStore extends Store {
         r.kind === 'ontology' && p.runId
           ? this.db
               .prepare(
-                "SELECT json_extract(payload,'$.contract.version') version,json_extract(payload,'$.overviewInventoryVersion') inventory,json_extract(payload,'$.overviewTopicWork') groups,json_extract(payload,'$.qualityReview.overviewAudit.hash') audit FROM agent_runs WHERE id=? AND json_extract(payload,'$.taskType')='overview'"
+                "SELECT json_extract(payload,'$.contract.version') version,json_extract(payload,'$.overviewInventoryVersion') inventory,json_extract(payload,'$.overviewTopicWork') groups,json_extract(payload,'$.qualityReview.overviewAudit.hash') audit,json_extract(payload,'$.publishedGeneration') publishedGeneration,COALESCE(json_extract(payload,'$.previewOnly'),0) previewOnly FROM agent_runs WHERE id=? AND json_extract(payload,'$.taskType')='overview'"
               )
               .get(p.runId)
           : null;
@@ -2037,14 +2200,42 @@ export class KnowledgeStore extends Store {
         const usable = new Set(corpus.items.map(c => c.id));
         if (topicEdition) {
           const groups = JSON.parse(edition.groups || 'null');
+          let indexedItems = corpus.items;
+          let expectedUsable = usable;
           if (
             edition.inventory !== corpus.version ||
             edition.audit !== topicAuditHash(corpus.version, groups)
-          )
-            fail('当前知识范围或业务归属与审查版本不同，请重新核对综述', 409);
-          checkTopicCoverage(r.overview, groups, usable);
-          topicIndexes.set(r.id, { groups, versions: corpus.items.map(c => [c.id, c.version]) });
-        } else checkQuestionCoverage(r.overview, r.overviewQuestions, usable);
+          ) {
+            const editionClaimIds = new Set(
+              Array.isArray(groups) ? groups.flatMap(g => g?.claimIds || []) : []
+            );
+            const lockedItems = corpus.items.filter(c => editionClaimIds.has(c.id));
+            const lockedVersion = sha(canonical(lockedItems.map(c => [c.id, c.version])));
+            const tolerateAdditions =
+              !edition.previewOnly &&
+              Number.isSafeInteger(edition.publishedGeneration) &&
+              edition.inventory === lockedVersion &&
+              edition.audit === topicAuditHash(edition.inventory, groups);
+            if (!tolerateAdditions)
+              fail('当前知识范围或业务归属与审查版本不同，请重新核对综述', 409);
+            indexedItems = lockedItems;
+            expectedUsable = new Set(lockedItems.map(c => c.id));
+          }
+          checkTopicCoverage(r.overview, groups, expectedUsable);
+          topicIndexes.set(r.id, {
+            groups,
+            versions: indexedItems.map(c => [c.id, c.version]),
+          });
+        } else {
+          let expectedUsable = usable;
+          if (!edition?.previewOnly && Number.isSafeInteger(edition?.publishedGeneration)) {
+            const coveredIds = new Set((r.overviewQuestions || []).flatMap(g => g.claimIds || []));
+            if (coveredIds.size && [...coveredIds].every(id => usable.has(id))) {
+              expectedUsable = coveredIds;
+            }
+          }
+          checkQuestionCoverage(r.overview, r.overviewQuestions, expectedUsable);
+        }
       }
       const result = this.normalize(
         r,
@@ -2141,20 +2332,76 @@ export class KnowledgeStore extends Store {
           const previouslyApproved = remaining
             .filter(r => approvedByProposal.get(p.id).has(r.id))
             .map(r => r.id);
-          if (previouslyApproved.length) {
-            const review = this.db
-              .prepare(
-                "SELECT json_extract(payload,'$.qualityReview') q FROM agent_runs WHERE id=?"
-              )
-              .get(p.runId);
-            const signed = review?.q && JSON.parse(review.q);
-            if (signed?.threadId && signed.proposalHashes?.[p.id])
-              residual.splitApproval = {
-                ids: previouslyApproved,
-                threadId: signed.threadId,
-                reviewedHash: signed.proposalHashes[p.id],
-                remainingHash: proposalHash(residual),
+          if (previouslyApproved.length && p.runId) {
+            const nextProofs = recordReviewProofs(residual);
+            const hasRuns = this.db
+              .prepare("SELECT 1 FROM sqlite_master WHERE name='agent_runs'")
+              .get();
+            const runRow =
+              hasRuns && this.db.prepare('SELECT payload FROM agent_runs WHERE id=?').get(p.runId);
+            const runPayload = runRow && JSON.parse(runRow.payload);
+            const updateReviewProofs = q => {
+              if (!q || typeof q !== 'object') return q;
+              const hydrated = withSavedProofs(this.db, p.runId, q) || q;
+              const recordProofs = { ...(hydrated.recordProofs || {}) };
+              const verificationByRecord = hydrated.verificationByRecord
+                ? { ...hydrated.verificationByRecord }
+                : undefined;
+              for (const recId of previouslyApproved) {
+                if (nextProofs[recId]) recordProofs[recId] = nextProofs[recId];
+                const vKey = p.id + '/' + recId;
+                if (verificationByRecord?.[vKey] && nextProofs[recId]) {
+                  verificationByRecord[vKey] = {
+                    ...verificationByRecord[vKey],
+                    proof: nextProofs[recId],
+                  };
+                }
+              }
+              return {
+                ...q,
+                recordProofs,
+                ...(verificationByRecord ? { verificationByRecord } : {}),
               };
+            };
+            if (runPayload) {
+              const activeReview = ['running', 'error'].includes(runPayload.qualityReview?.verdict)
+                ? runPayload.reviewHistory?.at(-1)
+                : runPayload.qualityReview;
+              const reviewedHash =
+                activeReview?.proposalHashes?.[p.id] ||
+                p.splitApproval?.reviewedHash ||
+                proposalHash(p);
+              if (activeReview) {
+                if (activeReview.proposalHashes && !activeReview.proposalHashes[p.id]) {
+                  activeReview.proposalHashes = {
+                    ...activeReview.proposalHashes,
+                    [p.id]: reviewedHash,
+                  };
+                }
+                residual.splitApproval = {
+                  ids: previouslyApproved,
+                  ...(activeReview.threadId !== undefined
+                    ? { threadId: activeReview.threadId }
+                    : {}),
+                  reviewedHash,
+                  remainingHash: proposalHash(residual),
+                };
+              }
+              if (runPayload.qualityReview) {
+                runPayload.qualityReview = updateReviewProofs(runPayload.qualityReview);
+              }
+              if (Array.isArray(runPayload.reviewHistory) && runPayload.reviewHistory.length) {
+                const lastIdx = runPayload.reviewHistory.length - 1;
+                runPayload.reviewHistory[lastIdx] = updateReviewProofs(
+                  runPayload.reviewHistory[lastIdx]
+                );
+              }
+              this.db
+                .prepare('UPDATE agent_runs SET payload=? WHERE id=?')
+                .run(JSON.stringify(runPayload), p.runId);
+            }
+          } else {
+            delete residual.splitApproval;
           }
           this.db
             .prepare('UPDATE proposals SET payload=?,updated_at=? WHERE id=?')
@@ -2162,6 +2409,307 @@ export class KnowledgeStore extends Store {
         }
       },
     });
+  }
+
+  archiveStaleProposals(ontologyId, { keepRunIds = [], proposalIds = null } = {}) {
+    const ontology = this.snapshot.records.find(r => r.id === ontologyId && r.kind === 'ontology');
+    if (!ontology) fail('本体不存在', 404);
+    const epoch = ontology.epoch || 0;
+    const keepSet = new Set(Array.isArray(keepRunIds) ? keepRunIds : []);
+    const explicitIds = Array.isArray(proposalIds) ? new Set(proposalIds) : null;
+    const pendingRows = this.db
+      .prepare(
+        "SELECT id, payload FROM proposals WHERE ontology=? AND state='pending' ORDER BY rowid"
+      )
+      .all(ontologyId);
+    const at = now();
+    const toArchive = [];
+    if (explicitIds) {
+      for (const row of pendingRows) {
+        if (!explicitIds.has(row.id)) continue;
+        toArchive.push({
+          id: row.id,
+          payload: JSON.parse(row.payload),
+          reason: '人工清理未完结草稿',
+          by: 'local-user',
+        });
+      }
+    } else {
+      const hasRuns = !!this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE name='agent_runs'")
+        .get();
+      const allRuns = hasRuns
+        ? this.db
+            .prepare(
+              'SELECT rowid, id, status, payload FROM agent_runs WHERE ontology=? ORDER BY rowid'
+            )
+            .all(ontologyId)
+            .map(r => ({
+              rowid: r.rowid,
+              id: r.id,
+              status: r.status,
+              payload: JSON.parse(r.payload),
+            }))
+        : [];
+      const runsById = new Map(allRuns.map(r => [r.id, r]));
+      const activeReplacementRuns = allRuns.filter(
+        r =>
+          !['stopped', 'failed'].includes(r.status) &&
+          !r.payload.legacy &&
+          !r.payload.archivedAt &&
+          !r.payload.revokedMaterial &&
+          (r.payload.epoch || 0) === epoch &&
+          r.payload.taskType !== 'overview' &&
+          Array.isArray(r.payload.sourceIds) &&
+          r.payload.sourceIds.length > 0
+      );
+      const isUnreviewedOrStaleDraft = (run, p) => {
+        const review = ['running', 'error'].includes(run.payload.qualityReview?.verdict)
+          ? run.payload.reviewHistory?.at(-1)
+          : run.payload.qualityReview;
+        if (!review) return true;
+        const signed = withSavedProofs(this.db, p.runId, review) || review;
+        if (approvedRecords(p, signed).length > 0) return false;
+        const hasOpenHumanQuestion = (review.findings || []).some(
+          f =>
+            f.severity === 'needs_human' && (!f.proposalIds?.length || f.proposalIds.includes(p.id))
+        );
+        return !hasOpenHumanQuestion;
+      };
+      const isReplacedByNewerSourceRun = (run, p) => {
+        const sids = run.payload.sourceIds || [];
+        if (!sids.length || run.payload.taskType === 'overview') return false;
+        if (!isUnreviewedOrStaleDraft(run, p)) return false;
+        return activeReplacementRuns.some(
+          newer =>
+            newer.rowid > run.rowid &&
+            ['completed', 'partial', 'running', 'reading', 'queued'].includes(newer.status) &&
+            (!run.payload.batchId || newer.payload.batchId !== run.payload.batchId) &&
+            sids.every(sid => newer.payload.sourceIds.some(nsid => this.data.sameSource(sid, nsid)))
+        );
+      };
+      for (const row of pendingRows) {
+        const p = JSON.parse(row.payload);
+        if (!p.runId || keepSet.has(p.runId)) continue;
+        const run = runsById.get(p.runId);
+        let reason = null;
+        if (!run) {
+          reason = '所属任务不存在或已清理';
+        } else if (
+          run.payload.legacy ||
+          run.payload.archivedAt ||
+          run.payload.revokedMaterial ||
+          (run.payload.epoch || 0) !== epoch
+        ) {
+          reason = '所属任务已归档或材料已撤销';
+        } else if (run.status === 'stopped') {
+          reason = '所属任务已停止';
+        } else if (run.status === 'failed') {
+          reason = '所属任务执行失败';
+        } else if (isReplacedByNewerSourceRun(run, p)) {
+          reason = '已被同资料更新任务替代';
+        } else if (['waiting', 'interrupted'].includes(run.status)) {
+          if (isUnreviewedOrStaleDraft(run, p)) {
+            reason = '陈旧暂停未审草稿自动归档';
+          }
+        }
+        if (reason) {
+          toArchive.push({ id: row.id, payload: p, reason, by: 'archive-cleanup' });
+        }
+      }
+    }
+    if (toArchive.length) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const stmt = this.db.prepare(
+          "UPDATE proposals SET payload=?, state='dismissed', updated_at=? WHERE id=? AND ontology=? AND state='pending'"
+        );
+        for (const item of toArchive) {
+          const nextPayload = {
+            ...item.payload,
+            archivedAt: at,
+            dismissedReason: item.reason,
+            review: {
+              decision: 'dismissed',
+              reason: item.reason,
+              at,
+              by: item.by,
+            },
+          };
+          stmt.run(JSON.stringify(nextPayload), at, item.id, ontologyId);
+        }
+        this.db.exec('COMMIT');
+      } catch (error) {
+        if (this.db.isTransaction) this.db.exec('ROLLBACK');
+        throw error;
+      }
+    }
+    const archivedProposalIds = toArchive.map(item => item.id);
+    return {
+      archivedCount: archivedProposalIds.length,
+      archivedProposalIds,
+      keptCount: pendingRows.length - archivedProposalIds.length,
+    };
+  }
+
+  refreshProposalBases(ontologyId, proposalId) {
+    const ontology = this.snapshot.records.find(r => r.id === ontologyId && r.kind === 'ontology');
+    if (!ontology) fail('本体不存在', 404);
+    const row = this.db
+      .prepare("SELECT payload FROM proposals WHERE id=? AND ontology=? AND state='pending'")
+      .get(proposalId, ontologyId);
+    if (!row) fail('待确认建议不存在或已处理', 404);
+    const prior = JSON.parse(row.payload);
+    if (prior.type === 'conflict') fail('分歧建议请通过裁决入口处理', 409);
+    const current = new Map(this.snapshot.records.map(r => [r.id, r]));
+    const editedIds = new Set((prior.records || []).map(r => r.id));
+    const nextRecords = (prior.records || []).map(r => {
+      const existing = current.get(r.id);
+      if (!existing) return r;
+      if (
+        existing.status === 'deleted' ||
+        existing.mergedInto ||
+        existing.kind !== r.kind ||
+        !inOntology(existing, ontologyId)
+      )
+        fail(`目标对象「${existing.name || r.name || r.id}」已删除或归属已变更，无法刷新基线`, 409);
+      if (hash(existing) === (prior.baseHashes?.[r.id] ?? null)) return r;
+      const merged = mergeReviewedRecord(existing, r);
+      if (!merged)
+        fail(`目标对象「${existing.name || r.name || r.id}」存在语义冲突，请重新核对`, 409);
+      const clean = { ...r, evidence: merged.evidence };
+      if (merged.aliases) clean.aliases = merged.aliases;
+      if (merged.fields) clean.fields = merged.fields;
+      if (merged.name) clean.name = merged.name;
+      return clean;
+    });
+    const siblingObjects = prior.runId
+      ? this.db
+          .prepare(
+            "SELECT payload FROM proposals WHERE ontology=? AND state='pending' AND id<>? AND json_extract(payload,'$.runId')=?"
+          )
+          .all(ontologyId, proposalId, prior.runId)
+          .flatMap(r => JSON.parse(r.payload).records || [])
+          .filter(r => r?.id && !editedIds.has(r.id))
+      : [];
+    const siblingObjectIds = new Set(siblingObjects.map(r => r.id));
+    const refs = new Set(nextRecords.flatMap(candidateRefs));
+    for (const value of nextRecords)
+      if (value.kind !== 'type')
+        for (const type of registry(this.snapshot.records))
+          if (type.typeKey === value.kind) refs.add(type.id);
+    for (const refId of refs) {
+      if (editedIds.has(refId)) continue;
+      const target = current.get(refId);
+      if (!target) {
+        if ((prior.baseHashes?.[refId] ?? null) === null && siblingObjectIds.has(refId)) continue;
+        fail(`关联对象「${refId}」已删除或不存在，无法刷新基线`, 409);
+      }
+      if (target.status === 'deleted' || target.mergedInto || !inOntology(target, ontologyId))
+        fail(`关联对象「${target.name || refId}」已删除或移出当前本体，无法刷新基线`, 409);
+    }
+    const combined = replace(this.snapshot.records, [...siblingObjects, ...nextRecords]);
+    for (const r of nextRecords) this.validate(r, combined);
+    const nextBaseHashes = Object.fromEntries([...refs].map(id => [id, hash(current.get(id))]));
+    const at = now();
+    const updated = {
+      ...prior,
+      records: nextRecords,
+      baseHashes: nextBaseHashes,
+      basesRefreshedAt: at,
+    };
+    const hasRuns =
+      prior.runId && this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='agent_runs'").get();
+    const runRow =
+      hasRuns && this.db.prepare('SELECT payload FROM agent_runs WHERE id=?').get(prior.runId);
+    let runPayload = runRow ? JSON.parse(runRow.payload) : null;
+    if (runPayload) {
+      const activeReview = ['running', 'error'].includes(runPayload.qualityReview?.verdict)
+        ? runPayload.reviewHistory?.at(-1)
+        : runPayload.qualityReview;
+      const signedBefore = activeReview
+        ? withSavedProofs(this.db, prior.runId, activeReview) || activeReview
+        : null;
+      const previouslyApproved = signedBefore ? approvedRecords(prior, signedBefore) : [];
+      if (previouslyApproved.length) {
+        const nextProofs = recordReviewProofs(updated);
+        const priorHash = proposalHash(prior);
+        const updatedHash = proposalHash(updated);
+        const patchReview = q => {
+          if (!q || typeof q !== 'object') return q;
+          const hydrated = withSavedProofs(this.db, prior.runId, q) || q;
+          const recordProofs = { ...(hydrated.recordProofs || {}) };
+          const verificationByRecord = hydrated.verificationByRecord
+            ? { ...hydrated.verificationByRecord }
+            : undefined;
+          for (const recId of previouslyApproved) {
+            if (nextProofs[recId]) recordProofs[recId] = nextProofs[recId];
+            const vKey = prior.id + '/' + recId;
+            if (verificationByRecord?.[vKey] && nextProofs[recId]) {
+              verificationByRecord[vKey] = {
+                ...verificationByRecord[vKey],
+                proof: nextProofs[recId],
+              };
+            }
+          }
+          const proposalHashes = q.proposalHashes ? { ...q.proposalHashes } : undefined;
+          if (
+            proposalHashes?.[prior.id] === priorHash &&
+            previouslyApproved.length === updated.records.length
+          ) {
+            proposalHashes[prior.id] = updatedHash;
+          }
+          return {
+            ...q,
+            ...(proposalHashes ? { proposalHashes } : {}),
+            recordProofs,
+            ...(verificationByRecord ? { verificationByRecord } : {}),
+          };
+        };
+        if (updated.splitApproval) {
+          updated.splitApproval = {
+            ...updated.splitApproval,
+            ids: previouslyApproved,
+            remainingHash: updatedHash,
+          };
+        }
+        if (runPayload.qualityReview) {
+          runPayload.qualityReview = patchReview(runPayload.qualityReview);
+        }
+        if (Array.isArray(runPayload.reviewHistory) && runPayload.reviewHistory.length) {
+          const lastIdx = runPayload.reviewHistory.length - 1;
+          runPayload.reviewHistory[lastIdx] = patchReview(runPayload.reviewHistory[lastIdx]);
+        }
+      } else {
+        runPayload = null;
+      }
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (runPayload) {
+        this.db
+          .prepare('UPDATE agent_runs SET payload=? WHERE id=?')
+          .run(JSON.stringify(runPayload), prior.runId);
+      }
+      this.db
+        .prepare('UPDATE proposals SET payload=?, updated_at=? WHERE id=? AND ontology=?')
+        .run(JSON.stringify(updated), at, proposalId, ontologyId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+    const readyRecords =
+      reviewWork(this.db, [{ ...updated, state: 'pending', targetChanged: false }]).readyRecords[
+        updated.id
+      ] || [];
+    return {
+      proposalId: updated.id,
+      expectedHash: hash(updated),
+      targetChanged: false,
+      changedReferences: [],
+      readyRecords,
+    };
   }
 
   review(input, context, op) {
@@ -2248,7 +2796,7 @@ export class KnowledgeStore extends Store {
     const records = proposal.records.map(value => {
       const existing = this.snapshot.records.find(record => record.id === value.id);
       const combined =
-        existing && proposal.runId && proposal.baseHashes?.[value.id] === null
+        existing && proposal.runId && hash(existing) !== (proposal.baseHashes?.[value.id] ?? null)
           ? mergeReviewedRecord(existing, value)
           : value;
       if (!combined) fail('同编号候选已变化，请重新核对', 409);
@@ -2849,33 +3397,57 @@ export class KnowledgeStore extends Store {
     };
   }
 
-  reviewWorkspace(ontologyId, { pendingOnly = true } = {}) {
+  reviewWorkspace(ontologyId, { pendingOnly = true, includeHistoryProposals = false } = {}) {
     const recordsById = new Map(this.snapshot.records.map(record => [record.id, record]));
     const projectHistory = new Map();
-    const proposalQuery = pendingOnly
-      ? "SELECT payload,state FROM proposals WHERE ontology=? AND state='pending' ORDER BY rowid"
-      : 'SELECT payload,state FROM proposals WHERE ontology=? ORDER BY rowid';
-    const proposals = this.db
-      .prepare(proposalQuery)
-      .all(ontologyId)
-      .map(row => {
-        const proposal = JSON.parse(row.payload);
-        const changedReferences = this.proposalChangedReferences(
-          proposal,
-          recordsById,
-          projectHistory
-        );
-        return {
-          ...proposal,
-          expectedHash: hash(proposal),
-          state: row.state,
-          targetChanged: changedReferences.length > 0,
-          changedReferences,
-          referenceHashes: Object.fromEntries(
-            changedReferences.map(ref => [ref.id, hash(recordsById.get(ref.id))])
-          ),
-        };
-      });
+    let rows;
+    if (pendingOnly) {
+      rows = this.db
+        .prepare(
+          "SELECT rowid,payload,state FROM proposals WHERE ontology=? AND state='pending' ORDER BY rowid"
+        )
+        .all(ontologyId);
+    } else if (includeHistoryProposals) {
+      rows = this.db
+        .prepare('SELECT rowid,payload,state FROM proposals WHERE ontology=? ORDER BY rowid')
+        .all(ontologyId);
+    } else {
+      const resetAt =
+        this.snapshot.records.find(r => r.id === ontologyId && r.kind === 'ontology')?.resetAt ||
+        '';
+      const pendingRows = this.db
+        .prepare(
+          "SELECT rowid,payload,state FROM proposals WHERE ontology=? AND state='pending' ORDER BY rowid"
+        )
+        .all(ontologyId);
+      const recentFinalized = this.db
+        .prepare(
+          `SELECT rowid,payload,state FROM proposals
+           WHERE ontology=? AND state IN ('accepted','dismissed')
+             AND (?='' OR updated_at>=?)
+           ORDER BY rowid DESC LIMIT 50`
+        )
+        .all(ontologyId, resetAt, resetAt)
+        .reverse();
+      rows = [...pendingRows, ...recentFinalized].sort((a, b) => a.rowid - b.rowid);
+    }
+    const proposals = rows.map(row => {
+      const proposal = JSON.parse(row.payload);
+      const changedReferences =
+        row.state === 'pending'
+          ? this.proposalChangedReferences(proposal, recordsById, projectHistory)
+          : [];
+      return {
+        ...proposal,
+        expectedHash: hash(proposal),
+        state: row.state,
+        targetChanged: changedReferences.length > 0,
+        changedReferences,
+        referenceHashes: Object.fromEntries(
+          changedReferences.map(ref => [ref.id, hash(recordsById.get(ref.id))])
+        ),
+      };
+    });
     const work = reviewWork(this.db, proposals, undefined, { completeQueue: true });
     const byId = new Map(proposals.map(p => [p.id, p]));
     work.evidenceRequests = work.evidenceRequests.map(q => ({
@@ -3009,11 +3581,14 @@ export class KnowledgeStore extends Store {
     );
   }
 
-  bootstrap(ontologyId = 'ops', { agentWorkspace = false } = {}) {
+  bootstrap(ontologyId = 'ops', { agentWorkspace = false, includeHistoryProposals = false } = {}) {
     const records = this.snapshot.records.filter(
       record => record.kind === 'ontology' || inOntology(record, ontologyId)
     );
-    const { proposals, work } = this.reviewWorkspace(ontologyId, { pendingOnly: agentWorkspace });
+    const { proposals, work } = this.reviewWorkspace(ontologyId, {
+      pendingOnly: agentWorkspace ? true : false,
+      includeHistoryProposals,
+    });
     if (agentWorkspace) {
       return {
         publication: this.publication(),

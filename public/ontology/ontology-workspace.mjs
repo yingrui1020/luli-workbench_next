@@ -35,6 +35,19 @@ import {
 import { findTopics, matchingTopicIds } from './overview-catalog.mjs';
 import { primaryView } from '../core/workspace-state.mjs';
 
+export function highlightSearchText(value, globalPattern) {
+  const text = String(value ?? '');
+  if (!globalPattern) return e(text);
+  const matcher = globalPattern.global ? globalPattern : new RegExp(globalPattern.source, 'giu');
+  let html = '',
+    end = 0;
+  for (const match of text.matchAll(matcher)) {
+    html += e(text.slice(end, match.index)) + '<mark>' + e(match[0]) + '</mark>';
+    end = match.index + match[0].length;
+  }
+  return html + e(text.slice(end));
+}
+
 export function createOntologyWorkspace(ctx) {
   const {
     state,
@@ -362,18 +375,10 @@ export function createOntologyWorkspace(ctx) {
       '</div>'
     );
   }
-  function highlight(value, pattern) {
-    const text = String(value ?? '');
-    if (!pattern) return e(text);
-    let html = '',
-      end = 0;
-    for (const match of text.matchAll(new RegExp(pattern, 'giu'))) {
-      html += e(text.slice(end, match.index)) + '<mark>' + e(match[0]) + '</mark>';
-      end = match.index + match[0].length;
-    }
-    return html + e(text.slice(end));
+  function highlight(value, globalPattern) {
+    return highlightSearchText(value, globalPattern);
   }
-  function knowledgeRow(c, selected, pattern, showUpdated) {
+  function knowledgeRow(c, selected, pattern, highlightPattern, showUpdated) {
     const references = knowledgeRefs(c);
     const related = knowledgeRefs(c, true).map(id => {
       const object = record(id),
@@ -398,9 +403,9 @@ export function createOntologyWorkspace(ctx) {
     const sourceTitle =
       first && (state.data.sources.find(s => s.id === first.sourceId)?.title || '原始资料');
     return `<tr class="knowledge-list-row ${selected ? 'is-selected' : ''}">
-   <td>${b('<span>' + highlight(c.name, pattern) + '</span>', 'ow-read', `id="knowledge-${e(c.id)}" data-id="${e(c.id)}" ${selected ? 'aria-current="true"' : ''}`, 'text-title')}
-    ${excerpt ? `<p class="result-excerpt">${highlight(excerpt, pattern)}</p>` : ''}
-    <span class="row-summary result-context" title="${e(context)}">${highlight(visibleContext, pattern)}</span>
+   <td>${b('<span>' + highlight(c.name, highlightPattern) + '</span>', 'ow-read', `id="knowledge-${e(c.id)}" data-id="${e(c.id)}" ${selected ? 'aria-current="true"' : ''}`, 'text-title')}
+    ${excerpt ? `<p class="result-excerpt">${highlight(excerpt, highlightPattern)}</p>` : ''}
+    <span class="row-summary result-context" title="${e(context)}">${highlight(visibleContext, highlightPattern)}</span>
     ${showUpdated ? `<span class="row-summary">${c.updatedAt ? '更新于 ' + e(date(c.updatedAt)) : '更新时间未记录'}</span>` : ''}</td>
    <td>${e(knowledgeTypeName(c, record(c.objectId)))}<span class="row-summary">${c.organizationHistory ? '历史记录' : c.usable ? '当前可用' : e(ctx.labels[c.effectiveState] || c.applicability?.label || '当前不可用')}</span></td>
    <td>${first ? b(e(sourceTitle), 'evidence', `data-source="${e(first.sourceId)}" data-snapshot="${e(first.snapshotId)}" data-block="${e(first.blockId || '')}" data-image="${e(first.imageId || '')}"`, 'inline-action content-link evidence-title') : `<span class="list-support muted">${c.provenance === 'human' ? '人工维护' : '暂无原文依据'}</span>`}${first || state.knowledgeSort === 'count' ? `<span class="row-summary">${evidence.length} 处引用</span>` : ''}</td>
@@ -414,6 +419,7 @@ export function createOntologyWorkspace(ctx) {
     const selected = state.id ? claims().find(c => c.id === state.id) : shown[0],
       index = filtered.findIndex(c => c.id === selected?.id);
     const pattern = knowledgeSearchPattern(state.filter);
+    const highlightPattern = pattern ? new RegExp(pattern.source, 'giu') : null;
     const showUpdated =
       state.knowledgeSort === 'updated' || (!pattern && state.knowledgeSort === 'auto');
     const openPreview = extra => b('展开阅读区', 'ow-preview-open', `id="preview-open" ${extra}`);
@@ -449,7 +455,7 @@ export function createOntologyWorkspace(ctx) {
     <table class="data-table knowledge-table" data-column-table="${e(columnKey('knowledge'))}" data-fixed-columns="0">
      <caption class="sr-only">知识列表</caption><colgroup><col><col class="kind"><col class="source-column"></colgroup>
      <thead><tr><th scope="col">知识 / 关联对象</th><th scope="col">类型 / 状态</th><th scope="col">依据 ${referencePending()}</th></tr></thead>
-     <tbody>${shown.map(c => knowledgeRow(c, open && c.id === selected?.id, pattern, showUpdated)).join('') || `<tr><td colspan="3">${empty(claims().length ? '没有符合条件的知识' : '尚未建立知识', claims().length ? b('清除筛选', 'ow-clear') : '选择资料提炼业务知识，也可以手工新增知识。')}</td></tr>`}</tbody>
+     <tbody>${shown.map(c => knowledgeRow(c, open && c.id === selected?.id, pattern, highlightPattern, showUpdated)).join('') || `<tr><td colspan="3">${empty(claims().length ? '没有符合条件的知识' : '尚未建立知识', claims().length ? b('清除筛选', 'ow-clear') : '选择资料提炼业务知识，也可以手工新增知识。')}</td></tr>`}</tbody>
     </table></div><footer class="list-footer">${pagination(filtered.length, '条知识')}</footer>
    </section>${open ? `<aside class="knowledge-preview content-panel" aria-label="知识阅读区"><div class="preview-toolbar"><span class="small muted">${index >= 0 ? `${index + 1} / ${filtered.length} 条` : '知识详情'}</span><div class="head-actions">${b('上一条', 'ow-read-step', `id="read-previous" data-index="${index - 1}" ${index <= 0 ? 'disabled' : ''}`)}${b('下一条', 'ow-read-step', `id="read-next" data-index="${index + 1}" ${index < 0 || index >= filtered.length - 1 ? 'disabled' : ''}`)}${b(icon('close'), 'ow-preview-close', 'id="preview-close" aria-label="收起阅读区"', 'icon-only')}</div></div><div class="preview-content" data-scroll-key="preview:${e(state.ontology)}:${e(selected?.id || '')}">${selected ? `${index < 0 ? '<p class="scope">这条知识不在当前筛选结果中，筛选条件已保留。</p>' : ''}${claimDetail(selected)}` : empty(state.id ? '该知识已不存在，或不在当前本体' : '选择一条知识开始阅读')}</div></aside>` : ''}</div>`;
   }

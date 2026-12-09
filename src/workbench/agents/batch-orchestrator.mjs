@@ -212,6 +212,10 @@ export class BatchOrchestrator {
     deferPendingGaps,
     updateOverview = false,
     triggerType,
+    automaticSync = false,
+    guardOversized = true,
+    maxAutoBlocks = 800,
+    maxAutoImages = 30,
   }) {
     const coordinator = this.repo.getAgent(stageAgent.prep);
     const coordinatorScope = coordinator.scope;
@@ -263,6 +267,10 @@ export class BatchOrchestrator {
       coordinator,
       collectionReady: !syncRunId,
       deferPendingGaps: deferPendingGaps ?? coordinator.rules.deferPendingGaps ?? true,
+      automaticSync: Boolean(automaticSync),
+      guardOversized: guardOversized !== false,
+      maxAutoBlocks: Number(maxAutoBlocks) > 0 ? Number(maxAutoBlocks) : 800,
+      maxAutoImages: Number(maxAutoImages) > 0 ? Number(maxAutoImages) : 30,
       updateOverview: Boolean(updateOverview),
       overviewRunId: null,
       task,
@@ -290,7 +298,7 @@ export class BatchOrchestrator {
       if (eligible.length || (!syncRunId && task.sourceIds.length)) {
         firstRun = this.queueRun(batch, eligible.length ? eligible : items, {
           skip: !eligible.length,
-          ...(eligible.length === 1 && syncRunId && eligible[0].versionBump === 'minor'
+          ...(eligible.length === 1 && syncRunId && this.canScheduleLightSync(batch, eligible[0])
             ? { stage: 'light' }
             : {}),
         });
@@ -298,6 +306,7 @@ export class BatchOrchestrator {
       const light = firstRun?.batchStage === 'light';
       batch = this.repo.updateBatch(id, {
         prepSummary: { decisions },
+        deferred: decisions.filter(d => d.route === 'deferred'),
         lanes: firstRun
           ? [
               {
@@ -313,6 +322,95 @@ export class BatchOrchestrator {
       });
     }
     return { batch, firstRun };
+  }
+
+  itemImageCount(batch, item) {
+    if (Number.isFinite(Number(item?.imageCount))) return Number(item.imageCount);
+    if (Array.isArray(item?.imageIds)) return item.imageIds.length;
+    const manifestVersion = batch?.task?.materialManifest?.versions?.find(
+      v => v.sourceId === item?.sourceId && (!item?.snapshotId || v.snapshotId === item.snapshotId)
+    );
+    if (Array.isArray(manifestVersion?.imageIds)) return manifestVersion.imageIds.length;
+    return 0;
+  }
+
+  itemWeight(batch, item) {
+    const base =
+      item?.blockCount != null
+        ? Number(item.blockCount)
+        : item?.messages != null
+          ? Number(item.messages)
+          : 40;
+    return Math.max(1, base + this.itemImageCount(batch, item) * 4);
+  }
+
+  canScheduleLightSync(batch, item) {
+    if (
+      !item ||
+      item.versionBump !== 'minor' ||
+      item.outcome === 'repaired' ||
+      item.kind === 'chat' ||
+      !item.snapshotId
+    )
+      return false;
+    const verifier = batch.lightVerifier;
+    if (
+      !verifier?.enabled ||
+      !verifier.rules?.autoRefreshMinorCitation ||
+      (verifier.scope?.sourceIds?.length &&
+        !verifier.scope.sourceIds.some(id => this.store.data.sameSource(id, item.sourceId)))
+    )
+      return false;
+    const previousSnapshotId = this.repo.sourceState(batch.ontologyId, item.sourceId)?.snapshot_id;
+    if (
+      !previousSnapshotId ||
+      (this.store.data.remote &&
+        (this.store.materialRelations.edge(batch.ontologyId, item.sourceId, previousSnapshotId)
+          ?.active === 0 ||
+          !this.store.data.permitsCitation({
+            sourceId: item.sourceId,
+            snapshotId: previousSnapshotId,
+          })))
+    )
+      return false;
+    let snapshot, previous;
+    try {
+      snapshot = this.store.readSnapshot(item.snapshotId);
+      previous = this.store.readSnapshot(previousSnapshotId);
+    } catch {
+      return false;
+    }
+    const allowed = batch.task?.materialManifest?.versions?.find(
+      version => version.sourceId === item.sourceId && version.snapshotId === item.snapshotId
+    );
+    const restrict = (value, id, ids) => ({
+      ...value,
+      blocks: (value.blocks || []).filter(
+        block =>
+          (!ids || ids.has(block.id)) &&
+          (!this.store.data.remote ||
+            this.store.data.permitsCitation({
+              sourceId: item.sourceId,
+              snapshotId: id,
+              blockId: block.id,
+            }))
+      ),
+    });
+    const next = restrict(snapshot, item.snapshotId, allowed && new Set(allowed.blockIds));
+    const prev = restrict(previous, previousSnapshotId);
+    const beforeAfter = buildBeforeAfterDiff(prev, next);
+    if (
+      canonical([prev.source?.scope, prev.source?.publishedAt, prev.source?.title]) !==
+      canonical([next.source?.scope, next.source?.publishedAt, next.source?.title])
+    )
+      beforeAfter.zeroContentChange = false;
+    const sensitivity = detectSensitiveMinorChanges([
+      ...beforeAfter.changed,
+      ...beforeAfter.deleted,
+      ...beforeAfter.added,
+    ]);
+    if (sensitivity.sensitive) return false;
+    return permitsLight({ beforeAfter, snapshot: next, previous: prev });
   }
 
   queueRun(batch, items, { stage, skip, revisionBases, fullRevisionIds } = {}) {
@@ -403,6 +501,16 @@ export class BatchOrchestrator {
     } else if (item.eligible === false) {
       route = 'skip';
       reason = item.reason || '资料当前不可用于提炼';
+    } else if (
+      batch.syncRunId &&
+      batch.automaticSync &&
+      batch.guardOversized !== false &&
+      !this.repo.sourceState(batch.ontologyId, item.sourceId) &&
+      (Number(item.blockCount || 0) > (batch.maxAutoBlocks || 800) ||
+        this.itemImageCount(batch, item) > (batch.maxAutoImages || 30))
+    ) {
+      route = 'deferred';
+      reason = '超长资料已暂缓自动提炼，请在工作台确认后分批发起';
     }
     return {
       sourceId: item.sourceId,
@@ -523,9 +631,26 @@ export class BatchOrchestrator {
           beforeAfter,
         },
       ]).map(({ id, name }) => ({ id, name }));
-      items.push({ ...item, key: recordKey(item), previousSnapshotId, affected, decision });
+      items.push({
+        ...item,
+        imageCount: this.itemImageCount(batch, item),
+        key: recordKey(item),
+        previousSnapshotId,
+        affected,
+        decision,
+      });
     }
     if (!items.length) return { decisions, lanes: [] };
+    if (
+      !batch.syncRunId &&
+      items.every(item => item.decision.route === 'extract' && this.itemWeight(batch, item) >= 70)
+    ) {
+      return {
+        decisions,
+        lanes: this.shard(items, new Map(), batch.concurrency),
+        summary: '大篇幅资料已按权重直接拆分并发车道',
+      };
+    }
     const guide = frozenGuide(this.store, batch.ontologyId);
     const metadata = items.map(item => ({
       key: item.key,
@@ -601,7 +726,15 @@ export class BatchOrchestrator {
 
   shard(items, choices, limit) {
     const bySource = Map.groupBy(items, item => this.store.data.resolveId(item.sourceId));
-    const weights = item => Math.max(1, Number(item.blockCount || item.messages || 40));
+    const weights = item => {
+      const base =
+        item.blockCount != null
+          ? Number(item.blockCount)
+          : item.messages != null
+            ? Number(item.messages)
+            : 40;
+      return Math.max(1, base + Number(item.imageCount || 0) * 4);
+    };
     const byTopic = new Map();
     const units = [];
     for (const sameSource of bySource.values()) {
@@ -1070,12 +1203,25 @@ export class BatchOrchestrator {
         batch = this.repo.updateBatch(id, {
           lanes: prep.lanes,
           prepSummary: { summary: prep.summary, decisions: prep.decisions },
+          deferred: (prep.decisions || []).filter(d => d.route === 'deferred'),
           concurrency: Math.max(1, prep.lanes.length),
         });
       }
       const lanes = batch.lanes || [];
       const lightRunIds = [...batch.lightRunIds],
         laneRunIds = [...batch.laneRunIds];
+      const blockedSourcesForLane = lane => {
+        const escalated = new Set(lane.escalatedRunIds || []);
+        const blocked = new Set();
+        for (const rid of lane.runIds || []) {
+          if (escalated.has(rid)) continue;
+          const priorRun = this.repo.getRun(rid);
+          if (['waiting', 'failed', 'interrupted', 'stopped'].includes(priorRun.status)) {
+            for (const sid of priorRun.sourceIds || []) blocked.add(this.store.data.resolveId(sid));
+          }
+        }
+        return blocked;
+      };
       for (const lane of lanes) {
         const previous = lane.currentRunId && this.repo.getRun(lane.currentRunId);
         if (lane.stopped || running.has(previous?.status)) continue;
@@ -1087,8 +1233,15 @@ export class BatchOrchestrator {
           (lane.escalatedRunIds ??= []).push(previous.id);
           lane.jobs.unshift({ items: lane.activeItems, route: 'extract' });
         }
-        const job = lane.jobs.shift();
-        if (!job) continue;
+        const blockedSources = blockedSourcesForLane(lane);
+        const jobIndex = lane.jobs.findIndex(
+          candidate =>
+            !candidate.items.some(item =>
+              blockedSources.has(this.store.data.resolveId(item.sourceId))
+            )
+        );
+        if (jobIndex < 0) continue;
+        const [job] = lane.jobs.splice(jobIndex, 1);
         const next = this.queueRun(batch, job.items, {
           stage: job.route === 'light' ? 'light' : undefined,
           revisionBases: Object.fromEntries(
@@ -1110,15 +1263,38 @@ export class BatchOrchestrator {
         (next.batchStage === 'light' ? lightRunIds : laneRunIds).push(next.id);
       }
       batch = this.repo.updateBatch(id, { status: 'running', lanes, lightRunIds, laneRunIds });
+      const laneHasRunnableWork = lane => {
+        if (lane.stopped) return false;
+        if (lane.currentRunId && running.has(this.repo.getRun(lane.currentRunId).status))
+          return true;
+        if (!lane.jobs?.length) return false;
+        const blocked = blockedSourcesForLane(lane);
+        return lane.jobs.some(
+          candidate =>
+            !candidate.items.some(item => blocked.has(this.store.data.resolveId(item.sourceId)))
+        );
+      };
+      if (lanes.some(laneHasRunnableWork)) return;
       if (
-        lanes.some(
-          lane =>
-            !lane.stopped &&
-            (lane.jobs.length ||
-              (lane.currentRunId && running.has(this.repo.getRun(lane.currentRunId).status)))
-        )
-      )
+        batch.coordinatorEnabled &&
+        batch.needsRewrap &&
+        batch.wrapRunId &&
+        batch.wrapStatus !== 'cancelled' &&
+        lanes.some(lane => !lane.stopped)
+      ) {
+        const existingWrap = this.repo.getRun(batch.wrapRunId);
+        if (!running.has(existingWrap.status)) {
+          this.repo.updateRun(existingWrap.id, {
+            status: 'queued',
+            phase: '等待重新汇总',
+            error: null,
+            attempt: (existingWrap.attempt || 1) + 1,
+            queuedAt: new Date().toISOString(),
+          });
+        }
+        this.repo.updateBatch(id, { needsRewrap: false, rewrapped: true });
         return;
+      }
       if (
         batch.coordinatorEnabled &&
         !batch.wrapRunId &&
@@ -1131,16 +1307,23 @@ export class BatchOrchestrator {
       }
       const wrap = batch.wrapRunId && this.repo.getRun(batch.wrapRunId);
       if (running.has(wrap?.status)) return;
-      const outcomes = lanes.flatMap(lane =>
-        lane.currentRunId ? [this.repo.getRun(lane.currentRunId).status] : []
-      );
+      const outcomes = lanes.flatMap(lane => {
+        const escalated = new Set(lane.escalatedRunIds || []);
+        const ids = lane.runIds?.length
+          ? lane.runIds.filter(rid => !escalated.has(rid))
+          : lane.currentRunId
+            ? [lane.currentRunId]
+            : [];
+        return ids.map(rid => this.repo.getRun(rid).status);
+      });
+      const hasHeldJobs = lanes.some(lane => (lane.jobs?.length || 0) > 0);
       const status =
-        outcomes.length && outcomes.every(value => value === 'stopped')
+        !hasHeldJobs && outcomes.length && outcomes.every(value => value === 'stopped')
           ? 'stopped'
           : wrap?.status === 'failed' ||
-              (outcomes.length && outcomes.every(value => value === 'failed'))
+              (!hasHeldJobs && outcomes.length && outcomes.every(value => value === 'failed'))
             ? 'failed'
-            : outcomes.some(value => value !== 'completed')
+            : hasHeldJobs || outcomes.some(value => value !== 'completed')
               ? 'partial'
               : 'completed';
       finalized = this.finishBatch(id, {
@@ -1162,9 +1345,10 @@ export class BatchOrchestrator {
     if (!this.active(batch.ontologyId).length && this.validEpoch(batch)) {
       try {
         this.publish(batch.ontologyId);
-        if (batch.updateOverview && !batch.overviewRunId) {
+        if (batch.updateOverview && (!batch.overviewRunId || batch.rewrapped)) {
           const overviewRunId = this.triggerOverview(batch.ontologyId, batch.id);
-          if (overviewRunId) this.repo.updateBatch(batch.id, { overviewRunId });
+          if (overviewRunId) this.repo.updateBatch(batch.id, { overviewRunId, rewrapped: false });
+          else if (batch.rewrapped) this.repo.updateBatch(batch.id, { rewrapped: false });
         }
       } catch (error) {
         this.repo.updateBatch(batch.id, {
@@ -1181,12 +1365,62 @@ export class BatchOrchestrator {
     if (!lane) return;
     lane.stopped = true;
     lane.jobs = [];
-    this.repo.updateBatch(batchId, { lanes: batch.lanes, wrapStatus: 'cancelled' });
+    const allStopped = batch.lanes.every(item => item.stopped);
+    this.repo.updateBatch(batchId, {
+      lanes: batch.lanes,
+      ...(allStopped ? { wrapStatus: 'cancelled' } : {}),
+    });
   }
 
-  async controlBatch(id, { action, runId }) {
+  async controlBatch(id, { action, runId, instruction }) {
     const batch = this.repo.getBatch(id);
-    if (!['stop', 'stop_lane'].includes(action)) throw new AppError('本体整理批次操作无效');
+    if (!['stop', 'stop_lane', 'continue_run', 'retry_run', 'review_partial'].includes(action))
+      throw new AppError('本体整理批次操作无效');
+    if (['continue_run', 'retry_run', 'review_partial'].includes(action)) {
+      if (!this.validEpoch(batch)) throw new AppError('本体已重置，旧批次不能继续执行', 409);
+      const lane = batch.lanes?.find(item => item.runIds?.includes(runId));
+      if (!lane && !this.runIds(batch).includes(runId))
+        throw new AppError('此任务不属于当前批次', 404);
+      const targetRun = this.repo.getRun(runId);
+      if (lane?.stopped) lane.stopped = false;
+      const shouldReactivate = !running.has(batch.status);
+      if (shouldReactivate || lane) {
+        this.repo.updateBatch(id, {
+          ...(shouldReactivate
+            ? {
+                status: 'running',
+                finishedAt: null,
+                wrapStatus: null,
+                ...(batch.wrapRunId ? { needsRewrap: true } : {}),
+              }
+            : {}),
+          ...(batch.lanes ? { lanes: batch.lanes } : {}),
+        });
+      }
+      if (action === 'review_partial') {
+        await this.agent.control(runId, { action: 'review-partial' });
+      } else if (action === 'retry_run') {
+        if (targetRun.repairRound || targetRun.reviewCheckpoint || targetRun.repairErrors?.length) {
+          await this.agent.control(runId, {
+            action: 'retry-blocked',
+            ...(instruction ? { instruction } : {}),
+          });
+        } else {
+          if (targetRun.error) this.repo.updateRun(runId, { error: null });
+          await this.agent.control(runId, {
+            action: 'continue',
+            ...(instruction ? { instruction } : {}),
+          });
+        }
+      } else {
+        await this.agent.control(runId, {
+          action: 'continue',
+          ...(instruction ? { instruction } : {}),
+        });
+      }
+      queueMicrotask(() => this.agent.pump());
+      return this.repo.getBatch(id);
+    }
     if (!running.has(batch.status)) return batch;
     const lane = batch.lanes?.find(item => item.runIds.includes(runId));
     if (action === 'stop_lane' && !lane) throw new AppError('此并发任务不属于当前批次', 404);
@@ -1243,7 +1477,13 @@ export class BatchOrchestrator {
     deferPendingGaps,
     updateOverview = false,
     automatic = false,
+    runType,
+    guardOversized,
+    maxAutoBlocks,
+    maxAutoImages,
   }) {
+    ontologyId = typeof ontologyId === 'string' ? ontologyId.trim() : '';
+    if (!ontologyId) throw new AppError('未配置目标本体', 400);
     const prior = this.repo.findBatchBySyncRun(syncRunId);
     mode = concurrencyMode(mode);
     if (prior && (automatic || running.has(prior.status))) {
@@ -1296,6 +1536,9 @@ export class BatchOrchestrator {
       taskType: 'extract',
       instruction: '核对本次验收通过的资料变化，保留依据、适用范围和待确认事项。',
     };
+    const automaticSync = Boolean(
+      automatic && (runType === 'daily' || !runType || guardOversized === true)
+    );
     const { batch } = this.transaction(() =>
       this.queueBatch({
         task,
@@ -1307,6 +1550,10 @@ export class BatchOrchestrator {
         deferPendingGaps,
         updateOverview: Boolean(updateOverview),
         triggerType: 'followup',
+        automaticSync,
+        guardOversized,
+        maxAutoBlocks,
+        maxAutoImages,
       })
     );
     await this.markTriggered(batch);
@@ -1433,20 +1680,53 @@ export class BatchOrchestrator {
       try {
         await this.lockHandoff(event.syncRunId, async () => {
           const task = await this.collectionTask(event.syncRunId);
-          if (task.step2.enabled && task.step2.status === 'pending')
+          if (task.step2?.enabled && task.step2.status === 'pending') {
+            const targetOntologyId = String(
+              task.step2.ontologyId ?? event.step2?.ontologyId ?? ''
+            ).trim();
+            if (!targetOntologyId) throw new AppError('未配置目标本体', 400);
+            if (
+              !this.store.snapshot.records.some(
+                r => r.id === targetOntologyId && r.kind === 'ontology'
+              )
+            )
+              throw new AppError('本体不存在', 404);
             await this.followUp({
               ...event.step2,
               ...task.step2,
+              ontologyId: targetOntologyId,
               syncRunId: event.syncRunId,
-              title: event.title,
+              title: event.title || task.reason,
               items: task.step1Items || event.items,
+              runType: task.runType || event.runType,
               automatic: true,
             });
+          }
         });
         delete pending[event.syncRunId];
       } catch (error) {
-        if (error.status === 404 && error.message === '运行记录不存在')
+        const message = String(error?.message || '');
+        if (error?.status === 404 && /采集任务不存在|运行记录不存在/.test(message)) {
           delete pending[event.syncRunId];
+        } else if (
+          [400, 404].includes(error?.status) &&
+          /本体不存在|未配置目标本体|批次编号、本体/.test(message)
+        ) {
+          await this.sources.client
+            .request(handoffPath, {
+              syncRunId: event.syncRunId,
+              action: 'sync_state',
+              batchId: 'handoff-rejected-' + event.syncRunId,
+              status: 'stopped',
+              error: safeTaskText(message).slice(0, 300),
+            })
+            .catch(() =>
+              this.sources.client
+                .request(handoffPath, { syncRunId: event.syncRunId, action: 'cancel' })
+                .catch(() => {})
+            );
+          delete pending[event.syncRunId];
+        }
         // A connection or configuration failure on one handoff must not delay the others.
       }
       this.repo.metadata(pendingKey, JSON.stringify(pending));
@@ -1461,7 +1741,12 @@ export class BatchOrchestrator {
         '/v1/collection-tasks?' + new URLSearchParams({ offset, limit: 100 })
       );
       for (const task of page.items) {
-        if (!task.step2?.enabled || !task.step2.ontologyId) continue;
+        if (
+          !task.step2?.enabled ||
+          !task.step2.ontologyId ||
+          ['cancelled', 'stopped'].includes(task.step2.status)
+        )
+          continue;
         const id = task.step2.ontologyId;
         if (!result.has(id)) result.set(id, { records: new Set(), inFlight: new Set() });
         const coverage = result.get(id);

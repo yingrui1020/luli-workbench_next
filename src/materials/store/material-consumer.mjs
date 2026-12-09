@@ -5,6 +5,44 @@ import { selectedChatAssets } from '../../shared/chat-assets.mjs';
 import { recordsFor, selectRecords } from '../catalog/select-material-records.mjs';
 import { savedBlocks, recordId } from '../../shared/material-record.mjs';
 
+function consumerBlockIds(source, snapshot, blockIds) {
+  if (source.kind === 'chat') return blockIds;
+  const blocks = snapshot.blocks || [];
+  const tablesWithRows = new Set(
+    blocks
+      .filter(b => ['row', 'sheet-row', 'table-row'].includes(b.type) && b.table)
+      .map(b => b.table)
+  );
+  const byId = new Map(blocks.map(b => [b.id, b]));
+  return blockIds.filter(id => {
+    const block = byId.get(id);
+    if (!block) return true;
+    if (!block.table || !tablesWithRows.has(block.table)) return true;
+    if (
+      ['row', 'sheet-row', 'table-row', 'image', 'img', 'image-ocr', 'file', 'attachment'].includes(
+        block.type
+      )
+    )
+      return true;
+    return !(block.inTableCell || block.cellId);
+  });
+}
+
+function isDecorativeImage(item) {
+  if (item.decorative === true || item.messageType === 'sticker') return true;
+  if (
+    Number.isFinite(item.width) &&
+    Number.isFinite(item.height) &&
+    item.width > 0 &&
+    item.height > 0 &&
+    item.width < 72 &&
+    item.height < 72 &&
+    !item.ocr?.lines?.length
+  )
+    return true;
+  return false;
+}
+
 /** Freeze accepted original versions for independent consumers, without resetting acquisition. */
 export class MaterialConsumer {
   constructor(store, { registry, catalog, people, orgDirectory }) {
@@ -150,13 +188,20 @@ export class MaterialConsumer {
             scopedChatRecords.push({ sourceId: source.id, snapshotId: record.snapshotId, range });
             continue;
           }
-          const blocks = savedBlocks(
+          const readable = this.registry.readableSnapshot(
             source,
-            this.registry.readableSnapshot(source, this.store.readSnapshot(record.snapshotId)),
-            range,
-            this.registry.referenceScope()
+            this.store.readSnapshot(record.snapshotId)
           );
-          if (!blocks.length) throw new AppError('这条记录在所选范围内没有可提炼的原文');
+          const blocks = savedBlocks(source, readable, range, this.registry.referenceScope());
+          if (
+            !blocks.length &&
+            !(
+              source.kind === 'meeting' &&
+              typeof readable.derived?.noteMarkdown === 'string' &&
+              readable.derived.noteMarkdown.trim()
+            )
+          )
+            throw new AppError('这条记录在所选范围内没有可提炼的原文');
           versions.push(
             this.version(
               source,
@@ -297,14 +342,15 @@ export class MaterialConsumer {
         source.kind === 'chat'
           ? selectedChatAssets(snapshot, blockIds)
           : { media: snapshot.media || [], unknownMediaScope: 0 };
+    const filteredBlockIds = consumerBlockIds(source, snapshot, blockIds);
     return {
       sourceId: source.id,
       snapshotId,
       kind: source.kind,
       title: source.title,
-      blockIds,
+      blockIds: filteredBlockIds,
       imageIds: media
-        .filter(item => item.asset && /^image\//.test(item.mime || ''))
+        .filter(item => item.asset && /^image\//.test(item.mime || '') && !isDecorativeImage(item))
         .map(item => item.id),
       ...(source.kind === 'meeting'
         ? { speakerBindings: this.people.bindings(source.id, snapshotId) }

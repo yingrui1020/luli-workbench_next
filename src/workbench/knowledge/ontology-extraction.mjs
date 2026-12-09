@@ -1,7 +1,10 @@
 import { AppError, canonical, sha } from '../../shared/storage-utils.mjs';
 import { MATERIAL_KINDS } from '../../shared/material-kinds.mjs';
+import { buildChatIncrementalSlice } from '../../materials/store/source-diff.mjs';
 
 export { MATERIAL_KINDS };
+const emptySet = new Set();
+const imageAssetPattern = /^[a-f0-9]{64}\.(?:png|jpe?g|webp|gif)$/i;
 const token = versions =>
   sha(
     canonical(
@@ -34,6 +37,144 @@ export class OntologyExtraction {
     this.sources = sources;
     this.agent = agent;
   }
+  listMaterials(options = {}) {
+    return this.catalog(options);
+  }
+  #materialStatusResolver(ontologyId) {
+    const ontology = this.store.snapshot.records.find(
+      r => r.id === ontologyId && r.kind === 'ontology'
+    );
+    const epoch = ontology?.epoch || 0;
+    const resolveSourceId = id => this.store.data?.resolveId?.(id) || id;
+    const claimCountBySource = new Map();
+    const citedSnapshotsBySource = new Map();
+    for (const record of this.store.snapshot.records) {
+      if (
+        record.kind !== 'claim' ||
+        record.ontologyId !== ontologyId ||
+        record.state === 'withdrawn'
+      )
+        continue;
+      const seenSources = new Set();
+      for (const e of record.evidence || []) {
+        if (!e?.sourceId) continue;
+        const sid = resolveSourceId(e.sourceId);
+        seenSources.add(sid);
+        if (e.snapshotId) {
+          if (!citedSnapshotsBySource.has(sid)) citedSnapshotsBySource.set(sid, new Set());
+          citedSnapshotsBySource.get(sid).add(e.snapshotId);
+        }
+      }
+      for (const sid of seenSources) {
+        claimCountBySource.set(sid, (claimCountBySource.get(sid) || 0) + 1);
+      }
+    }
+    const pausedByTarget = new Map();
+    if (this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='agent_runs'").get()) {
+      const waitingRows = this.store.db
+        .prepare(
+          "SELECT id, payload FROM agent_runs WHERE ontology=? AND status='waiting' ORDER BY updated_at DESC, rowid DESC"
+        )
+        .all(ontologyId);
+      for (const row of waitingRows) {
+        const run = JSON.parse(row.payload);
+        if (
+          run.legacy ||
+          run.archivedAt ||
+          run.revokedMaterial ||
+          (run.epoch || 0) !== epoch ||
+          run.taskType === 'overview'
+        )
+          continue;
+        const entries = [
+          ...(run.materialSelection || []).map(item => [item.sourceId, item.snapshotId || '*']),
+          ...(run.sourceVersions || []).map(v => [v.id || v.sourceId, v.snapshotId || '*']),
+        ];
+        if (!entries.length) {
+          for (const sid of run.sourceIds || []) entries.push([sid, '*']);
+        }
+        for (const [rawSid, snapId] of entries) {
+          if (!rawSid) continue;
+          const key = resolveSourceId(rawSid) + '~' + (snapId || '*');
+          if (!pausedByTarget.has(key)) pausedByTarget.set(key, row.id);
+        }
+      }
+    }
+    const resolveImageCount = (sourceId, snapshotId, explicitCount) => {
+      if (Number.isSafeInteger(explicitCount) && explicitCount >= 0) return explicitCount;
+      if (this.store.data?.remote && snapshotId) {
+        const version = this.store.data
+          .selectedVersions(sourceId)
+          .find(v => v.snapshotId === snapshotId);
+        if (Array.isArray(version?.imageIds)) return version.imageIds.length;
+      }
+      if (snapshotId) {
+        try {
+          const snap = this.store.readSnapshot(snapshotId);
+          return (snap?.media || []).filter(m => imageAssetPattern.test(m?.asset || '')).length;
+        } catch {}
+      }
+      return 0;
+    };
+    return ({ sourceId, snapshotId, kind, blockCount, imageCount, range }) => {
+      const sid = resolveSourceId(sourceId);
+      const publishedClaimCount = claimCountBySource.get(sid) || 0;
+      const citedSnapshots = citedSnapshotsBySource.get(sid) || emptySet;
+      const sourceState = this.agent?.repo?.sourceState?.(ontologyId, sourceId) || null;
+      const watermark =
+        kind === 'chat' ? this.agent?.repo?.getWatermark?.(ontologyId, sourceId) || null : null;
+      const lastExtractedSnapshotId =
+        sourceState?.snapshot_id || watermark?.snapshotId || ([...citedSnapshots][0] ?? null);
+      let extractionStatus = 'unextracted';
+      if (sourceState?.snapshot_id || watermark?.snapshotId || citedSnapshots.size > 0) {
+        if (!snapshotId) {
+          extractionStatus = 'updated';
+        } else if (kind === 'chat') {
+          if (sourceState?.snapshot_id === snapshotId) {
+            extractionStatus = 'extracted';
+          } else if (watermark?.snapshotId) {
+            let resolved = null;
+            try {
+              const snap = this.store.readSnapshot(snapshotId);
+              resolved =
+                buildChatIncrementalSlice(snap, watermark).newBlockIds.length === 0
+                  ? 'extracted'
+                  : 'updated';
+            } catch {}
+            if (!resolved) {
+              if (
+                watermark.lastMessageAt &&
+                range?.to &&
+                Date.parse(range.to) > Date.parse(watermark.lastMessageAt)
+              )
+                resolved = 'updated';
+              else resolved = watermark.snapshotId === snapshotId ? 'extracted' : 'updated';
+            }
+            extractionStatus = resolved;
+          } else {
+            extractionStatus = citedSnapshots.has(snapshotId) ? 'extracted' : 'updated';
+          }
+        } else {
+          extractionStatus =
+            sourceState?.snapshot_id === snapshotId || citedSnapshots.has(snapshotId)
+              ? 'extracted'
+              : 'updated';
+        }
+      }
+      const pausedRunId =
+        (snapshotId && pausedByTarget.get(sid + '~' + snapshotId)) ||
+        pausedByTarget.get(sid + '~*') ||
+        null;
+      return {
+        blockCount: Number.isSafeInteger(blockCount) ? blockCount : Number(blockCount) || 0,
+        imageCount: resolveImageCount(sourceId, snapshotId, imageCount),
+        extractionStatus,
+        lastExtractedSnapshotId,
+        publishedClaimCount,
+        pausedRunId,
+      };
+    };
+  }
   async recordCatalog({ ontologyId, kind = 'all', q = '', offset = 0, limit = 20, ids }) {
     const keys = typeof ids === 'string' ? ids.split(',') : ids;
     const page = await this.sources.client.request('/v1/library/selection', {
@@ -44,6 +185,7 @@ export class OntologyExtraction {
       ids: keys,
     });
     const definition = this.agent.repo.definition();
+    const resolveStatus = this.#materialStatusResolver(ontologyId);
     const items = page.items.map(m => {
       let reason =
         m.usage !== 'active'
@@ -55,6 +197,14 @@ export class OntologyExtraction {
       if (definition.scope.sourceIds.length && !definition.scope.sourceIds.includes(m.id))
         reason = '资料不在 Agent 工作范围内';
       const date = m.capturedAt && new Date(m.capturedAt);
+      const statusMeta = resolveStatus({
+        sourceId: m.id,
+        snapshotId: m.snapshotId,
+        kind: m.kind,
+        blockCount: m.blockCount,
+        imageCount: m.imageCount,
+        range: m.messageRange,
+      });
       return {
         id: m.recordId,
         sourceId: m.id,
@@ -75,7 +225,7 @@ export class OntologyExtraction {
         pendingCount: m.pendingCount ?? 0,
         pendingItems: m.pendingItems ?? [],
         zeroContentChange: m.zeroContentChange === true,
-        blockCount: m.blockCount,
+        ...statusMeta,
         capturedAt: m.capturedAt,
         versions: [m.snapshotId],
         range: m.messageRange,
@@ -127,6 +277,7 @@ export class OntologyExtraction {
         usage: item.usage.effective,
       }));
     } else candidates = mirror.sources();
+    const resolveStatus = this.#materialStatusResolver(ontologyId);
     const items = candidates
       .map(source => {
         const versions = mirror.remote
@@ -151,8 +302,28 @@ export class OntologyExtraction {
         const selected =
           this.store.hasSource(ontologyId, source.id) &&
           !this.store.getSource(source.id, ontologyId)?.archiveOnly;
+        const headSnapshotId = source.snapshotId || versions[0]?.snapshotId || null;
+        const itemRange = source.messageRange || source.policyRange || versions[0]?.range || null;
+        const totalBlocks =
+          source.blockCount ??
+          (versions.length ? versions.reduce((sum, v) => sum + v.blockIds.length, 0) : 0);
+        const totalImages =
+          source.imageCount ??
+          (versions.length && versions.every(v => Array.isArray(v.imageIds))
+            ? versions.reduce((sum, v) => sum + v.imageIds.length, 0)
+            : undefined);
+        const statusMeta = resolveStatus({
+          sourceId: source.id,
+          snapshotId: headSnapshotId,
+          kind: source.kind,
+          blockCount: totalBlocks,
+          imageCount: totalImages,
+          range: itemRange,
+        });
         return {
           id: source.id,
+          sourceId: source.id,
+          snapshotId: headSnapshotId,
           title: source.title,
           kind: source.kind,
           url: source.url,
@@ -160,6 +331,7 @@ export class OntologyExtraction {
           eligible: !reason,
           reason,
           versionToken: versions.length ? token(versions) : null,
+          ...statusMeta,
           versions: versions.map(v => ({
             snapshotId: v.snapshotId,
             capturedAt: v.capturedAt,
@@ -169,7 +341,7 @@ export class OntologyExtraction {
           summary: source.summary || '',
           revisedAt: source.revisedAt || null,
           fetchedAt: source.fetchedAt || source.capturedAt || null,
-          range: source.messageRange || source.policyRange || versions[0]?.range || null,
+          range: itemRange,
           messages: source.messages ?? null,
           gaps: source.gaps || [],
           meeting:

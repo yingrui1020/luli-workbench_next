@@ -463,6 +463,7 @@ export function incompatibleCandidateIds(db, ontologyId) {
   const peers =
     db.prepare(`SELECT p.payload FROM proposals p JOIN agent_runs r ON r.id=json_extract(p.payload,'$.runId')
     WHERE p.ontology=? AND p.state='pending' AND coalesce(json_extract(p.payload,'$.type'),'')<>'conflict'
+    AND r.status NOT IN ('stopped','failed')
     AND coalesce(json_extract(r.payload,'$.revokedMaterial'),0)=0 AND coalesce(json_extract(r.payload,'$.archivedAt'),'')=''
     AND coalesce(json_extract(r.payload,'$.legacy'),0)=0 ORDER BY p.rowid`);
   for (const row of peers.iterate(ontologyId)) {
@@ -494,7 +495,15 @@ export function reviewWork(db, proposals, peerConflicts, { completeQueue = false
       if (!proposal.runId || proposal.type === 'conflict') continue;
       if (!byRun.has(proposal.runId)) byRun.set(proposal.runId, reviewRun(db, proposal.runId));
       const run = byRun.get(proposal.runId);
-      if (!run || run.revoked || run.archived || run.legacy) continue;
+      if (
+        !run ||
+        run.revoked ||
+        run.archived ||
+        run.legacy ||
+        run.status === 'stopped' ||
+        run.status === 'failed'
+      )
+        continue;
       for (const record of proposal.records) {
         if (conflicts.has(record.id)) continue;
         const merged = mergeReviewedRecord(versions.get(record.id), record);

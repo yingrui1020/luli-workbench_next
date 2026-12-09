@@ -100,6 +100,64 @@ function documentParts(markdown) {
   parts.push(markdown.slice(start));
   return parts;
 }
+function aggregateRosterUsage(stages) {
+  const entries = Object.entries(stages).filter(([, u]) => u && typeof u === 'object');
+  if (!entries.length) return null;
+  const keys = [
+    'inputTokens',
+    'cachedInputTokens',
+    'outputTokens',
+    'reasoningOutputTokens',
+    'totalTokens',
+  ];
+  const totals = Object.fromEntries(keys.map(k => [k, 0]));
+  let hasCounts = false;
+  for (const [, u] of entries) {
+    for (const k of keys) {
+      if (Number.isSafeInteger(u[k]) && u[k] >= 0) {
+        totals[k] += u[k];
+        hasCounts = true;
+      }
+    }
+  }
+  if (hasCounts && !totals.totalTokens && (totals.inputTokens || totals.outputTokens)) {
+    totals.totalTokens = totals.inputTokens + totals.outputTokens;
+  }
+  return {
+    ...(hasCounts ? totals : {}),
+    stages: Object.fromEntries(entries),
+  };
+}
+function requiredOriginalPages(originals, changes, citedRefs = null) {
+  const localized =
+    Array.isArray(changes?.refs) &&
+    changes.refs.length > 0 &&
+    changes.refs.length <= 12 &&
+    originals.length > 3;
+  if (!localized) return new Set(originals.map((_, i) => i));
+  const changedRefs = new Set(changes.refs);
+  const changedBlocks = new Set(changes.refs.map(ref => String(ref).split('/')[0]).filter(Boolean));
+  const required = new Set([0]);
+  const firstPageBySheet = new Map();
+  const changedSheets = new Set();
+  for (let i = 0; i < originals.length; i++) {
+    for (const row of originals[i]) {
+      if (row.sheet && !firstPageBySheet.has(row.sheet)) firstPageBySheet.set(row.sheet, i);
+      if (
+        changedRefs.has(row.ref) ||
+        (row.blockId && changedBlocks.has(row.blockId)) ||
+        citedRefs?.has(row.ref)
+      ) {
+        required.add(i);
+        if (row.sheet) changedSheets.add(row.sheet);
+      }
+    }
+  }
+  for (const sheet of changedSheets) {
+    if (firstPageBySheet.has(sheet)) required.add(firstPageBySheet.get(sheet));
+  }
+  return required;
+}
 export class OrganizationRosterAgent {
   constructor(client, { defaults, run = organizeWithCodex, workspace }) {
     Object.assign(this, { client, defaults, run, workspace });
@@ -240,7 +298,7 @@ export class OrganizationRosterAgent {
       }
       throw new AppError('请用有效的工具并填写回答');
     };
-    await this.run({
+    const outcome = await this.run({
       tools: [listOrganizations, readOrganization, pendingReviews, sendAnswer],
       call,
       config: this.defaults().execute,
@@ -250,7 +308,8 @@ export class OrganizationRosterAgent {
       prompt,
     });
     if (!answer) throw new AppError('Agent 未返回回答，请重试', 502);
-    return { answer };
+    const usage = (typeof outcome === 'object' && outcome?.usage) || null;
+    return usage ? { answer, usage } : { answer };
   }
   async start({ bookId, retry = true }) {
     if (this.closed) throw new AppError('服务正在重启', 503);
@@ -285,12 +344,17 @@ export class OrganizationRosterAgent {
     const timeout = setTimeout(() => controller.abort(), 30 * 60000);
     timeout.unref();
     let model;
-    const models = {};
+    const models = {},
+      usages = {};
     try {
       for (const mode of ['extract', 'review']) {
         if (controller.signal.aborted) throw new AppError('执行中断，可重试', 409);
         const reviewing = mode === 'review';
         const submitted = pages(proposed.map((v, index) => ({ ...v, index })));
+        const citedRefs = reviewing
+          ? new Set(proposed.flatMap(item => (item.evidence || []).map(e => e.ref)))
+          : null;
+        const requiredPages = requiredOriginalPages(originals, data.changes, citedRefs);
         const readPages = new Set(),
           readDrafts = new Set();
         let ended = false,
@@ -338,7 +402,7 @@ export class OrganizationRosterAgent {
           }
           if (name === 'finish_roster') {
             if (
-              readPages.size !== originals.length ||
+              [...requiredPages].some(p => !readPages.has(p)) ||
               (reviewing &&
                 (readDrafts.size !== submitted.length || verdicts.size !== proposed.length))
             )
@@ -351,11 +415,17 @@ export class OrganizationRosterAgent {
           throw new AppError('工具不属于当前阶段', 403);
         };
         const changeNote = data.changes
-          ? '本次跟进新版，原文标有 changed 的格子发生变化，仅提交受影响的分工，旧格消失或留空时保留原名单。'
+          ? '本次跟进新版，原文标有 changed 的格子发生变化，仅提交受影响的分工，旧格消失或留空时保留原名单。' +
+            (requiredPages.size < originals.length
+              ? '本次仅局部小幅变动，必读分页为 ' +
+                [...requiredPages].sort((a, b) => a - b).join('、') +
+                '（表头起始页与变动所在页），无需盲翻其余未变动页。'
+              : '')
           : '';
+        let outcome;
         for (let attempt = 0; ; attempt++) {
           try {
-            model = await this.run({
+            outcome = await this.run({
               tools: [original, currentRoster, ...(reviewing ? [drafts, review] : [save]), finish],
               call,
               config: reviewing ? config.review : config.execute,
@@ -386,10 +456,15 @@ export class OrganizationRosterAgent {
             await delay(1000 * (attempt + 1), undefined, { signal: controller.signal });
           }
         }
+        const stageConfig = reviewing ? config.review : config.execute;
+        model =
+          (typeof outcome === 'string' ? outcome : outcome?.model) || stageConfig?.model || null;
         models[mode] = model;
+        if (typeof outcome === 'object' && outcome?.usage) usages[mode] = outcome.usage;
         if (!ended) throw new AppError('Agent 未完整提交结果，可重试', 502);
       }
-      return await this.client.request('/v1/org/finish', {
+      const usage = aggregateRosterUsage(usages);
+      const finished = await this.client.request('/v1/org/finish', {
         id: job.id,
         attempt: job.attempt,
         items: proposed,
@@ -397,7 +472,11 @@ export class OrganizationRosterAgent {
         notes: notes.filter(Boolean).join('\n'),
         model,
         models,
+        ...(usage ? { usage } : {}),
       });
+      return usage && finished && typeof finished === 'object' && !finished.usage
+        ? { ...finished, usage }
+        : finished;
     } catch (error) {
       await this.client
         .request('/v1/org/finish', {
@@ -412,11 +491,31 @@ export class OrganizationRosterAgent {
     }
   }
   async follow() {
-    const { bookIds } = await this.client.request('/v1/org/follow');
-    for (const bookId of bookIds) {
-      if (this.closed) break;
-      await this.start({ bookId, retry: false });
-    }
+    const { bookIds = [] } = await this.client.request('/v1/org/follow');
+    const queue = [...new Set(bookIds)];
+    if (!queue.length || this.closed) return;
+    const limit = 2;
+    let cursor = 0;
+    const worker = async () => {
+      while (!this.closed && cursor < queue.length) {
+        const bookId = queue[cursor++];
+        while (!this.closed && !this.running.has(bookId) && this.running.size >= limit) {
+          const active = [...this.running.values()]
+            .map(t => (t.done || t.ready)?.catch(() => {}))
+            .filter(Boolean);
+          if (!active.length) break;
+          await Promise.race(active);
+        }
+        if (this.closed) break;
+        try {
+          await this.start({ bookId, retry: false });
+          await this.running.get(bookId)?.done;
+        } catch (error) {
+          if (error?.status && ![403, 409, 422, 502, 503].includes(error.status)) throw error;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, () => worker()));
   }
   async beforeKnowledge(input) {
     const { bookIds } = await this.client.request('/v1/org/follow', input);

@@ -7,19 +7,37 @@ import * as z from 'zod/v4';
 const port = Number(process.env.LULI_WORKBENCH_PORT || 55815);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('工作台端口无效');
 const base = `http://127.0.0.1:${port}`;
-async function request(path, body) {
-  let nonce;
-  if (body) {
-    const bootstrap = await fetch(`${base}/api/bootstrap`, { signal: AbortSignal.timeout(10000) });
-    if (!bootstrap.ok) throw Error('工作台连接失败');
-    nonce = (await bootstrap.json()).session;
+let cachedSession = null;
+async function fetchSession() {
+  const fast = await fetch(`${base}/api/session`, { signal: AbortSignal.timeout(5000) }).catch(
+    () => null
+  );
+  if (fast?.ok) {
+    cachedSession = (await fast.json()).session;
+    return cachedSession;
   }
-  const response = await fetch(base + path, {
+  const bootstrap = await fetch(`${base}/api/bootstrap`, { signal: AbortSignal.timeout(10000) });
+  if (!bootstrap.ok) throw Error('工作台连接失败');
+  cachedSession = (await bootstrap.json()).session;
+  return cachedSession;
+}
+async function request(path, body) {
+  let nonce = body ? cachedSession || (await fetchSession()) : undefined;
+  let response = await fetch(base + path, {
     method: body ? 'POST' : 'GET',
     headers: body ? { 'Content-Type': 'application/json', 'X-Luli-Session': nonce } : {},
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(15000),
   });
+  if (body && response.status === 403) {
+    nonce = await fetchSession();
+    response = await fetch(base + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Luli-Session': nonce },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+  }
   const data = await response.json();
   if (!response.ok) throw Error(data.error || '工作台请求失败');
   return data;

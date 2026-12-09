@@ -5,9 +5,9 @@ import { readFileSync } from 'node:fs';
 export const DEFAULT_MODEL = 'gpt-6.1-sol';
 export const DEFAULT_EFFORT = 'high';
 export const COORDINATOR_DEFAULT_MODEL = 'gpt-6.2-sol';
-export const COORDINATOR_DEFAULT_EFFORT = 'xhigh';
-export const LIGHT_VERIFIER_DEFAULT_MODEL = 'gpt-6.2-sol';
-export const LIGHT_VERIFIER_DEFAULT_EFFORT = 'xhigh';
+export const COORDINATOR_DEFAULT_EFFORT = 'high';
+export const LIGHT_VERIFIER_DEFAULT_MODEL = 'gpt-6.1-sol';
+export const LIGHT_VERIFIER_DEFAULT_EFFORT = 'low';
 
 const plainLanguage =
   '用词通俗准确，语气自然、适度正式。保留必要术语的原名，首次出现时用一句话解释。背景原理和实现细节按用户需要展开。';

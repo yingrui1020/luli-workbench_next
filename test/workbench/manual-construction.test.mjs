@@ -479,7 +479,7 @@ test('repairing a changed dependency requires its entire current version and a n
       proposalHashes: { [prior.id]: proposalHash(prior) },
       recordProofs: recordReviewProofs(prior),
     };
-  command({ action: 'upsert', record: { ...topic, body: '当届活动说明。'.repeat(500) } });
+  command({ action: 'upsert', record: { ...topic, body: '当届活动说明。'.repeat(2000) } });
   agent.repo.updateRun(run.id, {
     status: 'running',
     repairRound: 1,

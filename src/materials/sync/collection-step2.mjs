@@ -16,17 +16,31 @@ export function collectionFollowUp(ontologyFollowUp, step2) {
 }
 
 export function newCollectionStep2(config, updatedAt = now()) {
-  const { enabled, ontologyId, concurrencyMode, deferPendingGaps, updateOverview, status } = {
-    ...manualFollowUp,
-    ...config,
-  };
-  return {
+  const {
     enabled,
     ontologyId,
     concurrencyMode,
     deferPendingGaps,
+    updateOverview,
+    guardOversized,
+    maxAutoBlocks,
+    maxAutoImages,
+    status,
+  } = {
+    ...manualFollowUp,
+    ...config,
+  };
+  const cancelled = status === 'cancelled';
+  return {
+    enabled: cancelled ? false : Boolean(enabled),
+    ontologyId,
+    concurrencyMode,
+    deferPendingGaps: Boolean(deferPendingGaps),
     updateOverview: Boolean(updateOverview),
-    status: status === 'cancelled' ? status : enabled ? 'pending' : 'none',
+    guardOversized: Boolean(guardOversized),
+    maxAutoBlocks,
+    maxAutoImages,
+    status: cancelled ? 'cancelled' : enabled ? 'pending' : 'none',
     batchId: null,
     updatedAt,
   };
@@ -38,7 +52,7 @@ export function transitionCollectionStep2(task, input) {
   const update = patch => ({ ...step2, ...patch, updatedAt: now() });
   if (action === 'cancel') {
     if (step2.status !== 'pending') throw new AppError('仅可取消待触发的本体整理', 409);
-    return update({ status: 'cancelled' });
+    return update({ enabled: false, status: 'cancelled' });
   }
   if (action === 'restore') {
     if (step2.status !== 'cancelled' || !step1Active.has(task.phase))

@@ -61,10 +61,22 @@ export function wrapNetworkLabel(value, measure, maxWidth) {
   return { label: lines.join('\n'), lines, width: Math.ceil(Math.max(...lines.map(measure))) };
 }
 
+export function networkLayoutBudget(nodeCount = 0) {
+  return {
+    quality: nodeCount > 100 ? 'default' : 'proof',
+    numIter: nodeCount > 300 ? 900 : nodeCount > 100 ? 1200 : 2500,
+    collisionPasses: nodeCount > 300 ? 80 : 300,
+  };
+}
+
 // Separate measured node/label boxes after the force layout. Links and semantic grouping stay unchanged.
-export function separateNetworkBoxes(boxes, gap = 16) {
+export function separateNetworkBoxes(
+  boxes,
+  gap = 16,
+  maxPasses = networkLayoutBudget(boxes.length).collisionPasses
+) {
   const placed = boxes.map(box => ({ ...box }));
-  for (let pass = 0; pass < 300; pass++) {
+  for (let pass = 0; pass < maxPasses; pass++) {
     let collisions = 0;
     for (let i = 0; i < placed.length; i++)
       for (let j = i + 1; j < placed.length; j++) {
@@ -428,6 +440,7 @@ export function mountNetwork(
         .filter(id => cy.getElementById(id).length)
         .map(id => [id, { ...cy.getElementById(id).position() }])
     );
+    const budget = networkLayoutBudget(graph.nodes.length);
     cy.elements().removeClass('dimmed connected focused');
     cy.layout(
       mode === 'hierarchy'
@@ -442,7 +455,7 @@ export function mountNetwork(
                   })),
                 }
               : {}),
-            quality: graph.nodes.length > 100 ? 'default' : 'proof',
+            quality: budget.quality,
             animate: false,
             randomize: true,
             nodeDimensionsIncludeLabels: true,
@@ -452,7 +465,7 @@ export function mountNetwork(
             tilingPaddingVertical: 24,
             tilingPaddingHorizontal: 28,
             tile: true,
-            numIter: graph.nodes.length > 100 ? 500 : 2500,
+            numIter: budget.numIter,
             fit: false,
             padding: 40,
           }
@@ -509,7 +522,33 @@ export function mountNetwork(
   };
   updateLabels();
   if (selectedEdge) cy.getElementById(selectedEdge).addClass('rule-selected');
-  cy.on('zoom pan dragfree', () => {
+  let labelFrame = 0,
+    changeTimer = 0;
+  const scheduleLabelUpdate = () => {
+    if (labelFrame) return;
+    const schedule =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame
+        : fn => setTimeout(fn, 16);
+    labelFrame = schedule(() => {
+      labelFrame = 0;
+      if (!cy.destroyed()) updateLabels();
+    });
+  };
+  const scheduleViewportPersist = () => {
+    clearTimeout(changeTimer);
+    changeTimer = setTimeout(() => {
+      changeTimer = 0;
+      if (!cy.destroyed()) onChange({ viewport: { zoom: cy.zoom(), pan: { ...cy.pan() } } });
+    }, 250);
+  };
+  cy.on('zoom pan', () => {
+    scheduleLabelUpdate();
+    scheduleViewportPersist();
+  });
+  cy.on('dragfree', () => {
+    clearTimeout(changeTimer);
+    changeTimer = 0;
     updateLabels();
     onChange(snapshot());
   });
@@ -630,6 +669,14 @@ export function mountNetwork(
     },
     layout,
     destroy() {
+      if (labelFrame && typeof cancelAnimationFrame === 'function')
+        cancelAnimationFrame(labelFrame);
+      labelFrame = 0;
+      if (changeTimer) {
+        clearTimeout(changeTimer);
+        changeTimer = 0;
+        if (!cy.destroyed()) onChange(snapshot());
+      }
       views.set(key, {
         geometry,
         positions: Object.fromEntries(cy.nodes().map(n => [n.id(), { ...n.position() }])),

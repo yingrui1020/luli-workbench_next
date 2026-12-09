@@ -867,7 +867,7 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
       })
       .join(
         ''
-      )}<div class="form-actions">${state.data.reviewWork?.legacy || !proposal.runId || state.data.reviewWork?.readyIds.includes(proposal.id) ? b('修订建议', 'amend-proposal', attr(proposal.id)) + b('不采纳', 'review', attr(proposal.id) + ' data-decision="dismissed"') + b('确认发布', 'review', attr(proposal.id) + ' data-decision="accepted"' + (proposal.targetChanged ? ' disabled' : ''), 'primary') : '<p class="muted">独立审查通过后可发布。</p>'}</div>`;
+      )}<div class="form-actions">${state.data.reviewWork?.legacy || !proposal.runId || state.data.reviewWork?.readyIds.includes(proposal.id) ? b('修订建议', 'amend-proposal', attr(proposal.id)) + b('不采纳', 'review', attr(proposal.id) + ' data-decision="dismissed"') + b('确认发布', 'review', attr(proposal.id) + ' data-decision="accepted"' + (proposal.targetChanged ? ' disabled' : ''), 'primary') : '<span class="muted">独立审查通过后可发布。</span>' + b('不采纳', 'review', attr(proposal.id) + ' data-decision="dismissed"')}</div>`;
   }
   function reviewView() {
     const work = state.data.reviewWork;
@@ -1386,6 +1386,40 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     if (action === 'agent-copy-session') {
       await navigator.clipboard.writeText(data.id);
       toast('会话编号已复制');
+      return;
+    }
+    if (action === 'agent-toggle-autopublish' || action === 'agent-toggle-overview') {
+      const currentPolicy =
+        state.publicationPolicy ||
+        state.data?.publicationPolicy ||
+        (state.data?.publicationPolicies || []).find(p => p.ontologyId === state.ontology) ||
+        {};
+      const currentEnabled = Boolean(
+        currentPolicy.enabled ?? state.data?.reviewWork?.automatic?.enabled
+      );
+      const currentOverview = Boolean(
+        currentPolicy.overviewEnabled ??
+        state.data?.overviewEnabled ??
+        state.data?.reviewWork?.automatic?.overviewEnabled
+      );
+      const nextEnabled = action === 'agent-toggle-autopublish' ? !currentEnabled : currentEnabled;
+      const nextOverview = action === 'agent-toggle-overview' ? !currentOverview : currentOverview;
+      await api('/api/ontology/publication-policy', {
+        ontologyId: state.ontology,
+        expectedGeneration: state.data?.publication?.generation,
+        enabled: nextEnabled,
+        overviewEnabled: nextOverview,
+      });
+      toast(
+        action === 'agent-toggle-autopublish'
+          ? nextEnabled
+            ? '已开启审查通过后自动发布'
+            : '已关闭审查通过后自动发布'
+          : nextOverview
+            ? '已开启自动更新业务综述'
+            : '已关闭自动更新业务综述'
+      );
+      await load();
       return;
     }
     if (action === 'overview-policy') {

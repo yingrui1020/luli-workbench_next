@@ -14,9 +14,34 @@ export function dictionaryBlock(snapshot, block) {
   return entries.length ? { ...block, dictionaryEntries: entries } : block;
 }
 
-export function citationText(block, evidence) {
+export function forwardedMessagesText(messages) {
+  if (!Array.isArray(messages) || !messages.length) return '';
+  const parts = [];
+  for (const item of messages) {
+    if (!item || typeof item !== 'object' || item.deleted) continue;
+    const sender = item.sender?.name || item.sender?.open_id || item.sender?.id || '';
+    const body =
+      typeof item.text === 'string' && item.text
+        ? item.text
+        : typeof item.content === 'string'
+          ? item.content
+          : '';
+    const header = [sender, item.createdAt || item.create_time].filter(Boolean).join(' ');
+    const line = [header, body].filter(Boolean).join(': ');
+    if (line) parts.push(line);
+    const nested = forwardedMessagesText(item.forwardedMessages);
+    if (nested) parts.push(nested);
+  }
+  return parts.join('\n');
+}
+
+export function citationText(block, evidence = {}) {
   if (!block) return '';
-  if (!Object.hasOwn(evidence, 'dictionaryEntityId')) return block.text || '';
+  if (!evidence || !Object.hasOwn(evidence, 'dictionaryEntityId')) {
+    const base = block.text || '';
+    const forwarded = block.deleted ? '' : forwardedMessagesText(block.forwardedMessages);
+    return forwarded ? (base ? base + '\n' + forwarded : forwarded) : base;
+  }
   const id = evidence.dictionaryEntityId;
   if (
     typeof id !== 'string' ||

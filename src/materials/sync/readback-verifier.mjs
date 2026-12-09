@@ -1,3 +1,6 @@
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { AppError } from '../../shared/storage-utils.mjs';
 import { chatIssueReason, scopedMessageIssues } from './chat-diagnostics.mjs';
 import { materialText } from '../store/material-library.mjs';
 import { meetingRecordings, meetingSummary, partIsImage } from '../catalog/version-classifier.mjs';
@@ -108,6 +111,11 @@ function documentGapReasons(snapshot = {}, policy) {
     iframe: '内嵌网页',
     meego: '项目卡片',
     diagram: '绘图',
+    isv: '文档插件组件',
+    bitable: '内嵌多维表格',
+    mindnote: '思维笔记',
+    'native-18': '内嵌多维表格',
+    'native-29': '思维笔记',
   };
   for (const [kind, count] of Object.entries(unread)) {
     if (!count || !names[kind]) continue;
@@ -228,7 +236,13 @@ export function collectionGaps(
 
 function documentBody(snapshot, detail, localOriginal, nextPage) {
   for (let page = detail; page; page = page.nextOffset == null ? null : nextPage(page.nextOffset))
-    if (page.items.some(row => !['title', 'comment', 'image-ocr'].includes(row.type) && text(row)))
+    if (
+      page.items.some(
+        row =>
+          !['title', 'comment', 'image-ocr', 'component-placeholder'].includes(row.type) &&
+          text(row)
+      )
+    )
       return true;
   const original = snapshot.original || {},
     bitable = original.bitable;
@@ -251,6 +265,17 @@ function documentBody(snapshot, detail, localOriginal, nextPage) {
   );
 }
 
+function verifyHistoricalAsset(store, asset, expectedSizes) {
+  if (!/^[a-f0-9]{64}\.(png|jpg|gif|webp|bin|wav|mp3|m4a|mp4|ogg|flac|webm)$/.test(asset || ''))
+    throw new AppError('附件编号无效');
+  const path = join(store.rawRoot, 'assets', asset),
+    stats = lstatSync(path);
+  if (!stats.isFile() || !stats.size) throw new AppError('附件为空或无法读取', 500);
+  if (expectedSizes?.size && ![...expectedSizes].every(size => stats.size === size))
+    throw new AppError('附件校验失败', 500);
+  return { path, size: stats.size };
+}
+
 export function verifyReadback(
   store,
   catalog,
@@ -265,6 +290,7 @@ export function verifyReadback(
     legacyChatArchive,
     existingCoverage = false,
     evidence,
+    preVerifiedAssets,
   }
 ) {
   const issues = [],
@@ -273,7 +299,7 @@ export function verifyReadback(
     assets = new Map();
   let linkedFiles = new Map();
   const fail = (part, reason, detail) => issues.push(syncGap(part, reason, detail));
-  const addAsset = (row, part) => {
+  const addAsset = (row, part, { historical = existingCoverage } = {}) => {
     const key = assetKey(row);
     if (!row.asset) {
       const link = part === 'attachments' && linkedFiles.get(row.id);
@@ -281,8 +307,12 @@ export function verifyReadback(
       fail(part, labels[part] + '缺少本地文件', { assetKey: key, messageId: row.messageId });
       return;
     }
-    if (!assets.has(row.asset)) assets.set(row.asset, new Map());
-    assets.get(row.asset).set(part + ':' + key, {
+    if (!assets.has(row.asset))
+      assets.set(row.asset, { entries: new Map(), current: false, sizes: new Set() });
+    const bucket = assets.get(row.asset);
+    if (!historical) bucket.current = true;
+    if (Number.isInteger(row.size) && row.size > 0) bucket.sizes.add(row.size);
+    bucket.entries.set(part + ':' + key, {
       part,
       key,
       token: row.token || row.src,
@@ -399,15 +429,19 @@ export function verifyReadback(
         if (!readableMessage(row) && evidence)
           fail('messages', '资料库中的消息无法读出', { messageId: messageKey(row) });
         if (row.asset && wantsFile(row))
-          addAsset({ ...row, messageId: messageKey(row) }, filePart(row));
+          addAsset({ ...row, messageId: messageKey(row) }, filePart(row), {
+            historical: existingCoverage || row.snapshotId !== snapshotId,
+          });
       }
       for (const [version, blocks] of byVersion) {
         if (version === snapshotId && !existingCoverage) continue;
         const storedSnapshot = store.readSnapshot(version);
         const selected = selectedChatAssets(storedSnapshot, blocks);
-        for (const row of selected.media) if (wantsFile(row)) addAsset(row, filePart(row));
+        const historical = existingCoverage || version !== snapshotId;
+        for (const row of selected.media)
+          if (wantsFile(row)) addAsset(row, filePart(row), { historical });
         for (const row of selected.attachments)
-          if (wantsFile(row, 'attachments')) addAsset(row, 'attachments');
+          if (wantsFile(row, 'attachments')) addAsset(row, 'attachments', { historical });
       }
     } else {
       const nextPage = offset => reader.detail({ id, snapshotId, usage: 'all', offset });
@@ -481,9 +515,13 @@ export function verifyReadback(
     )
       fail('images', '本地图片清单少于采集结果声明');
     const counts = {};
-    for (const [asset, entries] of assets) {
+    for (const [asset, bucket] of assets) {
+      const { entries, current, sizes } = bucket;
       try {
-        catalog.library.verifyAsset(asset, { fresh: true });
+        if (!current) verifyHistoricalAsset(store, asset, sizes);
+        else if (preVerifiedAssets?.has(asset))
+          catalog.library.verifyAsset(asset, { fresh: false });
+        else catalog.library.verifyAsset(asset, { fresh: true });
         assetKeys.add(asset);
         for (const { key, token, messageId } of entries.values()) {
           if (key) assetKeys.add(key);
