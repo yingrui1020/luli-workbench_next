@@ -1,2 +1,6 @@
 #!/bin/sh
-exec /usr/bin/swift "$(dirname "$0")/ocr.swift" "$@"
+DIR="$(dirname "$0")"
+if [ "$(uname -s)" = "Darwin" ] && [ -x /usr/bin/swift ]; then
+  exec /usr/bin/swift "$DIR/ocr.swift" "$@"
+fi
+exec "${LULI_OCR_PYTHON:-python3}" "$DIR/ocr_linux.py" "$@"

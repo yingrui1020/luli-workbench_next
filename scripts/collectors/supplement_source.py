@@ -169,7 +169,7 @@ def media_one(c,assets):
                 result=subprocess.run([str(binary),str(dest)],capture_output=True,text=True,timeout=120)
                 try:
                     ocr=json.loads(result.stdout)
-                    if ocr.get('ok'):m['ocr']={'method':'macOS Vision','capturedAt':now(),'lines':ocr.get('lines',[]),'assetVersion':digest}
+                    if ocr.get('ok'):m['ocr']={'method':ocr.get('method') or 'macOS Vision','capturedAt':now(),'lines':ocr.get('lines',[]),'assetVersion':digest}
                     else:m['ocrError']='文字识别失败，可查看原图'
                 except Exception:m['ocrError']='文字识别失败，可查看原图'
             if dims and dims[0]<72 and dims[1]<72 and c.get('type')!='whiteboard' and not m.get('ocr',{}).get('lines'):
@@ -309,7 +309,7 @@ def enrich(source,normalized,data_root,parts=None,reuse_comments=False,*,defer_a
             if binary.exists():
                 try:
                     response=subprocess.run([str(binary),str(assets/result['asset'])],capture_output=True,text=True,timeout=120);ocr=json.loads(response.stdout)
-                    if ocr.get('ok'):result['ocr']={'method':'macOS Vision','capturedAt':now(),'lines':ocr.get('lines',[]),'assetVersion':result['asset'].split('.')[0]}
+                    if ocr.get('ok'):result['ocr']={'method':ocr.get('method') or 'macOS Vision','capturedAt':now(),'lines':ocr.get('lines',[]),'assetVersion':result['asset'].split('.')[0]}
                 except Exception:result['ocrError']='文字识别待重试，可查看原图'
         return result
     unique={}
