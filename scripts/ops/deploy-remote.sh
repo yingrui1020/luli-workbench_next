@@ -120,7 +120,12 @@ ssh -o BatchMode=yes "$HOST" "set -euo pipefail
 
   echo '[4/4] Verifying health endpoints...'
   OK=0
-  for i in \$(seq 1 30); do
+  for i in \$(seq 1 90); do
+    if ! systemctl --user is-active --quiet \"${DATA_SERVICE}\" \
+      || ! systemctl --user is-active --quiet \"${WORKBENCH_SERVICE}\"; then
+      echo 'Service exited unexpectedly during startup!' >&2
+      rollback
+    fi
     if curl -fsS --max-time 2 \"http://127.0.0.1:${DATA_PORT}/health\" >/dev/null 2>&1 \
       && curl -fsS --max-time 2 \"http://127.0.0.1:${WORKBENCH_PORT}/api/health\" >/dev/null 2>&1; then
       OK=1

@@ -157,12 +157,14 @@ export class CodexRpc extends EventEmitter {
         this.receive(JSON.parse(line));
       } catch {}
     });
+    this.process.stdin.on('error', () => this.fail(new Error('Codex 连接已断开，任务进度已保留')));
     this.process.on('error', () => this.fail(new Error('无法启动 Codex，请检查本机安装')));
     this.process.on('exit', () => this.fail(new Error('Codex 连接已断开，任务进度已保留')));
   }
   send(value) {
     this.#ensureStarted();
-    if (this.process.stdin.destroyed) throw Error('Codex 连接已关闭');
+    if (this.process.stdin.destroyed || !this.process.stdin.writable)
+      throw Error('Codex 连接已关闭');
     this.process.stdin.write(JSON.stringify(value) + '\n');
   }
   receive(message) {
@@ -190,13 +192,23 @@ export class CodexRpc extends EventEmitter {
               }))
           );
         this.calls.get(key).then(result => {
-          if (!this.closed) this.send({ id: message.id, result });
+          if (!this.closed) {
+            try {
+              this.send({ id: message.id, result });
+            } catch {}
+          }
         });
-      } else
-        this.send({
-          id: message.id,
-          error: { code: -32601, message: '本任务只使用本体管理工具；其他动作未在该任务中开放' },
-        });
+      } else {
+        try {
+          this.send({
+            id: message.id,
+            error: {
+              code: -32601,
+              message: '本任务只使用本体管理工具；其他动作未在该任务中开放',
+            },
+          });
+        } catch {}
+      }
     } else if (message.id !== undefined) {
       const pending = this.pending.get(message.id);
       if (!pending) return;
