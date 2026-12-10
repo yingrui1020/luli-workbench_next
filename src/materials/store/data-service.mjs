@@ -20,6 +20,7 @@ import { catalogAuthority } from '../catalog/catalog-authority.mjs';
 import { dataDirectory } from '../../runtime/data-directory.mjs';
 import { browserModuleFile } from '../../runtime/browser-modules.mjs';
 import { DATA_STATIC_ASSETS } from '../../runtime/static-assets.mjs';
+import { createStaticAssetResponder, sendCompressed } from '../../runtime/http-cache.mjs';
 import { ContactDirectory } from '../../people/contact-directory.mjs';
 import { ChatAvatars } from '../../people/chat-avatars.mjs';
 import { checkDocument } from './document-metadata.mjs';
@@ -37,14 +38,13 @@ import { DataClient } from '../../clients/data-client.mjs';
 export { DataClient };
 const send = (res, status, value) => {
   const serializing = performance.now(),
-    body = JSON.stringify(value);
-  res.writeHead(status, {
+    payload = JSON.stringify(value);
+  sendCompressed(res.req, res, status, payload, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Server-Timing': `read;dur=${(serializing - res.startedAt).toFixed(1)}, serialize;dur=${(performance.now() - serializing).toFixed(1)}`,
   });
-  res.end(body);
 };
 async function body(req) {
   req.setEncoding('utf8');
@@ -190,7 +190,15 @@ export async function startDataService({
   const workbench = workbenchUrl ? new DataClient({ url: workbenchUrl, root }) : null;
   const browserSession = randomBytes(32).toString('hex');
   const files = DATA_STATIC_ASSETS;
+  const sendStaticAsset = createStaticAssetResponder(codeRoot, {
+    defaultHeaders: {
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy':
+        "default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+    },
+  });
   const server = http.createServer(async (req, res) => {
+    res.req = req;
     res.startedAt = performance.now();
     try {
       const address = server.address(),
@@ -210,14 +218,7 @@ export async function startDataService({
           const [file, type] = sharedModule
             ? [sharedModule, 'text/javascript']
             : files[url.pathname];
-          res.writeHead(200, {
-            'Content-Type': type + '; charset=utf-8',
-            'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
-            'Content-Security-Policy':
-              "default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
-          });
-          res.end(readFileSync(join(codeRoot, sharedModule ? '' : 'public', file)));
+          sendStaticAsset(req, res, sharedModule ? file : join('public', file), type);
           return;
         }
         if (req.method === 'GET' && url.pathname === '/materials/api/session')
@@ -731,7 +732,7 @@ export async function startDataService({
           status = 200;
         const headers = {
           'Content-Type': file.mime,
-          'Cache-Control': 'private, max-age=3600',
+          'Cache-Control': 'private, max-age=31536000, immutable',
           'X-Content-Type-Options': 'nosniff',
           'Accept-Ranges': 'bytes',
           ...(file.mime === 'application/octet-stream'
@@ -820,6 +821,8 @@ export async function startDataService({
       });
     }
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);

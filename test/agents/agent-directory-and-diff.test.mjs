@@ -90,7 +90,7 @@ test('persists directory edits and synchronizes manager fields with both legacy 
   assert.equal(saved.rules.allowManualRun, false);
   repo.saveDefinition({ expectedVersion: saved.version, name: '活动知识 Agent', enabled: false });
   assert.equal(
-    repo.saveAgent('ontology-coordinator', { rules: { concurrencyLimit: 10 } }).rules
+    repo.saveAgent('ontology-coordinator', { rules: { concurrencyLimit: 24 } }).rules
       .guardSensitiveMinor,
     true
   );
@@ -107,7 +107,7 @@ test('persists directory edits and synchronizes manager fields with both legacy 
   ])
     assert.throws(() => repo.saveAgent(manager.id, patch), { status: 400 });
   assert.equal(repo.definition().version, saved.version + 1);
-  assert.throws(() => repo.saveAgent('ontology-coordinator', { rules: { concurrencyLimit: 11 } }), {
+  assert.throws(() => repo.saveAgent('ontology-coordinator', { rules: { concurrencyLimit: 25 } }), {
     status: 400,
   });
   assert.throws(() => repo.saveAgent('independent-reviewer', { rules: { maxReworkRounds: 0 } }), {

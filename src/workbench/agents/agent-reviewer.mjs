@@ -795,9 +795,9 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
         throw new AppError('审查期间候选发生变化，请重新审查', 409);
       const peers = agent.store.db
         .prepare(
-          "SELECT payload FROM proposals WHERE ontology=? AND state='pending' AND json_extract(payload,'$.runId') IN (SELECT id FROM agent_runs WHERE ontology=? AND status NOT IN ('stopped','failed') AND rowid<(SELECT rowid FROM agent_runs WHERE id=?) AND json_extract(payload,'$.archivedAt') IS NULL AND json_extract(payload,'$.revokedMaterial') IS NULL)"
+          "WITH eligible AS MATERIALIZED (SELECT id FROM agent_runs WHERE ontology=? AND status NOT IN ('stopped','failed') AND rowid<(SELECT rowid FROM agent_runs WHERE id=?) AND archived_at='' AND revoked_material=0) SELECT p.payload FROM proposals p JOIN eligible e ON e.id=json_extract(p.payload,'$.runId') WHERE p.ontology=? AND p.state='pending'"
         )
-        .all(run.ontologyId, run.ontologyId, run.id);
+        .all(run.ontologyId, run.id, run.ontologyId);
       const byId = new Map();
       for (const row of peers) {
         const peer = JSON.parse(row.payload);

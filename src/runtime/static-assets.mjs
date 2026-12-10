@@ -33,6 +33,7 @@ const SHARED_MATERIALS_CSS = ['styles/tokens.css', 'styles/controls.css', 'style
 const WORKBENCH_ONLY_JS = [
   'core/app.mjs',
   'core/search.mjs',
+  'core/workspace-cache.mjs',
   'core/workspace-state.mjs',
   'ontology/workbench.mjs',
   'ontology/workbench-editor.mjs',

@@ -1,4 +1,5 @@
 import { AppError } from '../shared/storage-utils.mjs';
+import { sendCompressed } from './http-cache.mjs';
 
 export function createHttpRouter() {
   const routes = new Map();
@@ -47,17 +48,17 @@ export async function readJsonBody(req, maxBytes = 32_000_000) {
   }
 }
 
-export function sendJson(res, status, data) {
+export function sendJson(res, status, data, { cacheControl = 'no-store', etag = null } = {}) {
   const serializing = performance.now();
   const payload = JSON.stringify(data);
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
+    'Cache-Control': cacheControl,
+    ...(etag ? { ETag: etag } : {}),
   };
   if (typeof res.startedAt === 'number') {
     headers['Server-Timing'] =
       `read;dur=${(serializing - res.startedAt).toFixed(1)}, serialize;dur=${(performance.now() - serializing).toFixed(1)}`;
   }
-  res.writeHead(status, headers);
-  res.end(payload);
+  sendCompressed(res.req, res, status, payload, headers);
 }

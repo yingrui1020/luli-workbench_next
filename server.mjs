@@ -47,6 +47,11 @@ import { dataDirectory } from './src/runtime/data-directory.mjs';
 import { browserModuleFile } from './src/runtime/browser-modules.mjs';
 import { WORKBENCH_STATIC_ASSETS } from './src/runtime/static-assets.mjs';
 import { readJsonBody as body, sendJson as json } from './src/runtime/http-router.mjs';
+import {
+  checkNotModified,
+  createResponseMemo,
+  createStaticAssetResponder,
+} from './src/runtime/http-cache.mjs';
 import { workspaceLibrary } from './src/workbench/queries/workspace-library.mjs';
 import { SourceRemovalService } from './src/workbench/knowledge/source-removal-service.mjs';
 import { materialRelationRecords } from './src/workbench/queries/record-relations.mjs';
@@ -163,7 +168,16 @@ async function reconcileMaterials() {
 await reconcileMaterials();
 const materialTimer = setInterval(reconcileMaterials, 5000);
 materialTimer.unref();
-const agent = new AgentRuntime(store, sources, { codeRoot: here, automatic }),
+const configuredConcurrency = Number(
+  process.env.LULI_ONTOLOGY_CONCURRENCY ?? local.ontologyConcurrency
+);
+const agent = new AgentRuntime(store, sources, {
+    codeRoot: here,
+    automatic,
+    ...(Number.isInteger(configuredConcurrency) && configuredConcurrency >= 1
+      ? { concurrency: configuredConcurrency }
+      : {}),
+  }),
   explorations = new ExplorationStore(store),
   extraction = new OntologyExtraction(store, sources, agent);
 const publisher = new ReviewedPublication(store, agent);
@@ -213,30 +227,40 @@ const agentModels = new AgentModelService(agent.repo, { cwd: here });
 
 // Only changes that can alter a workspace page invalidate its read model.
 // TEMP triggers are scoped to this connection. data_version also covers external commits.
-store.db.exec(
-  'CREATE TEMP TABLE workspace_revision(value INTEGER); INSERT INTO workspace_revision VALUES(0)'
-);
-for (const table of [
-  'publication',
-  'proposals',
-  'agent_runs',
-  'contributions',
-  'reviewed_publication',
-  'source_links',
-  'material_record_links',
-  'goal_runs',
-]) {
+store.db.exec(`
+  CREATE TEMP TABLE workspace_revision(scope TEXT PRIMARY KEY, value INTEGER NOT NULL);
+  INSERT INTO workspace_revision VALUES('knowledge', 0), ('review', 0), ('agents', 0);
+`);
+const revisionTableScopes = {
+  publication: ['knowledge', 'review'],
+  source_links: ['knowledge', 'review'],
+  material_record_links: ['knowledge', 'review'],
+  agent_versions: ['knowledge', 'review', 'agents'],
+  proposals: ['review'],
+  contributions: ['review'],
+  reviewed_publication: ['review'],
+  agent_runs: ['review', 'agents'],
+  goal_runs: ['agents'],
+};
+for (const [table, scopes] of Object.entries(revisionTableScopes)) {
   if (!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
     continue;
+  const scopeList = scopes.map(s => `'${s}'`).join(',');
   for (const op of ['INSERT', 'UPDATE', 'DELETE']) {
     store.db.exec(
-      `CREATE TEMP TRIGGER workspace_${table}_${op} AFTER ${op} ON main.${table} BEGIN UPDATE workspace_revision SET value=value+1; END`
+      `CREATE TEMP TRIGGER workspace_${table}_${op} AFTER ${op} ON main.${table} BEGIN UPDATE workspace_revision SET value=value+1 WHERE scope IN (${scopeList}); END`
     );
   }
 }
-function workspaceRevision() {
-  const local = store.db.prepare('SELECT value FROM workspace_revision').get().value;
+const readRevisionScopes = store.db.prepare('SELECT scope, value FROM workspace_revision');
+function workspaceRevision(section = null) {
+  const counts = Object.fromEntries(readRevisionScopes.all().map(row => [row.scope, row.value]));
   const external = store.db.prepare('PRAGMA data_version').get().data_version;
+  const local = ['guide', 'knowledge', 'graph'].includes(section)
+    ? `k${counts.knowledge}`
+    : section === 'review'
+      ? `k${counts.knowledge}-r${counts.review}`
+      : `k${counts.knowledge}-r${counts.review}-a${counts.agents}`;
   return [
     local,
     external,
@@ -245,9 +269,11 @@ function workspaceRevision() {
     new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
   ].join('/');
 }
+const sendStaticAsset = createStaticAssetResponder(here);
+const sendWorkspaceMemo = createResponseMemo(16);
 const reviewPages = new Map();
 function currentReview(ontology) {
-  const revision = workspaceRevision(),
+  const revision = workspaceRevision('review'),
     previous = reviewPages.get(ontology);
   if (previous?.revision === revision && previous.materials === materialMirror.state)
     return previous;
@@ -268,7 +294,7 @@ function currentReview(ontology) {
 function activeWorkspaceRuns(ontology) {
   return !!store.db
     .prepare(
-      "SELECT 1 FROM agent_runs WHERE ontology=? AND status IN ('queued','reading','running') AND json_extract(payload,'$.archivedAt') IS NULL LIMIT 1"
+      "SELECT 1 FROM agent_runs WHERE ontology=? AND status IN ('queued','reading','running') AND archived_at='' LIMIT 1"
     )
     .get(ontology);
 }
@@ -793,6 +819,7 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
 }
 
 const server = http.createServer(async (req, res) => {
+  res.req = req;
   res.startedAt = performance.now();
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
@@ -1400,75 +1427,94 @@ const server = http.createServer(async (req, res) => {
         }));
       return json(res, 200, { publication: store.publication(), records });
     }
-    if (req.method === 'GET' && url.pathname === '/api/workspace/revision')
+    if (req.method === 'GET' && url.pathname === '/api/session')
+      return json(res, 200, { session: nonce });
+    if (req.method === 'GET' && url.pathname === '/api/workspace/revision') {
+      const section = url.searchParams.get('section') || null;
       return json(res, 200, {
-        revision: workspaceRevision(),
+        revision: workspaceRevision(section),
         hasActiveRuns: activeWorkspaceRuns(ontology),
       });
-    if (req.method === 'GET' && url.pathname === '/api/workspace/pending')
-      return json(res, 200, { pendingCount: currentReview(ontology).count });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/workspace/pending') {
+      const review = currentReview(ontology);
+      const etag = `W/"${sha(canonical([ontology, review.revision, review.count])).slice(0, 24)}"`;
+      if (checkNotModified(req, res, etag, { 'Cache-Control': 'private, no-cache' })) return;
+      return json(
+        res,
+        200,
+        { pendingCount: review.count },
+        { cacheControl: 'private, no-cache', etag }
+      );
+    }
     if (req.method === 'GET' && url.pathname === '/api/workspace') {
       const section = url.searchParams.get('section');
       if (!['guide', 'knowledge', 'graph', 'review'].includes(section))
         throw new AppError('页面类别无效');
-      const review = section === 'review' ? currentReview(ontology) : null;
-      const value = store.workspacePage(
-        ontology,
-        section,
-        review?.value,
-        url.searchParams.get('id') || ''
-      );
-      let teamScopes = [],
-        organizationError = null;
-      const needsTeams =
-        section === 'graph' ||
-        (section === 'knowledge' && value.claims.some(c => c.usable && c.organizationRefs?.length));
-      if (needsTeams && store.organizationBooks(ontology).length) {
-        try {
-          teamScopes = (
-            await dataClient.request('/v1/org/graph', {
-              ...organizationGraphInput(value, ontology, store.directoryScope(ontology)),
-              citedOnly: section === 'knowledge',
-            })
-          ).scopes;
-        } catch {
-          organizationError = '名册暂时无法读取，请刷新重试。';
-        }
-      }
-      // Knowledge records carry the saved text and citations once. Claims add only their current assessment.
-      if (section === 'graph' || section === 'knowledge') {
-        value.claims = value.claims.map(
-          ({
-            id,
-            effectiveState,
-            applicability,
-            usable,
-            pendingReview,
-            answerPolicy,
-            limitations,
-            organizationHistory,
-          }) => ({
-            id,
-            effectiveState,
-            applicability,
-            usable,
-            pendingReview,
-            answerPolicy,
-            limitations,
-            organizationHistory,
-          })
-        );
-        value.claimAssessments = true;
-      }
-      return json(res, 200, {
-        ...value,
-        teamScopes,
-        organizationError,
-        agent: agent.repo.definition(),
-        pendingCount: review?.count,
-        hasActiveRuns: activeWorkspaceRuns(ontology),
-        revision: workspaceRevision(),
-        session: nonce,
+      const selectedId = url.searchParams.get('id') || '';
+      const revision = workspaceRevision(section);
+      const hasActiveRuns = activeWorkspaceRuns(ontology);
+      const etag = `W/"${sha(canonical([ontology, section, selectedId, revision, hasActiveRuns, nonce.slice(0, 12)])).slice(0, 32)}"`;
+      return await sendWorkspaceMemo(req, res, {
+        key: `${ontology}:${section}:${selectedId}`,
+        etag,
+        compute: async () => {
+          const review = section === 'review' ? currentReview(ontology) : null;
+          const value = store.workspacePage(ontology, section, review?.value, selectedId);
+          let teamScopes = [],
+            organizationError = null;
+          const needsTeams =
+            section === 'graph' ||
+            (section === 'knowledge' &&
+              value.claims.some(c => c.usable && c.organizationRefs?.length));
+          if (needsTeams && store.organizationBooks(ontology).length) {
+            try {
+              teamScopes = (
+                await dataClient.request('/v1/org/graph', {
+                  ...organizationGraphInput(value, ontology, store.directoryScope(ontology)),
+                  citedOnly: section === 'knowledge',
+                })
+              ).scopes;
+            } catch {
+              organizationError = '名册暂时无法读取，请刷新重试。';
+            }
+          }
+          // Knowledge records carry the saved text and citations once. Claims add only their current assessment.
+          if (section === 'graph' || section === 'knowledge') {
+            value.claims = value.claims.map(
+              ({
+                id,
+                effectiveState,
+                applicability,
+                usable,
+                pendingReview,
+                answerPolicy,
+                limitations,
+                organizationHistory,
+              }) => ({
+                id,
+                effectiveState,
+                applicability,
+                usable,
+                pendingReview,
+                answerPolicy,
+                limitations,
+                organizationHistory,
+              })
+            );
+            value.claimAssessments = true;
+          }
+          return {
+            ...value,
+            teamScopes,
+            organizationError,
+            agent: agent.repo.definition(),
+            pendingCount: review?.count,
+            hasActiveRuns,
+            revision,
+            session: nonce,
+          };
+        },
       });
     }
     if (req.method === 'GET' && url.pathname === '/api/bootstrap') {
@@ -1578,7 +1624,7 @@ const server = http.createServer(async (req, res) => {
       );
       res.writeHead(200, {
         'Content-Type': file.mime || media.mime,
-        'Cache-Control': 'private, max-age=3600',
+        'Cache-Control': 'private, max-age=31536000, immutable',
       });
       return res.end(file.bytes);
     }
@@ -1593,7 +1639,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
         'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(item.name || 'attachment')}`,
-        'Cache-Control': 'private, max-age=3600',
+        'Cache-Control': 'private, max-age=31536000, immutable',
       });
       return res.end(file.bytes);
     }
@@ -1948,8 +1994,7 @@ const server = http.createServer(async (req, res) => {
     const sharedModule = browserModuleFile(url.pathname);
     if (req.method === 'GET' && (sharedModule || Object.hasOwn(files, url.pathname))) {
       const [name, type] = sharedModule ? [sharedModule, 'text/javascript'] : files[url.pathname];
-      res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8`, 'Cache-Control': 'no-cache' });
-      return res.end(readFileSync(join(here, sharedModule ? '' : 'public', name)));
+      return sendStaticAsset(req, res, sharedModule ? name : join('public', name), type);
     }
     throw new AppError('页面不存在', 404);
   } catch (e) {
@@ -1957,6 +2002,8 @@ const server = http.createServer(async (req, res) => {
     if (!e.status) console.error('request failed', e.name);
   }
 });
+server.keepAliveTimeout = 120_000;
+server.headersTimeout = 125_000;
 server.listen(port, '127.0.0.1', () => {
   const bound = server.address().port;
   console.log(`陆离工作台 http://127.0.0.1:${bound}`);

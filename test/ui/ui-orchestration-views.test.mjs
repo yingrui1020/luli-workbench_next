@@ -113,7 +113,7 @@ test('配置抽屉省去本体勾选，保留必读上下文和保存版本', ()
   assert.match(markup, /name="context:extra"><span>资料原图/);
   assert.match(markup, /只读 · 指南[\s\S]*可写 · 批次记录[\s\S]*禁止 · 知识正文/);
   assert.match(markup, /name="model" disabled/);
-  assert.match(markup, /name="rule:concurrencyLimit" type="number" min="1" max="10"/);
+  assert.match(markup, /name="rule:concurrencyLimit" type="number" min="1" max="24"/);
   assert.match(
     agentConfigView(reviewer, { defaults, ontologies }),
     /name="rule:maxReworkRounds".*max="5"/

@@ -155,9 +155,11 @@ export class DataStore {
       writeFileSync(this.lockFd, String(process.pid));
     }
     this.db = new DatabaseSync(join(runtime, 'data.sqlite'), { readOnly });
-    this.db.exec('PRAGMA busy_timeout=5000;');
+    this.db.exec(
+      'PRAGMA busy_timeout=15000; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;'
+    );
     if (!readOnly) {
-      this.db.exec(`PRAGMA journal_mode=WAL;
+      this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
         CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY,identity TEXT NOT NULL UNIQUE,payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS source_aliases(id TEXT PRIMARY KEY,source_id TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS material_entries(source_id TEXT PRIMARY KEY,material_id TEXT NOT NULL,proof TEXT NOT NULL);

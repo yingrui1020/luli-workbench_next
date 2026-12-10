@@ -24,6 +24,11 @@ import {
   createViewMemory,
   primaryView,
 } from '../core/workspace-state.mjs';
+import {
+  getCachedWorkspace,
+  putCachedWorkspace,
+  invalidateWorkspaceCache,
+} from '../core/workspace-cache.mjs';
 import { typeName, knowledgeRefs, knowledgeTypeName } from './ontology-model.mjs';
 import {
   escape as e,
@@ -228,12 +233,46 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     }
     return value;
   }
+  let lastWorkspaceEtag = null;
+  function hydrateClaims(data) {
+    if (!data?.claimAssessments) return data;
+    const byId = new Map(data.records.map(record => [record.id, record]));
+    return {
+      ...data,
+      claims: data.claims.map(assessment => ({ ...byId.get(assessment.id), ...assessment })),
+    };
+  }
+  async function fetchWorkspaceWithEtag(path, etag) {
+    const headers = etag ? { 'If-None-Match': etag } : {};
+    const response = await fetch(path, { method: 'GET', headers });
+    if (response.status === 304)
+      return { notModified: true, etag: response.headers.get('etag') || etag };
+    if (response.status === 404 && /^\/api\/workspace(?:\?|\/knowledge-options\?)/.test(path)) {
+      const data = await api(
+        '/api/bootstrap?ontology=' +
+          encodeURIComponent(
+            new URL(path, location.origin).searchParams.get('ontology') || state.ontology
+          )
+      );
+      return { notModified: false, data, etag: null };
+    }
+    const value = await response.json();
+    if (!response.ok) {
+      const failure = Error(String(value.error || '操作未完成').replaceAll('知识条目', '知识'));
+      failure.status = response.status;
+      throw failure;
+    }
+    return { notModified: false, data: value, etag: response.headers.get('etag') };
+  }
   async function command(input, generation = state.data.publication.generation) {
-    return api('/api/command', {
+    const result = await api('/api/command', {
       ...input,
       expectedGeneration: generation,
       operationId: crypto.randomUUID(),
     });
+    invalidateWorkspaceCache(state.ontology);
+    lastWorkspaceEtag = null;
+    return result;
   }
   function readUrl() {
     const params = new URLSearchParams(location.hash.slice(1));
@@ -280,32 +319,47 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
         ))
     );
   }
+  async function checkRevisionNow() {
+    if (!active || (typeof document !== 'undefined' && document.hidden)) return;
+    const current = serial;
+    try {
+      if (editingPage()) {
+        schedulePoll();
+        return;
+      }
+      if (!state.data?.revision || onRunHistory()) {
+        await load({ quiet: true });
+        return;
+      }
+      const section = pageSection();
+      const latest = await api(
+        '/api/workspace/revision?ontology=' +
+          encodeURIComponent(state.ontology) +
+          '&section=' +
+          encodeURIComponent(section)
+      );
+      if (current !== serial || !active) return;
+      if (latest.revision !== state.data?.revision) await load({ quiet: true });
+      else if (latest.hasActiveRuns) schedulePoll();
+    } catch (err) {
+      if (active && current === serial) {
+        toast(err.message);
+        schedulePoll();
+      }
+    }
+  }
   function schedulePoll() {
     clearTimeout(poll);
-    poll = setTimeout(async () => {
-      const current = serial;
-      try {
-        if (editingPage()) {
-          schedulePoll();
-          return;
-        }
-        if (!state.data?.revision || onRunHistory()) {
-          await load({ quiet: true });
-          return;
-        }
-        const latest = await api(
-          '/api/workspace/revision?ontology=' + encodeURIComponent(state.ontology)
-        );
-        if (current !== serial || !active) return;
-        if (latest.revision !== state.data?.revision) await load({ quiet: true });
-        else if (latest.hasActiveRuns) schedulePoll();
-      } catch (err) {
-        if (active && current === serial) {
-          toast(err.message);
-          schedulePoll();
-        }
-      }
-    }, 5000);
+    if (typeof document !== 'undefined' && document.hidden) return;
+    poll = setTimeout(checkRevisionNow, 5000);
+  }
+  function onVisibilityChange() {
+    if (!active) return;
+    if (document.hidden) {
+      clearTimeout(poll);
+    } else {
+      checkRevisionNow();
+    }
   }
   function pageSection() {
     if (state.view === 'agents') return 'agents';
@@ -356,23 +410,63 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     const agentPage = section === 'agents' && !state.source;
     const historyPage = agentPage && onRunHistory();
     const cached = historyPage && reuseHistory && dataKey === key;
+    const useIdbCache = !agentPage && !cached;
+    const cachedEntry = useIdbCache ? await getCachedWorkspace(key) : null;
+    if (version !== serial) return;
+    let paintedFromCache = false;
+    if (cachedEntry?.data && !quiet && !state.source && active) {
+      const preview = hydrateClaims(structuredClone(cachedEntry.data));
+      preview.knowledgeTypes ||= KNOWLEDGE_TYPES;
+      state.data = preview;
+      dataOntology = ontology;
+      dataKey = key;
+      if (preview.session && !state.session) state.session = preview.session;
+      if (!state.graphKinds.length && !new URLSearchParams(location.hash.slice(1)).has('kinds'))
+        state.graphKinds = types().map(type => type.typeKey);
+      if (state.view !== 'graph' || workspace.graph) {
+        render();
+        paintedFromCache = true;
+      }
+    }
+    const workspacePath = agentPage
+      ? '/api/agent/workspace' + query + '&deferPending=1'
+      : '/api/workspace' +
+        query +
+        '&section=' +
+        encodeURIComponent(section) +
+        '&id=' +
+        encodeURIComponent(state.id);
+    const requestEtag = useIdbCache
+      ? cachedEntry?.etag || (dataKey === key ? lastWorkspaceEtag : null)
+      : null;
     const workspaceRequest = cached
-      ? state.data
-      : api(
-          agentPage
-            ? '/api/agent/workspace' + query + '&deferPending=1'
-            : '/api/workspace' +
-                query +
-                '&section=' +
-                encodeURIComponent(section) +
-                '&id=' +
-                encodeURIComponent(state.id)
-        );
+      ? { notModified: false, data: state.data, etag: lastWorkspaceEtag }
+      : useIdbCache
+        ? fetchWorkspaceWithEtag(workspacePath, requestEtag)
+        : api(workspacePath).then(data => ({ notModified: false, data, etag: null }));
     const requests = [
-      Promise.resolve(workspaceRequest).then(async data => {
-        if ((!agentPage && !fullWorkspace) || data.agents != null) return data;
-        const directory = await readAgentDirectory(api);
-        return directory ? { ...data, ...directory } : data;
+      Promise.resolve(workspaceRequest).then(async result => {
+        if (result.notModified) {
+          let base = cachedEntry?.data ? structuredClone(cachedEntry.data) : state.data;
+          if (base && !base.session && !state.session) {
+            const sessionInfo = await api('/api/session');
+            base.session = sessionInfo.session;
+          }
+          if (fullWorkspace && base && base.agents == null) {
+            const directory = await readAgentDirectory(api);
+            if (directory) base = { ...base, ...directory };
+          }
+          return { notModified: true, data: base, etag: result.etag };
+        }
+        let data = result.data;
+        if (useIdbCache && data?.revision) {
+          putCachedWorkspace(key, { etag: result.etag, revision: data.revision, data });
+        }
+        if ((agentPage || fullWorkspace) && data.agents == null) {
+          const directory = await readAgentDirectory(api);
+          if (directory) data = { ...data, ...directory };
+        }
+        return { notModified: false, data, etag: result.etag };
       }),
       historyPage && (!reuseHistory || indexOntology !== ontology)
         ? loadHistoryIndex(ontology)
@@ -415,11 +509,14 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
       throw err;
     }
     if (version !== serial) return;
-    const [data, index, detail, network] = result;
+    const [workspaceResult, index, detail, network] = result;
+    let data = workspaceResult.data;
+    if (useIdbCache) lastWorkspaceEtag = workspaceResult.etag || null;
     if (network) networkModule = network;
-    if (data.claimAssessments) {
-      const byId = new Map(data.records.map(record => [record.id, record]));
-      data.claims = data.claims.map(assessment => ({ ...byId.get(assessment.id), ...assessment }));
+    if (!workspaceResult.notModified || !paintedFromCache) {
+      data = hydrateClaims(data);
+    } else if (data?.claimAssessments) {
+      data = state.data;
     }
     state.data = data;
     dataOntology = ontology;
@@ -482,7 +579,12 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     if (state.source) await loadReading();
     if (version !== serial) return;
     const deferRender = quiet && editingPage();
-    if (active && !deferRender) render();
+    if (
+      active &&
+      !deferRender &&
+      !(workspaceResult.notModified && paintedFromCache && !state.source && !network)
+    )
+      render();
     if (active && data.revision && data.pendingCount === undefined) {
       const stamp = ontology + '/' + data.revision;
       if (pendingRequest?.stamp !== stamp)
@@ -1600,6 +1702,7 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     },
     async activate() {
       active = true;
+      document.addEventListener('visibilitychange', onVisibilityChange);
       agentConfig.close({ returnBack: false });
       agentTasks.close();
       agentModels.close();
@@ -1639,6 +1742,7 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
       }
     },
     deactivate() {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       runHistory.close();
       agentConfig.close({ returnBack: false });
       agentTasks.close();

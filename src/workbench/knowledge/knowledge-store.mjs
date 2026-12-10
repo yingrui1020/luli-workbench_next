@@ -2040,9 +2040,20 @@ export class KnowledgeStore extends Store {
     if (!policy?.enabled && (!policy?.overviewEnabled || !policy.overview_run)) return [];
     const current = new Map(this.snapshot.records.map(r => [r.id, r])),
       history = this.#generationHistoryCache();
+    const hasRunIndexCols = this.db
+      .prepare('PRAGMA table_info(agent_runs)')
+      .all()
+      .some(col => col.name === 'has_distinct_review');
     const rows = this.db
       .prepare(
-        `WITH eligible AS MATERIALIZED (
+        hasRunIndexCols
+          ? `WITH eligible AS MATERIALIZED (
+      SELECT id FROM agent_runs WHERE ontology=? AND status IN ('completed','partial') AND legacy=0
+      AND has_distinct_review=1
+      AND epoch=? AND (?=1 OR id=?))
+      SELECT p.payload FROM proposals p JOIN eligible r ON r.id=json_extract(p.payload,'$.runId')
+      WHERE p.ontology=? AND p.state='pending' ORDER BY p.rowid`
+          : `WITH eligible AS MATERIALIZED (
       SELECT id FROM agent_runs WHERE ontology=? AND status IN ('completed','partial') AND COALESCE(json_extract(payload,'$.legacy'),0)=0
       AND json_extract(payload,'$.qualityReview.threadId') IS NOT NULL AND json_extract(payload,'$.qualityReview.threadId') IS NOT json_extract(payload,'$.threadId')
       AND COALESCE(json_extract(payload,'$.epoch'),0)=? AND (?=1 OR id=?))

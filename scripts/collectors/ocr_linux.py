@@ -8,8 +8,8 @@ def recognize_all(paths):
         from PIL import Image
         from rapidocr_onnxruntime import RapidOCR
     except Exception:
-        for _ in paths:
-            print(json.dumps({'ok': False, 'error': '图片文字识别不可用'}, ensure_ascii=False))
+        for path in paths:
+            print(json.dumps({'path': path, 'ok': False, 'error': '图片文字识别不可用'}, ensure_ascii=False))
         return
 
     engine = RapidOCR()
@@ -47,7 +47,7 @@ def recognize_all(paths):
                 )
             )
         except Exception:
-            print(json.dumps({'ok': False, 'error': '图片文字识别失败'}, ensure_ascii=False))
+            print(json.dumps({'path': path, 'ok': False, 'error': '图片文字识别失败'}, ensure_ascii=False))
 
 
 if __name__ == '__main__':

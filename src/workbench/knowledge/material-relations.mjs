@@ -125,13 +125,20 @@ export class MaterialRelations {
   }
   runs(ontology, sourceId, snapshotId) {
     if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='agent_runs'").get()) return [];
+    const hasSnapshots = !!this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE name='agent_run_snapshots'")
+      .get();
     return this.db
       .prepare(
-        'SELECT id,status,created_at,payload FROM agent_runs WHERE ontology=? ORDER BY created_at DESC'
+        hasSnapshots
+          ? 'SELECT a.id,a.status,a.created_at,a.payload,s.payload AS snapshot FROM agent_runs a LEFT JOIN agent_run_snapshots s ON s.run_id=a.id WHERE a.ontology=? ORDER BY a.created_at DESC'
+          : 'SELECT id,status,created_at,payload FROM agent_runs WHERE ontology=? ORDER BY created_at DESC'
       )
       .all(ontology)
       .flatMap(row => {
-        const r = JSON.parse(row.payload);
+        const r = row.snapshot
+          ? { ...JSON.parse(row.snapshot), ...JSON.parse(row.payload) }
+          : JSON.parse(row.payload);
         if (r.legacy || r.taskType === 'overview') return [];
         const versions = r.materialManifest?.versions?.length
           ? r.materialManifest.versions

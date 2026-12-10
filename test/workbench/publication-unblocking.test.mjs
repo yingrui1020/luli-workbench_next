@@ -1249,14 +1249,14 @@ test('4.1, 4.2 & 4.3: derived 快照仅留最近 5 个（重置亦清理）、Ma
   };
   const mirror = new MaterialMirror(mirrorRoot, fakeClient);
   assert.ok(mirror.cache instanceof BoundedCache);
-  assert.equal(mirror.cache.maxEntries, 128);
+  assert.equal(mirror.cache.maxEntries, 512);
 
-  for (let i = 0; i < 160; i++) {
+  for (let i = 0; i < 550; i++) {
     mirror.cache.set('k-' + i, { idx: i });
   }
-  assert.equal(mirror.cache.size, 128);
+  assert.equal(mirror.cache.size, 512);
   assert.equal(mirror.cache.has('k-0'), false);
-  assert.equal(mirror.cache.has('k-159'), true);
+  assert.equal(mirror.cache.has('k-549'), true);
 
   await mirror.refresh();
   const firstStat = statSync(mirror.stateFile, { bigint: true });

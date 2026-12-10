@@ -14,10 +14,11 @@ import { projectSnapshot } from '../../materials/store/material-read-scope.mjs';
 import { selectedChatAssets } from '../../shared/chat-assets.mjs';
 
 const digest = /^[a-f0-9]{64}$/;
+const mirrorCacheMb = Math.max(32, Number(process.env.LULI_MIRROR_CACHE_MB) || 256);
 const mirrorCacheLimits = {
-  maxBytes: 64 * 1024 ** 2,
+  maxBytes: mirrorCacheMb * 1024 ** 2,
   maxEntryBytes: 32 * 1024 ** 2,
-  maxEntries: 128,
+  maxEntries: 512,
 };
 function atomic(path, value) {
   const temporary = path + '.' + randomUUID() + '.pending';

@@ -71,13 +71,20 @@ export class OntologyExtraction {
     }
     const pausedByTarget = new Map();
     if (this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='agent_runs'").get()) {
+      const hasSnapshots = !!this.store.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE name='agent_run_snapshots'")
+        .get();
       const waitingRows = this.store.db
         .prepare(
-          "SELECT id, payload FROM agent_runs WHERE ontology=? AND status='waiting' ORDER BY updated_at DESC, rowid DESC"
+          hasSnapshots
+            ? "SELECT a.id, a.payload, s.payload AS snapshot FROM agent_runs a LEFT JOIN agent_run_snapshots s ON s.run_id=a.id WHERE a.ontology=? AND a.status='waiting' ORDER BY a.updated_at DESC, a.rowid DESC"
+            : "SELECT id, payload FROM agent_runs WHERE ontology=? AND status='waiting' ORDER BY updated_at DESC, rowid DESC"
         )
         .all(ontologyId);
       for (const row of waitingRows) {
-        const run = JSON.parse(row.payload);
+        const run = row.snapshot
+          ? { ...JSON.parse(row.snapshot), ...JSON.parse(row.payload) }
+          : JSON.parse(row.payload);
         if (
           run.legacy ||
           run.archivedAt ||

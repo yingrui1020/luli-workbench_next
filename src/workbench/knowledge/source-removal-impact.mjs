@@ -161,12 +161,19 @@ export function sourceRemovalImpact(store, sources, at) {
         .all()
         .filter(l => isRemoved(l.source_id))
     : [];
+  const hasSnapshots = validTable('agent_run_snapshots');
   const runs = validTable('agent_runs')
     ? store.db
-        .prepare('SELECT id,ontology,status,payload FROM agent_runs')
+        .prepare(
+          hasSnapshots
+            ? 'SELECT a.id,a.ontology,a.status,a.payload,s.payload AS snapshot FROM agent_runs a LEFT JOIN agent_run_snapshots s ON s.run_id=a.id'
+            : 'SELECT id,ontology,status,payload FROM agent_runs'
+        )
         .all()
         .filter(row => {
-          const p = JSON.parse(row.payload);
+          const p = row.snapshot
+            ? { ...JSON.parse(row.snapshot), ...JSON.parse(row.payload) }
+            : JSON.parse(row.payload);
           return (
             p.sourceIds?.some(isRemoved) ||
             [

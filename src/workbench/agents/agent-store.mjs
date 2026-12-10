@@ -261,7 +261,7 @@ function savedSwitches(items, patch, label) {
 function savedRules(current, patch) {
   if (!isRecord(patch)) throw new AppError('Agent 规则无效');
   for (const [key, value] of Object.entries(patch)) {
-    const max = { concurrencyLimit: 10, maxReworkRounds: 5 }[key];
+    const max = { concurrencyLimit: 24, maxReworkRounds: 5 }[key];
     if (
       !Object.hasOwn(current, key) ||
       (max ? !Number.isInteger(value) || value < 1 || value > max : typeof value !== 'boolean')
@@ -328,6 +328,147 @@ const transitions = {
   waiting: ['queued'],
 };
 
+const RUN_SNAPSHOT_KEYS = ['baseRecords', 'sourceVersions', 'materialManifest', 'sharedPeople'];
+
+export function splitRunPayload(payload) {
+  const light = { ...payload };
+  const snapshot = {};
+  let hasSnapshot = false;
+  for (const key of RUN_SNAPSHOT_KEYS) {
+    if (Object.hasOwn(light, key)) {
+      snapshot[key] = light[key];
+      delete light[key];
+      hasSnapshot = true;
+    }
+  }
+  return { light, snapshot, hasSnapshot };
+}
+
+export function runIndexColumns(payload) {
+  const epoch = Number.isFinite(Number(payload?.epoch)) ? Math.trunc(Number(payload.epoch)) : 0;
+  const legacy = payload?.legacy ? 1 : 0;
+  const revokedMaterial =
+    payload?.revokedMaterial !== undefined &&
+    payload?.revokedMaterial !== null &&
+    payload?.revokedMaterial !== false &&
+    payload?.revokedMaterial !== 0
+      ? 1
+      : 0;
+  const archivedAt = typeof payload?.archivedAt === 'string' ? payload.archivedAt : '';
+  const reviewThread = payload?.qualityReview?.threadId;
+  const hasDistinctReview =
+    reviewThread !== undefined && reviewThread !== null && reviewThread !== payload?.threadId
+      ? 1
+      : 0;
+  const termGaps = Array.isArray(payload?.gaps)
+    ? payload.gaps.filter(g => g && typeof g === 'object' && g.kind === 'term')
+    : [];
+  return {
+    epoch,
+    legacy,
+    revokedMaterial,
+    archivedAt,
+    hasDistinctReview,
+    termGapsJson: termGaps.length ? JSON.stringify(termGaps) : '[]',
+  };
+}
+
+function mergeRunSnapshot(lightPayload, snapshotJson) {
+  const light = JSON.parse(lightPayload);
+  if (!snapshotJson) return light;
+  const snapshot = JSON.parse(snapshotJson);
+  return { ...snapshot, ...light };
+}
+
+function ensureAgentRunsStorageV2(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS agent_run_snapshots(run_id TEXT PRIMARY KEY,payload TEXT NOT NULL);
+  `);
+  const existingCols = new Set(
+    db
+      .prepare('PRAGMA table_info(agent_runs)')
+      .all()
+      .map(col => col.name)
+  );
+  const addCols = [
+    ['epoch', 'INTEGER NOT NULL DEFAULT 0'],
+    ['legacy', 'INTEGER NOT NULL DEFAULT 0'],
+    ['revoked_material', 'INTEGER NOT NULL DEFAULT 0'],
+    ['archived_at', "TEXT NOT NULL DEFAULT ''"],
+    ['has_distinct_review', 'INTEGER NOT NULL DEFAULT 0'],
+    ['term_gaps_json', "TEXT NOT NULL DEFAULT '[]'"],
+  ];
+  for (const [name, def] of addCols) {
+    if (!existingCols.has(name)) db.exec(`ALTER TABLE agent_runs ADD COLUMN ${name} ${def}`);
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS agent_runs_active ON agent_runs(ontology,status,archived_at,revoked_material,legacy);
+    CREATE INDEX IF NOT EXISTS agent_runs_epoch ON agent_runs(ontology,epoch,archived_at,revoked_material);
+    CREATE TRIGGER IF NOT EXISTS agent_runs_sync_payload AFTER UPDATE OF payload ON agent_runs
+    WHEN OLD.payload IS NOT NEW.payload
+      AND (
+        NEW.epoch IS NOT COALESCE(CAST(json_extract(NEW.payload,'$.epoch') AS INTEGER), 0)
+        OR NEW.legacy IS NOT (CASE WHEN COALESCE(json_extract(NEW.payload,'$.legacy'), 0) THEN 1 ELSE 0 END)
+        OR NEW.revoked_material IS NOT (CASE WHEN json_extract(NEW.payload,'$.revokedMaterial') IS NOT NULL AND json_extract(NEW.payload,'$.revokedMaterial') IS NOT 0 THEN 1 ELSE 0 END)
+        OR NEW.archived_at IS NOT COALESCE(CAST(json_extract(NEW.payload,'$.archivedAt') AS TEXT), '')
+        OR NEW.has_distinct_review IS NOT (CASE WHEN json_extract(NEW.payload,'$.qualityReview.threadId') IS NOT NULL AND json_extract(NEW.payload,'$.qualityReview.threadId') IS NOT json_extract(NEW.payload,'$.threadId') THEN 1 ELSE 0 END)
+      )
+    BEGIN
+      UPDATE agent_runs SET
+        epoch = COALESCE(CAST(json_extract(NEW.payload,'$.epoch') AS INTEGER), 0),
+        legacy = CASE WHEN COALESCE(json_extract(NEW.payload,'$.legacy'), 0) THEN 1 ELSE 0 END,
+        revoked_material = CASE WHEN json_extract(NEW.payload,'$.revokedMaterial') IS NOT NULL AND json_extract(NEW.payload,'$.revokedMaterial') IS NOT 0 THEN 1 ELSE 0 END,
+        archived_at = COALESCE(CAST(json_extract(NEW.payload,'$.archivedAt') AS TEXT), ''),
+        has_distinct_review = CASE WHEN json_extract(NEW.payload,'$.qualityReview.threadId') IS NOT NULL AND json_extract(NEW.payload,'$.qualityReview.threadId') IS NOT json_extract(NEW.payload,'$.threadId') THEN 1 ELSE 0 END
+      WHERE id = NEW.id;
+    END;
+  `);
+  const migrated = db
+    .prepare("SELECT value FROM agent_meta WHERE key='agent_runs_storage_v2'")
+    .get()?.value;
+  if (migrated === '1') return;
+  const rows = db.prepare('SELECT id,payload FROM agent_runs').all();
+  const readSnap = db.prepare('SELECT payload FROM agent_run_snapshots WHERE run_id=?');
+  const upsertSnap = db.prepare(
+    'INSERT INTO agent_run_snapshots(run_id,payload) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET payload=excluded.payload'
+  );
+  const updateRunRow = db.prepare(
+    'UPDATE agent_runs SET payload=?,epoch=?,legacy=?,revoked_material=?,archived_at=?,has_distinct_review=?,term_gaps_json=? WHERE id=?'
+  );
+  db.exec('BEGIN');
+  try {
+    for (const row of rows) {
+      const parsed = JSON.parse(row.payload);
+      const { light, snapshot, hasSnapshot } = splitRunPayload(parsed);
+      const cols = runIndexColumns(parsed);
+      if (hasSnapshot) {
+        const existingSnapRow = readSnap.get(row.id);
+        const mergedSnap = existingSnapRow
+          ? { ...JSON.parse(existingSnapRow.payload), ...snapshot }
+          : snapshot;
+        upsertSnap.run(row.id, JSON.stringify(mergedSnap));
+      }
+      updateRunRow.run(
+        JSON.stringify(light),
+        cols.epoch,
+        cols.legacy,
+        cols.revokedMaterial,
+        cols.archivedAt,
+        cols.hasDistinctReview,
+        cols.termGapsJson,
+        row.id
+      );
+    }
+    db.prepare(
+      "INSERT INTO agent_meta VALUES('agent_runs_storage_v2','1') ON CONFLICT(key) DO UPDATE SET value='1'"
+    ).run();
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export class AgentRepository {
   constructor(store, { recover = true } = {}) {
     this.store = store;
@@ -340,7 +481,7 @@ export class AgentRepository {
       CREATE INDEX IF NOT EXISTS agent_batches_recent ON agent_batches(ontology,created_at);
       CREATE INDEX IF NOT EXISTS agent_batches_sync ON agent_batches(sync_run_id);
       CREATE TABLE IF NOT EXISTS agent_source_watermarks(ontology TEXT NOT NULL,source_id TEXT NOT NULL,snapshot_id TEXT,last_message_id TEXT,last_message_at TEXT,updated_at TEXT NOT NULL,PRIMARY KEY(ontology,source_id));
-      CREATE TABLE IF NOT EXISTS agent_runs(id TEXT PRIMARY KEY,ontology TEXT NOT NULL,status TEXT NOT NULL,request_key TEXT UNIQUE NOT NULL,request_hash TEXT NOT NULL,payload TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS agent_runs(id TEXT PRIMARY KEY,ontology TEXT NOT NULL,status TEXT NOT NULL,request_key TEXT UNIQUE NOT NULL,request_hash TEXT NOT NULL,payload TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,epoch INTEGER NOT NULL DEFAULT 0,legacy INTEGER NOT NULL DEFAULT 0,revoked_material INTEGER NOT NULL DEFAULT 0,archived_at TEXT NOT NULL DEFAULT '',has_distinct_review INTEGER NOT NULL DEFAULT 0,term_gaps_json TEXT NOT NULL DEFAULT '[]');
       CREATE INDEX IF NOT EXISTS agent_runs_recent ON agent_runs(ontology,created_at);
       CREATE TABLE IF NOT EXISTS agent_run_events(id INTEGER PRIMARY KEY,run_id TEXT NOT NULL,type TEXT NOT NULL,text TEXT NOT NULL,payload TEXT NOT NULL,created_at TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS agent_run_events_run ON agent_run_events(run_id,id);
@@ -350,6 +491,7 @@ export class AgentRepository {
       CREATE TABLE IF NOT EXISTS agent_read_ledger(run_id TEXT NOT NULL,source_id TEXT NOT NULL,snapshot_id TEXT NOT NULL,kind TEXT NOT NULL,item_id TEXT NOT NULL,PRIMARY KEY(run_id,source_id,snapshot_id,kind,item_id));
       CREATE TABLE IF NOT EXISTS agent_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
     `);
+    ensureAgentRunsStorageV2(this.db);
     if (!this.db.prepare('SELECT 1 FROM agent_versions LIMIT 1').get())
       this.db
         .prepare('INSERT INTO agent_versions VALUES(1,?,?)')
@@ -384,7 +526,7 @@ export class AgentRepository {
     if (recover)
       for (const row of this.db
         .prepare(
-          "SELECT id,ontology FROM agent_runs WHERE status='interrupted' AND json_extract(payload,'$.trigger')=? AND json_extract(payload,'$.revokedMaterial') IS NULL AND json_extract(payload,'$.archivedAt') IS NULL"
+          "SELECT id,ontology FROM agent_runs WHERE status='interrupted' AND json_extract(payload,'$.trigger')=? AND revoked_material=0 AND archived_at=''"
         )
         .all(scopeTrigger)) {
         if (scopeEnabled(store.snapshot.records.find(r => r.id === row.ontology)))
@@ -803,18 +945,35 @@ export class AgentRepository {
         decisions: applicableDecisions(this.store, ontology.id, guide.businesses),
       };
     }
+    const { light, snapshot, hasSnapshot } = splitRunPayload(payload);
+    const cols = runIndexColumns(payload);
     this.db
-      .prepare('INSERT INTO agent_runs VALUES(?,?,?,?,?,?,?,?)')
+      .prepare(
+        'INSERT INTO agent_runs(id,ontology,status,request_key,request_hash,payload,created_at,updated_at,epoch,legacy,revoked_material,archived_at,has_distinct_review,term_gaps_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+      )
       .run(
         id,
         clean.ontologyId,
         'queued',
         requestKey,
         requestHash,
-        JSON.stringify(payload),
+        JSON.stringify(light),
         createdAt,
-        createdAt
+        createdAt,
+        cols.epoch,
+        cols.legacy,
+        cols.revokedMaterial,
+        cols.archivedAt,
+        cols.hasDistinctReview,
+        cols.termGapsJson
       );
+    if (hasSnapshot) {
+      this.db
+        .prepare(
+          'INSERT INTO agent_run_snapshots(run_id,payload) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET payload=excluded.payload'
+        )
+        .run(id, JSON.stringify(snapshot));
+    }
     this.log(
       id,
       'created',
@@ -826,11 +985,19 @@ export class AgentRepository {
     );
     return this.getRun(id);
   }
-  getRun(id) {
-    const row = this.db.prepare('SELECT * FROM agent_runs WHERE id=?').get(id);
+  getRun(id, { includeSnapshot = true } = {}) {
+    const row = includeSnapshot
+      ? this.db
+          .prepare(
+            'SELECT a.id,a.status,a.payload,a.created_at,a.updated_at,s.payload AS snapshot FROM agent_runs a LEFT JOIN agent_run_snapshots s ON s.run_id=a.id WHERE a.id=?'
+          )
+          .get(id)
+      : this.db
+          .prepare('SELECT id,status,payload,created_at,updated_at FROM agent_runs WHERE id=?')
+          .get(id);
     if (!row) throw new AppError('任务不存在', 404);
     return {
-      ...JSON.parse(row.payload),
+      ...(includeSnapshot ? mergeRunSnapshot(row.payload, row.snapshot) : JSON.parse(row.payload)),
       id: row.id,
       status: row.status,
       createdAt: row.created_at,
@@ -838,7 +1005,7 @@ export class AgentRepository {
     };
   }
   updateRun(id, patch) {
-    const current = this.getRun(id);
+    const current = this.getRun(id, { includeSnapshot: false });
     const status = patch.status || current.status;
     if (status !== current.status && !transitions[current.status]?.includes(status))
       throw new AppError(
@@ -851,15 +1018,49 @@ export class AgentRepository {
       current.qualityReview.verdict !== 'running'
         ? [...(current.reviewHistory || []), current.qualityReview]
         : current.reviewHistory;
-    const payload = { ...current, ...patch, ...(reviewHistory ? { reviewHistory } : {}) };
+    const { light: lightPatch, snapshot: snapshotPatch, hasSnapshot } = splitRunPayload(patch);
+    const payload = { ...current, ...lightPatch, ...(reviewHistory ? { reviewHistory } : {}) };
     for (const key of ['id', 'status', 'createdAt', 'updatedAt']) delete payload[key];
+    const cols = runIndexColumns(payload);
     this.db
-      .prepare('UPDATE agent_runs SET status=?,payload=?,updated_at=? WHERE id=?')
-      .run(status, JSON.stringify(payload), now(), id);
+      .prepare(
+        'UPDATE agent_runs SET status=?,payload=?,updated_at=?,epoch=?,legacy=?,revoked_material=?,archived_at=?,has_distinct_review=?,term_gaps_json=? WHERE id=?'
+      )
+      .run(
+        status,
+        JSON.stringify(payload),
+        now(),
+        cols.epoch,
+        cols.legacy,
+        cols.revokedMaterial,
+        cols.archivedAt,
+        cols.hasDistinctReview,
+        cols.termGapsJson,
+        id
+      );
+    if (hasSnapshot) {
+      const existingSnapRow = this.db
+        .prepare('SELECT payload FROM agent_run_snapshots WHERE run_id=?')
+        .get(id);
+      const mergedSnap = existingSnapRow
+        ? { ...JSON.parse(existingSnapRow.payload), ...snapshotPatch }
+        : snapshotPatch;
+      this.db
+        .prepare(
+          'INSERT INTO agent_run_snapshots(run_id,payload) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET payload=excluded.payload'
+        )
+        .run(id, JSON.stringify(mergedSnap));
+    }
     return this.getRun(id);
   }
-  listRuns({ ontologyId = null, limit = 30, before = null, includeArchived = false } = {}) {
-    const where = includeArchived ? [] : ["json_extract(payload,'$.archivedAt') IS NULL"],
+  listRuns({
+    ontologyId = null,
+    limit = 30,
+    before = null,
+    includeArchived = false,
+    includeSnapshot = false,
+  } = {}) {
+    const where = includeArchived ? [] : ["archived_at=''"],
       args = [];
     if (ontologyId) {
       where.push('ontology=?');
@@ -874,7 +1075,7 @@ export class AgentRepository {
         `SELECT id FROM agent_runs ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC,id DESC LIMIT ?`
       )
       .all(...args, Math.min(100, Math.max(1, Number(limit) || 30)))
-      .map(r => this.getRun(r.id));
+      .map(r => this.getRun(r.id, { includeSnapshot }));
   }
   nextRun(exclude = []) {
     const excluded = exclude.length
@@ -883,10 +1084,10 @@ export class AgentRepository {
     // Keep revisions of one source in arrival order while workers take other sources in parallel.
     const row = this.db
       .prepare(
-        `SELECT a.id FROM agent_runs a WHERE a.status='queued' AND json_extract(a.payload,'$.archivedAt') IS NULL
+        `SELECT a.id FROM agent_runs a WHERE a.status='queued' AND a.archived_at=''
       AND (json_extract(a.payload,'$.trigger') IS NOT ? OR NOT EXISTS (
         SELECT 1 FROM agent_runs b WHERE b.ontology=a.ontology AND b.rowid<a.rowid AND b.status IN ('queued','reading','running')
-        AND json_extract(b.payload,'$.trigger')=? AND json_extract(b.payload,'$.archivedAt') IS NULL
+        AND json_extract(b.payload,'$.trigger')=? AND b.archived_at=''
         AND json_extract(b.payload,'$.sourceIds[0]')=json_extract(a.payload,'$.sourceIds[0]')))
       ` +
           excluded +
@@ -1029,14 +1230,16 @@ export class AgentRepository {
     }
     const rows = this.db
       .prepare(
-        `SELECT payload,updated_at FROM agent_runs
-      WHERE ontology=? AND status='completed' AND json_extract(payload,'$.archivedAt') IS NULL
-        AND json_extract(payload,'$.taskType') IS NOT 'overview'
-      ORDER BY updated_at DESC,rowid DESC`
+        `SELECT a.payload,s.payload AS snapshot,a.updated_at FROM agent_runs a
+      LEFT JOIN agent_run_snapshots s ON s.run_id=a.id
+      WHERE a.ontology=? AND a.status='completed' AND a.archived_at=''
+        AND json_extract(a.payload,'$.taskType') IS NOT 'overview'
+      ORDER BY a.updated_at DESC,a.rowid DESC`
       )
       .iterate(ontologyId);
     for (const row of rows) {
-      const versions = (JSON.parse(row.payload).sourceVersions || []).filter(
+      const merged = mergeRunSnapshot(row.payload, row.snapshot);
+      const versions = (merged.sourceVersions || []).filter(
         version =>
           version.snapshotId &&
           (!version.kind || version.kind === 'chat') &&

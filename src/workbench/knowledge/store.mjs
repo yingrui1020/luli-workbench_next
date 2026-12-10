@@ -174,7 +174,8 @@ export class Store {
     this.repo = join(root, 'knowledge', 'repository.git');
     if (!existsSync(this.repo)) execFileSync('git', ['init', '--bare', '--quiet', this.repo]);
     this.db = new DatabaseSync(join(root, 'runtime', 'runtime.sqlite'));
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+    this.db
+      .exec(`PRAGMA busy_timeout=15000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456; PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS publication(singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation INTEGER,commit_id TEXT,index_id TEXT,created_at TEXT);
       CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,ontology TEXT,payload TEXT,state TEXT,updated_at TEXT);
       CREATE INDEX IF NOT EXISTS proposal_run_lookup ON proposals(json_extract(payload,'$.runId'));

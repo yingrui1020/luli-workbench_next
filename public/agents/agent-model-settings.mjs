@@ -366,7 +366,7 @@ const switchField = (name, label, checked, disabled = false) =>
   `<label class="checkbox"><input type="checkbox" name="${e(name)}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}><span>${e(label)}</span></label>`;
 
 const numericRules = {
-  concurrencyLimit: ['Agent 并发上限', 10],
+  concurrencyLimit: ['Agent 并发上限', 24],
   maxReworkRounds: ['返工轮次上限', 5],
 };
 const booleanRules = {

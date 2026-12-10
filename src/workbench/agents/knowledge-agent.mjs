@@ -393,10 +393,12 @@ export class KnowledgeAgent extends AgentRuntime {
         if (
           run.materialCursor !== undefined &&
           ['completed', 'partial'].includes(run.status) &&
-          !run.materialEventsAcknowledged &&
-          !this.coverage(run).some(gap => gap.unread || gap.scopeChanged)
-        )
-          this.checkpointInputs(run);
+          !run.materialEventsAcknowledged
+        ) {
+          const full = this.repo.getRun(run.id);
+          if (!this.coverage(full).some(gap => gap.unread || gap.scopeChanged))
+            this.checkpointInputs(full);
+        }
   }
 
   create(input, options) {
@@ -2807,15 +2809,22 @@ export class KnowledgeAgent extends AgentRuntime {
       );
       for (const row of this.store.db
         .prepare(
-          "SELECT p.payload FROM proposals p JOIN agent_runs a ON a.id=json_extract(p.payload,'$.runId') WHERE p.ontology=? AND p.state='pending' AND a.status NOT IN ('stopped','failed') AND coalesce(json_extract(a.payload,'$.archivedAt'),'')='' AND coalesce(json_extract(a.payload,'$.revokedMaterial'),0)=0"
+          `WITH active_runs AS MATERIALIZED (
+            SELECT id FROM agent_runs
+            WHERE ontology=? AND status NOT IN ('stopped','failed') AND archived_at='' AND revoked_material=0
+          )
+          SELECT p.payload FROM proposals p
+          JOIN active_runs a ON a.id=json_extract(p.payload,'$.runId')
+          WHERE p.ontology=? AND p.state='pending'`
         )
-        .iterate(run.ontologyId))
+        .iterate(run.ontologyId, run.ontologyId))
         collect(JSON.parse(row.payload).records, 'candidate');
       const pastMentions = [];
       const history = this.store.db
-        .prepare(`SELECT g.value FROM agent_runs a,json_each(a.payload,'$.gaps') g WHERE a.ontology=? AND a.id<>?
-        AND coalesce(json_extract(a.payload,'$.epoch'),0)=? AND json_extract(a.payload,'$.revokedMaterial') IS NULL AND json_extract(a.payload,'$.archivedAt') IS NULL
-        AND json_extract(g.value,'$.kind')='term' AND lower(json_extract(g.value,'$.term'))=? ORDER BY a.rowid DESC`);
+        .prepare(`SELECT g.value FROM agent_runs a,json_each(a.term_gaps_json) g
+        WHERE a.ontology=? AND a.id<>?
+        AND a.epoch=? AND a.revoked_material=0 AND a.archived_at='' AND a.term_gaps_json<>'[]'
+        AND lower(json_extract(g.value,'$.term'))=? ORDER BY a.rowid DESC`);
       for (const { value } of history.iterate(run.ontologyId, run.id, run.epoch || 0, query)) {
         const gap = JSON.parse(value);
         if (

@@ -132,7 +132,84 @@ def comments(kind,token):
         except Exception as e:errors.append(str(e))
     return list(threads.values()),original,errors
 
-def media_one(c,assets):
+def _apply_ocr_result(item, ocr, error_message='文字识别失败，可查看原图'):
+    if isinstance(ocr, dict) and ocr.get('ok'):
+        asset_version = item.get('version') or (item.get('asset') or '').split('.')[0]
+        item['ocr'] = {
+            'method': ocr.get('method') or 'macOS Vision',
+            'capturedAt': now(),
+            'lines': ocr.get('lines', []),
+            'assetVersion': asset_version,
+        }
+        item.pop('ocrError', None)
+    else:
+        item['ocrError'] = error_message
+    width, height = item.get('width'), item.get('height')
+    if (
+        isinstance(width, int)
+        and isinstance(height, int)
+        and width < 72
+        and height < 72
+        and item.get('type') != 'whiteboard'
+        and not item.get('ocr', {}).get('lines')
+    ):
+        item['decorative'] = True
+    else:
+        item.pop('decorative', None)
+
+def run_ocr_batch(entries, binary=None):
+    """Run image-ocr once for a batch of (media_dict, asset_path, error_message) tuples."""
+    if not entries:
+        return
+    ocr_bin = pathlib.Path(binary) if binary is not None else pathlib.Path(__file__).with_name('image-ocr')
+    if not ocr_bin.exists():
+        for item, _, _ in entries:
+            width, height = item.get('width'), item.get('height')
+            if (
+                isinstance(width, int)
+                and isinstance(height, int)
+                and width < 72
+                and height < 72
+                and item.get('type') != 'whiteboard'
+                and not item.get('ocr', {}).get('lines')
+            ):
+                item['decorative'] = True
+        return
+    unique_paths = list(dict.fromkeys(str(path) for _, path, _ in entries))
+    results_by_path = {}
+    try:
+        timeout = max(120, min(600, 45 * len(unique_paths)))
+        completed = subprocess.run([str(ocr_bin), *unique_paths], capture_output=True, text=True, timeout=timeout)
+        raw_lines = [line.strip() for line in (completed.stdout or '').splitlines() if line.strip()]
+        parsed_lines = []
+        for line in raw_lines:
+            try:
+                parsed_lines.append(json.loads(line))
+            except Exception:
+                parsed_lines.append(None)
+        for idx, parsed in enumerate(parsed_lines):
+            if not isinstance(parsed, dict):
+                continue
+            path_key = parsed.get('path')
+            if isinstance(path_key, str) and path_key in unique_paths:
+                results_by_path[path_key] = parsed
+            elif len(parsed_lines) == len(unique_paths) and idx < len(unique_paths):
+                results_by_path[unique_paths[idx]] = parsed
+    except Exception:
+        pass
+    # Fall back per-file only for paths missing from the batch output.
+    for path_str in unique_paths:
+        if path_str in results_by_path:
+            continue
+        try:
+            single = subprocess.run([str(ocr_bin), path_str], capture_output=True, text=True, timeout=120)
+            results_by_path[path_str] = json.loads((single.stdout or '').strip().splitlines()[0])
+        except Exception:
+            results_by_path[path_str] = None
+    for item, path, err_msg in entries:
+        _apply_ocr_result(item, results_by_path.get(str(path)), error_message=err_msg)
+
+def media_one(c,assets,*,run_ocr=True):
     m={**c,'capturedAt':now()};token=c.get('token') or c.get('src')
     if not token or not re.fullmatch(r'[A-Za-z0-9_-]+',token):return {**m,'error':'图片缺少可读取标识'}
     try:
@@ -164,16 +241,8 @@ def media_one(c,assets):
             m.update(asset=name,mime=mime,size=len(data),version=digest)
             dims=image_dimensions(data)
             if dims:m.update(width=dims[0],height=dims[1])
-            binary=pathlib.Path(__file__).with_name('image-ocr')
-            if binary.exists():
-                result=subprocess.run([str(binary),str(dest)],capture_output=True,text=True,timeout=120)
-                try:
-                    ocr=json.loads(result.stdout)
-                    if ocr.get('ok'):m['ocr']={'method':ocr.get('method') or 'macOS Vision','capturedAt':now(),'lines':ocr.get('lines',[]),'assetVersion':digest}
-                    else:m['ocrError']='文字识别失败，可查看原图'
-                except Exception:m['ocrError']='文字识别失败，可查看原图'
-            if dims and dims[0]<72 and dims[1]<72 and c.get('type')!='whiteboard' and not m.get('ocr',{}).get('lines'):
-                m['decorative']=True
+            if run_ocr:
+                run_ocr_batch([(m, dest, '文字识别失败，可查看原图')])
             return m
     except Exception as e:return {**m,'error':str(e)[:200]}
 
@@ -302,20 +371,22 @@ def enrich(source,normalized,data_root,parts=None,reuse_comments=False,*,defer_a
     old={m.get('id'):m for m in normalized.get('media',[]) if m.get('asset') and (assets/m['asset']).exists()}
     def reuse_or_capture(component):
         previous=old.get(component.get('id'))
-        if not previous or (previous.get('token') or previous.get('src'))!=(component.get('token') or component.get('src')):return media_one(component,assets)
+        if not previous or (previous.get('token') or previous.get('src'))!=(component.get('token') or component.get('src')):
+            captured=media_one(component,assets,run_ocr=False)
+            return captured, ('文字识别失败，可查看原图' if captured.get('asset') and not captured.get('error') else None)
         result={**previous,**component}
         if '\ufffd' in json.dumps(result.get('ocr',{}),ensure_ascii=False):
-            binary=pathlib.Path(__file__).with_name('image-ocr');result.pop('ocr',None)
-            if binary.exists():
-                try:
-                    response=subprocess.run([str(binary),str(assets/result['asset'])],capture_output=True,text=True,timeout=120);ocr=json.loads(response.stdout)
-                    if ocr.get('ok'):result['ocr']={'method':ocr.get('method') or 'macOS Vision','capturedAt':now(),'lines':ocr.get('lines',[]),'assetVersion':result['asset'].split('.')[0]}
-                except Exception:result['ocrError']='文字识别待重试，可查看原图'
-        return result
+            result.pop('ocr',None)
+            return result, '文字识别待重试，可查看原图'
+        return result, None
     unique={}
     for c in comps:unique[c.get('id') or c.get('token') or c.get('src')]=c
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        media=list(pool.map(reuse_or_capture,unique.values()))
+        captured_pairs=list(pool.map(reuse_or_capture,unique.values()))
+    media=[item for item,_ in captured_pairs]
+    ocr_queue=[(item, assets/item['asset'], err_msg) for item,err_msg in captured_pairs if err_msg and item.get('asset')]
+    if ocr_queue:
+        run_ocr_batch(ocr_queue)
     normalized['media']=media;normalized['comments']=threads
     if not reuse_comments:normalized.setdefault('original',{})['comments']={'capturedAt':now(),'scope':'all','responses':original}
     blocks=[b for b in normalized['blocks'] if b.get('type') not in ('image-ocr','comment')]

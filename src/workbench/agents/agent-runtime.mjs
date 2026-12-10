@@ -7,7 +7,13 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { AppError, canonical, sha } from '../knowledge/store.mjs';
-import { AgentRepository, ACTIVE_STATES, sourceFingerprint } from './agent-store.mjs';
+import {
+  AgentRepository,
+  ACTIVE_STATES,
+  sourceFingerprint,
+  splitRunPayload,
+  runIndexColumns,
+} from './agent-store.mjs';
 import { safeSourceUrl } from '../../materials/store/source-service.mjs';
 import { CodexRpc, openOntologyThread } from '../../clients/codex-client.mjs';
 import { createBackup } from '../../runtime/backup.mjs';
@@ -221,9 +227,9 @@ export class AgentRuntime {
   ) {
     if (
       concurrency !== null &&
-      (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 10)
+      (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 24)
     )
-      throw new AppError('本体任务并发数须为 1 至 10 的整数');
+      throw new AppError('本体任务并发数须为 1 至 24 的整数');
     this.store = store;
     this.sources = sources;
     this.codeRoot = codeRoot;
@@ -297,18 +303,35 @@ export class AgentRuntime {
       changes: [],
       gaps: [],
     };
+    const { light, snapshot, hasSnapshot } = splitRunPayload(run);
+    const cols = runIndexColumns(run);
     this.repo.db
-      .prepare('INSERT INTO agent_runs VALUES(?,?,?,?,?,?,?,?)')
+      .prepare(
+        'INSERT INTO agent_runs(id,ontology,status,request_key,request_hash,payload,created_at,updated_at,epoch,legacy,revoked_material,archived_at,has_distinct_review,term_gaps_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+      )
       .run(
         id,
         batch.ontologyId,
         'queued',
         requestKey,
         sha(canonical(run)),
-        JSON.stringify(run),
+        JSON.stringify(light),
         at,
-        at
+        at,
+        cols.epoch,
+        cols.legacy,
+        cols.revokedMaterial,
+        cols.archivedAt,
+        cols.hasDistinctReview,
+        cols.termGapsJson
       );
+    if (hasSnapshot) {
+      this.repo.db
+        .prepare(
+          'INSERT INTO agent_run_snapshots(run_id,payload) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET payload=excluded.payload'
+        )
+        .run(id, JSON.stringify(snapshot));
+    }
     this.repo.log(id, 'created', title);
     return this.repo.getRun(id);
   }

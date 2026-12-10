@@ -460,13 +460,27 @@ export function incompatibleCandidateIds(db, ontologyId) {
     versions = new Map();
   if (!ontologyId || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='agent_runs'").get())
     return conflicts;
-  const peers =
-    db.prepare(`SELECT p.payload FROM proposals p JOIN agent_runs r ON r.id=json_extract(p.payload,'$.runId')
+  const hasIndexCols = db
+    .prepare('PRAGMA table_info(agent_runs)')
+    .all()
+    .some(col => col.name === 'revoked_material');
+  const peers = hasIndexCols
+    ? db.prepare(`WITH eligible AS MATERIALIZED (
+      SELECT id FROM agent_runs
+      WHERE ontology=? AND status NOT IN ('stopped','failed')
+        AND revoked_material=0 AND archived_at='' AND legacy=0
+    )
+    SELECT p.payload FROM proposals p JOIN eligible r ON r.id=json_extract(p.payload,'$.runId')
+    WHERE p.ontology=? AND p.state='pending' AND coalesce(json_extract(p.payload,'$.type'),'')<>'conflict'
+    ORDER BY p.rowid`)
+    : db.prepare(`SELECT p.payload FROM proposals p JOIN agent_runs r ON r.id=json_extract(p.payload,'$.runId')
     WHERE p.ontology=? AND p.state='pending' AND coalesce(json_extract(p.payload,'$.type'),'')<>'conflict'
     AND r.status NOT IN ('stopped','failed')
     AND coalesce(json_extract(r.payload,'$.revokedMaterial'),0)=0 AND coalesce(json_extract(r.payload,'$.archivedAt'),'')=''
     AND coalesce(json_extract(r.payload,'$.legacy'),0)=0 ORDER BY p.rowid`);
-  for (const row of peers.iterate(ontologyId)) {
+  for (const row of hasIndexCols
+    ? peers.iterate(ontologyId, ontologyId)
+    : peers.iterate(ontologyId)) {
     for (const r of JSON.parse(row.payload).records) {
       if (conflicts.has(r.id)) continue;
       const merged = mergeReviewedRecord(versions.get(r.id), r);
