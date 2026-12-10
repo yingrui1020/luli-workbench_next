@@ -442,7 +442,11 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
     sectionParts = new Map(),
     reviewedSections = new Set();
   const invoke = async (name, args) => {
-    if (control.stopped || agent.closed || agent.repo.getRun(run.id).status !== 'running')
+    if (
+      control.stopped ||
+      agent.closed ||
+      agent.repo.getRun(run.id, { includeSnapshot: false }).status !== 'running'
+    )
       throw new AppError('审查已停止', 409);
     if (name === 'read_candidates') return packet.read(args);
     if (name === 'review_topic_batch' && topicQueue)
@@ -1219,7 +1223,7 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
         rotatedThread = true;
         agent.repo.updateRun(run.id, {
           qualityReview: {
-            ...agent.repo.getRun(run.id).qualityReview,
+            ...agent.repo.getRun(run.id, { includeSnapshot: false }).qualityReview,
             threadId: connection.threadId,
             threadIds: [...reviewThreadIds],
           },

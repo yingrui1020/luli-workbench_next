@@ -469,6 +469,20 @@ function ensureAgentRunsStorageV2(db) {
   }
 }
 
+const dbSnapshotCaches = new WeakMap();
+function snapshotCacheFor(db) {
+  let state = dbSnapshotCaches.get(db);
+  const version = db.prepare('PRAGMA data_version').get().data_version;
+  if (!state) {
+    state = { version, map: new Map() };
+    dbSnapshotCaches.set(db, state);
+  } else if (state.version !== version) {
+    state.map.clear();
+    state.version = version;
+  }
+  return state.map;
+}
+
 export class AgentRepository {
   constructor(store, { recover = true } = {}) {
     this.store = store;
@@ -973,6 +987,7 @@ export class AgentRepository {
           'INSERT INTO agent_run_snapshots(run_id,payload) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET payload=excluded.payload'
         )
         .run(id, JSON.stringify(snapshot));
+      this.#setCachedSnapshot(id, snapshot);
     }
     this.log(
       id,
@@ -985,19 +1000,42 @@ export class AgentRepository {
     );
     return this.getRun(id);
   }
+  #getCachedSnapshot(id) {
+    const cache = snapshotCacheFor(this.db);
+    if (cache.has(id)) {
+      const value = cache.get(id);
+      cache.delete(id);
+      cache.set(id, value);
+      return value;
+    }
+    const row = this.db.prepare('SELECT payload FROM agent_run_snapshots WHERE run_id=?').get(id);
+    const parsed = row ? JSON.parse(row.payload) : null;
+    if (parsed) this.#setCachedSnapshot(id, parsed);
+    return parsed;
+  }
+  #setCachedSnapshot(id, snapshot) {
+    const cache = snapshotCacheFor(this.db);
+    if (cache.has(id)) cache.delete(id);
+    else if (cache.size >= 32) {
+      cache.delete(cache.keys().next().value);
+    }
+    cache.set(id, snapshot);
+  }
+  #evictCachedSnapshot(id) {
+    snapshotCacheFor(this.db).delete(id);
+  }
   getRun(id, { includeSnapshot = true } = {}) {
-    const row = includeSnapshot
-      ? this.db
-          .prepare(
-            'SELECT a.id,a.status,a.payload,a.created_at,a.updated_at,s.payload AS snapshot FROM agent_runs a LEFT JOIN agent_run_snapshots s ON s.run_id=a.id WHERE a.id=?'
-          )
-          .get(id)
-      : this.db
-          .prepare('SELECT id,status,payload,created_at,updated_at FROM agent_runs WHERE id=?')
-          .get(id);
+    const row = this.db
+      .prepare('SELECT id,status,payload,created_at,updated_at FROM agent_runs WHERE id=?')
+      .get(id);
     if (!row) throw new AppError('任务不存在', 404);
+    const light = JSON.parse(row.payload);
+    const snapshot = includeSnapshot ? this.#getCachedSnapshot(id) : null;
+    if (includeSnapshot && TERMINAL_STATES.includes(row.status)) {
+      this.#evictCachedSnapshot(id);
+    }
     return {
-      ...(includeSnapshot ? mergeRunSnapshot(row.payload, row.snapshot) : JSON.parse(row.payload)),
+      ...(snapshot ? { ...snapshot, ...light } : light),
       id: row.id,
       status: row.status,
       createdAt: row.created_at,
@@ -1022,6 +1060,7 @@ export class AgentRepository {
     const payload = { ...current, ...lightPatch, ...(reviewHistory ? { reviewHistory } : {}) };
     for (const key of ['id', 'status', 'createdAt', 'updatedAt']) delete payload[key];
     const cols = runIndexColumns(payload);
+    const updatedAt = now();
     this.db
       .prepare(
         'UPDATE agent_runs SET status=?,payload=?,updated_at=?,epoch=?,legacy=?,revoked_material=?,archived_at=?,has_distinct_review=?,term_gaps_json=? WHERE id=?'
@@ -1029,7 +1068,7 @@ export class AgentRepository {
       .run(
         status,
         JSON.stringify(payload),
-        now(),
+        updatedAt,
         cols.epoch,
         cols.legacy,
         cols.revokedMaterial,
@@ -1038,20 +1077,31 @@ export class AgentRepository {
         cols.termGapsJson,
         id
       );
+    let snapshot = null;
     if (hasSnapshot) {
-      const existingSnapRow = this.db
-        .prepare('SELECT payload FROM agent_run_snapshots WHERE run_id=?')
-        .get(id);
-      const mergedSnap = existingSnapRow
-        ? { ...JSON.parse(existingSnapRow.payload), ...snapshotPatch }
-        : snapshotPatch;
+      const existing = this.#getCachedSnapshot(id);
+      const mergedSnap = existing ? { ...existing, ...snapshotPatch } : snapshotPatch;
       this.db
         .prepare(
           'INSERT INTO agent_run_snapshots(run_id,payload) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET payload=excluded.payload'
         )
         .run(id, JSON.stringify(mergedSnap));
+      snapshot = mergedSnap;
+      if (TERMINAL_STATES.includes(status)) this.#evictCachedSnapshot(id);
+      else this.#setCachedSnapshot(id, mergedSnap);
+    } else if (TERMINAL_STATES.includes(status)) {
+      snapshot = this.#getCachedSnapshot(id);
+      this.#evictCachedSnapshot(id);
+    } else {
+      snapshot = this.#getCachedSnapshot(id);
     }
-    return this.getRun(id);
+    return {
+      ...(snapshot ? { ...snapshot, ...payload } : payload),
+      id,
+      status,
+      createdAt: current.createdAt,
+      updatedAt,
+    };
   }
   listRuns({
     ontologyId = null,
