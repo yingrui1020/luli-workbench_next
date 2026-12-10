@@ -173,22 +173,31 @@ const orchestrator = new BatchOrchestrator(agent, {
   triggerOverview: (ontologyId, batchId) => publisher.triggerOverview(ontologyId, { batchId }),
   recover: materialConsumption,
 });
-const publicationTimer = automatic
-  ? setInterval(() => {
-      for (const { ontology } of store.db
-        .prepare('SELECT ontology FROM reviewed_publication WHERE enabled=1 OR overview_enabled=1')
-        .all()) {
-        try {
-          publisher.sync(ontology);
-        } catch (error) {
-          store.db
-            .prepare('UPDATE reviewed_publication SET error=? WHERE ontology=?')
-            .run(error.message, ontology);
-        }
+let stopping = false;
+let publicationTimer = null;
+const schedulePublicationSync = (delay = 10000) => {
+  if (!automatic || stopping) return;
+  publicationTimer = setTimeout(() => {
+    publicationTimer = null;
+    if (stopping) return;
+    const started = performance.now();
+    for (const { ontology } of store.db
+      .prepare('SELECT ontology FROM reviewed_publication WHERE enabled=1 OR overview_enabled=1')
+      .all()) {
+      try {
+        publisher.sync(ontology);
+      } catch (error) {
+        store.db
+          .prepare('UPDATE reviewed_publication SET error=? WHERE ontology=?')
+          .run(error.message, ontology);
       }
-    }, 10000)
-  : null;
-publicationTimer?.unref();
+    }
+    const elapsed = performance.now() - started;
+    schedulePublicationSync(Math.min(60000, Math.max(10000, Math.round(elapsed * 4))));
+  }, delay);
+  publicationTimer.unref();
+};
+schedulePublicationSync(10000);
 removalAgent = agent;
 const removalTimer = setInterval(
   () =>
@@ -1953,14 +1962,13 @@ server.listen(port, '127.0.0.1', () => {
   console.log(`陆离工作台 http://127.0.0.1:${bound}`);
   process.send?.({ port: bound });
 });
-let stopping = false;
 async function stop() {
   if (stopping) return;
   stopping = true;
   server.close();
   clearInterval(materialTimer);
   clearInterval(removalTimer);
-  clearInterval(publicationTimer);
+  clearTimeout(publicationTimer);
   clearInterval(rosterTimer);
   await rosterAgent.close();
   await materialOrganizer.close();

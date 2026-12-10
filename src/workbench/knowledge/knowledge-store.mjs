@@ -139,6 +139,18 @@ const forbidden = [
 
 /** All authoritative edits, including agent edits, enter mutate with a server-owned actor. */
 export class KnowledgeStore extends Store {
+  #historyCacheGeneration = null;
+  #historyCache = new Map();
+
+  #generationHistoryCache() {
+    const generation = this.publication().generation;
+    if (this.#historyCacheGeneration !== generation) {
+      this.#historyCacheGeneration = generation;
+      this.#historyCache = new Map();
+    }
+    return this.#historyCache;
+  }
+
   constructor(root, { resetLegacy = false, ...options } = {}) {
     super(root, options);
     this.materialRelations = new MaterialRelations(this);
@@ -2027,7 +2039,7 @@ export class KnowledgeStore extends Store {
     const policy = this.publicationPolicy(ontologyId);
     if (!policy?.enabled && (!policy?.overviewEnabled || !policy.overview_run)) return [];
     const current = new Map(this.snapshot.records.map(r => [r.id, r])),
-      history = new Map();
+      history = this.#generationHistoryCache();
     const rows = this.db
       .prepare(
         `WITH eligible AS MATERIALIZED (
