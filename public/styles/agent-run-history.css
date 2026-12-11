@@ -126,39 +126,49 @@
 .rh-list {
   padding: 0;
 }
+.rh-list td:first-child,
+.rh-list th:first-child {
+  padding-left: 14px;
+}
+.rh-list td:last-child,
+.rh-list th:last-child {
+  padding-right: 14px;
+}
 .rh-list td:first-child {
-  min-width: 10em;
-  max-width: 24ch;
+  min-width: 9em;
+  max-width: 19ch;
 }
 .rh-title-cell .content-link {
   font-weight: 500;
 }
 .rh-batch-sub {
   margin-top: 2px;
-  max-width: 22ch;
+  max-width: 18ch;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .rh-source-col {
   color: var(--text-secondary);
+  font-size: var(--list-support-font);
 }
 .rh-agents-col {
   min-width: 224px;
-  max-width: 288px;
+  max-width: 248px;
 }
 .rh-list .agent-identity-group {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 6px;
+  gap: 4px;
 }
 .rh-list .agent-identity {
   white-space: nowrap;
   flex: none;
+  gap: 3px;
   font-size: var(--list-support-font);
   line-height: var(--list-support-line);
-  padding: 2px 7px 2px 3px;
+  padding: 1px 6px 1px 2px;
   border-radius: var(--radius-tag);
   background: var(--table-heading);
   border: 1px solid var(--row-border);
@@ -168,13 +178,18 @@
   white-space: nowrap;
 }
 .rh-list .agent-identity-icon {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
+}
+.rh-list .agent-identity-icon svg {
+  width: 12px;
+  height: 12px;
 }
 .rh-time-cell {
   display: flex;
   flex-direction: column;
   white-space: nowrap;
+  font-size: var(--list-support-font);
   font-variant-numeric: tabular-nums;
   line-height: 1.35;
 }
@@ -184,18 +199,20 @@
 .rh-table th,
 .rh-table td {
   text-align: left;
-  padding: 10px 12px;
+  padding: 8px;
   border-bottom: 1px solid var(--row-border);
   vertical-align: middle;
 }
 .rh-table th {
   background: var(--table-heading);
   color: var(--text-secondary);
+  font-size: var(--list-support-font);
   font-weight: 500;
   white-space: nowrap;
 }
 .rh-table .rh-number {
   font-variant-numeric: tabular-nums;
+  font-size: var(--list-support-font);
   white-space: nowrap;
 }
 .rh-list .rh-number {
@@ -237,22 +254,21 @@
 .rh-list .content-link {
   padding-inline-start: 0;
 }
-.rh-actions-head {
-  text-align: right;
-}
-.rh-actions {
+.rh-table th.rh-actions-head,
+.rh-table td.rh-actions {
   text-align: right;
 }
 .rh-actions-group {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
+  gap: 6px;
   white-space: nowrap;
 }
 .rh-actions-group .inline-action {
-  padding: 2px 4px;
+  padding: 2px 3px;
   min-height: 26px;
+  font-size: var(--list-support-font);
 }
 .rh-actions,
 .rh-actions .inline-action,
