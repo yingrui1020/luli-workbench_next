@@ -188,7 +188,16 @@ export class BatchOrchestrator {
     for (const { id } of standalone) {
       if (recoveredIds.has(id)) continue;
       const run = this.repo.getRun(id);
-      if (run.batchId || (run.autoRecoveryCount || 0) >= 5) continue;
+      if (
+        run.batchId ||
+        run.trigger === 'publication' ||
+        run.taskType === 'overview' ||
+        run.mode === 'overview' ||
+        run.agent === 'ontology-overview' ||
+        run.agent === 'overview' ||
+        (run.autoRecoveryCount || 0) >= 5
+      )
+        continue;
       const ontology = this.store.snapshot.records.find(record => record.id === run.ontologyId);
       if (!ontology || (ontology.epoch || 0) !== (run.epoch || 0)) continue;
       this.repo.updateRun(id, {

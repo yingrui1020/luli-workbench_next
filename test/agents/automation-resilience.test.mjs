@@ -308,3 +308,54 @@ test('filterExtractionItems hides 0-block ineligible empty chats in pending and 
   );
   assert.equal(filterExtractionItems(items, 'all').length, 4);
 });
+
+test('BatchOrchestrator recover re-queues interrupted extraction runs but skips publication overview runs', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luli-auto-recover-'));
+  const store = new KnowledgeStore(dir);
+  store.mutate({
+    operationId: 'test-recover-ops',
+    expectedGeneration: store.publication().generation,
+    action: 'upsert',
+    record: {
+      id: 'ops',
+      kind: 'ontology',
+      name: '运营本体',
+      body: '## 已纳入业务\n\n纸灯展业务',
+      constructionMode: 'manual',
+    },
+  });
+  const agent = new KnowledgeAgent(
+    store,
+    { synchronize: async () => null },
+    {
+      codeRoot: process.cwd(),
+      automatic: false,
+      executor: async () => ({ text: '' }),
+    }
+  );
+  t.after(() => {
+    agent.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  store.saveSource({ id: 'doc-1', ontologyId: 'ops', title: '测试资料' });
+  const extRun = agent.repo.createRun({
+    ontologyId: 'ops',
+    sourceIds: ['doc-1'],
+    trigger: 'manual',
+  });
+  const pubRun = agent.repo.createRun({
+    ontologyId: 'ops',
+    taskType: 'overview',
+    overviewRepair: true,
+    trigger: 'publication',
+  });
+  agent.repo.updateRun(extRun.id, { status: 'running' });
+  agent.repo.updateRun(extRun.id, { status: 'interrupted' });
+  agent.repo.updateRun(pubRun.id, { status: 'running' });
+  agent.repo.updateRun(pubRun.id, { status: 'interrupted' });
+  const orchestrator = new BatchOrchestrator(agent, { recover: false });
+  orchestrator.recover();
+  assert.equal(agent.repo.getRun(extRun.id).status, 'queued');
+  assert.equal(agent.repo.getRun(pubRun.id).status, 'interrupted');
+});
