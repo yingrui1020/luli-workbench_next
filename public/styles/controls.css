@@ -79,7 +79,7 @@ textarea:hover {
 }
 textarea {
   min-height: 96px;
-  line-height: 22px;
+  line-height: var(--body-line);
   resize: vertical;
   vertical-align: top;
 }
@@ -88,9 +88,13 @@ input:focus-visible,
 select:focus-visible,
 textarea:focus-visible,
 a:focus-visible,
-[tabindex]:focus-visible {
+summary:focus-visible,
+[tabindex]:not(:is(h1, h2, h3, h4, main, section, article)[tabindex='-1']):focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 3px;
+}
+:is(h1, h2, h3, h4, main, section, article)[tabindex='-1']:is(:focus, :focus-visible) {
+  outline: none;
 }
 .compact {
   --control-height: var(--control-compact-height);
@@ -108,8 +112,8 @@ a:focus-visible,
 .nav-item,
 .tab {
   min-height: var(--nav-height);
-  font-size: 14px;
-  line-height: 22px;
+  font-size: var(--section-font);
+  line-height: var(--section-line);
   padding: 4px 10px;
 }
 .nav-item {
@@ -219,6 +223,24 @@ a.inline-action:hover {
   color: var(--primary);
   text-decoration: none;
 }
+table td .inline-action,
+table td a.inline-action {
+  padding-inline: 0;
+}
+table td > .inline-action + .inline-action {
+  margin-left: 12px;
+}
+.inline-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 12px;
+  white-space: nowrap;
+}
+.nowrap-time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 button.danger,
 .inline-action.danger,
 a.inline-action.danger {
@@ -292,9 +314,9 @@ a.inline-action.danger:is(:hover, :focus-visible) {
 }
 .field > span,
 .filter-group > label {
-  font-size: 13px;
+  font-size: var(--control-font);
   font-weight: 500;
-  line-height: 20px;
+  line-height: var(--control-line);
 }
 .fields {
   display: grid;
@@ -305,8 +327,8 @@ a.inline-action.danger:is(:hover, :focus-visible) {
   grid-column: 1/-1;
 }
 .field small {
-  font-size: 12px;
-  line-height: 18px;
+  font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   color: var(--text-muted);
 }
 .form-actions {
@@ -361,7 +383,7 @@ a.inline-action.danger:is(:hover, :focus-visible) {
   background: transparent;
   border-radius: 0;
   font-size: var(--control-compact-font);
-  line-height: 20px;
+  line-height: var(--control-line);
 }
 .search-field input::placeholder {
   color: var(--text-muted);
@@ -389,6 +411,7 @@ a.inline-action.danger:is(:hover, :focus-visible) {
 .compact .checkbox {
   min-height: var(--control-compact-height);
   font-size: var(--control-compact-font);
+  line-height: var(--control-line);
 }
 .compact .filter-group > label:not(.checkbox) {
   gap: 4px;
@@ -454,7 +477,8 @@ a.inline-action.danger:is(:hover, :focus-visible) {
   text-align: left;
   padding: 0;
   min-height: 32px;
-  font-size: 13px;
+  font-size: var(--control-font);
+  line-height: var(--control-line);
   gap: 8px;
 }
 .compact-button {
@@ -464,8 +488,9 @@ a.inline-action.danger:is(:hover, :focus-visible) {
 }
 .assignment-table .inline-action {
   min-height: 32px;
-  padding: 4px;
-  font-size: 13px;
+  padding: 4px 0;
+  font-size: var(--control-font);
+  line-height: var(--control-line);
   white-space: nowrap;
 }
 .external-icon {
@@ -601,13 +626,13 @@ a.inline-action.danger:is(:hover, :focus-visible) {
   border-bottom: 1px solid var(--border);
 }
 .context-result b {
-  font-size: 14px;
+  font-size: var(--body-font);
   font-weight: 500;
-  line-height: 22px;
+  line-height: var(--body-line);
 }
 .context-result small {
-  font-size: 12px;
-  line-height: 18px;
+  font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
 }
 .context-result:hover,
 .context-result:focus-visible {
@@ -681,8 +706,8 @@ select[multiple] {
   line-height: var(--body-line);
 }
 .diagnostic {
-  font-size: 12px;
-  line-height: 20px;
+  font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   font-family: ui-monospace, monospace;
 }
 
@@ -761,8 +786,8 @@ select[multiple] {
   border-radius: var(--radius-control);
   background: var(--text);
   color: var(--surface);
-  font-size: 12px;
-  line-height: 20px;
+  font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   white-space: nowrap;
   opacity: 0;
   visibility: hidden;
@@ -782,7 +807,8 @@ select[multiple] {
   display: flex;
   gap: 8px;
   min-height: 32px;
-  font-size: 13px;
+  font-size: var(--control-font);
+  line-height: var(--control-line);
   white-space: normal;
 }
 .list-column-popover .checkbox:has(input:disabled) {
@@ -791,7 +817,8 @@ select[multiple] {
 .list-column-popover header button {
   min-height: 28px;
   padding: 3px 0;
-  font-size: 12px;
+  font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
 }
 .list-split-action > button {
   border-radius: var(--radius-control) 0 0 var(--radius-control);
@@ -915,8 +942,8 @@ select[multiple] {
 .reading-document h4,
 .reading-document h5,
 .reading-document h6 {
-  font-size: 14px;
-  line-height: 22px;
+  font-size: var(--section-font);
+  line-height: var(--section-line);
   font-weight: 600;
   margin: 20px 0 8px;
 }
@@ -1019,8 +1046,8 @@ select[multiple] {
   min-height: var(--tab-height);
   padding: 6px 2px;
   gap: 6px;
-  font-size: 14px;
-  line-height: 22px;
+  font-size: var(--section-font);
+  line-height: var(--section-line);
   color: var(--text-secondary);
   white-space: nowrap;
   border-radius: 0;
@@ -1058,8 +1085,8 @@ select[multiple] {
 .reader-toc-menu .toc-entry {
   min-height: 32px;
   padding: 5px 10px;
-  font-size: 13px;
-  line-height: 20px;
+  font-size: var(--control-font);
+  line-height: var(--control-line);
   border: 0;
 }
 .reader-toc-menu .toc-entry[data-depth='1'] {
@@ -1082,14 +1109,16 @@ select[multiple] {
   gap: 4px;
   min-width: 0;
   font-size: var(--control-compact-font);
+  line-height: var(--control-line);
   color: var(--text-secondary);
 }
 .workspace-search > :is(span, label):first-child {
   font-weight: 500;
-  line-height: 20px;
+  line-height: var(--control-line);
 }
 .object-table-head {
   font-size: var(--control-compact-font);
+  line-height: var(--control-line);
   color: var(--text-muted);
   font-weight: 500;
 }
@@ -1100,7 +1129,7 @@ select[multiple] {
   min-height: var(--control-compact-height);
 }
 .object-table-row .inline-action {
-  padding: 3px 2px;
+  padding: 3px 0;
   font-size: var(--list-support-font);
   line-height: var(--list-support-line);
 }
@@ -1133,7 +1162,8 @@ select[multiple] {
   .view-segment {
     padding: 5px 4px;
     gap: 4px;
-    font-size: 13px;
+    font-size: var(--control-font);
+    line-height: var(--control-line);
   }
 }
 @media (pointer: coarse) {
@@ -1144,7 +1174,7 @@ select[multiple] {
     font-size: 16px;
   }
   .search-field button {
-    font-size: 14px;
+    font-size: var(--body-font);
   }
   .view-segment,
   .compact .checkbox {
@@ -1270,8 +1300,8 @@ select[multiple] {
   padding: 0 5px;
   border: 1px dashed var(--warning);
   border-radius: var(--radius-tag);
-  font-size: 12px;
-  line-height: 18px;
+  font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   font-weight: 400;
   color: var(--warning);
   background: var(--warning-soft);
