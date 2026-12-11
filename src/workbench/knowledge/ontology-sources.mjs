@@ -5,6 +5,8 @@ import { changedCurrentDuties } from '../../people/organization-scope.mjs';
 
 /** Ontology owns only links and processing state. Collection remains in the data service. */
 export class OntologySources {
+  #inflightSync = null;
+
   constructor(store, client) {
     this.store = store;
     this.client = client;
@@ -30,6 +32,19 @@ export class OntologySources {
       this.store.observeSources();
       return null;
     }
+    if (!requestId && !force) {
+      if (this.#inflightSync) return this.#inflightSync;
+      const promise = this.#synchronizeImpl({ requestId, force });
+      this.#inflightSync = promise;
+      try {
+        return await promise;
+      } finally {
+        if (this.#inflightSync === promise) this.#inflightSync = null;
+      }
+    }
+    return this.#synchronizeImpl({ requestId, force });
+  }
+  async #synchronizeImpl({ requestId, force = false } = {}) {
     const previous = this.store.data.state.manifest;
     const day = dateInZone();
     if (

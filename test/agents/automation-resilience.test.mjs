@@ -141,6 +141,8 @@ test('isRateLimitError and transientConnection recognize 429 and Chinese rate-li
   assert.equal(isRateLimitError(new Error('HTTP 429 Too Many Requests')), true);
   assert.equal(isRateLimitError(new Error('模型上游限流，请稍后重试')), true);
   assert.equal(transientConnection(new Error('rate_limit_exceeded')), true);
+  assert.equal(transientConnection(new Error('资料服务未返回有效版本清单')), true);
+  assert.equal(transientConnection(Object.assign(new Error('bad gateway'), { status: 502 })), true);
   assert.equal(isRateLimitError(new Error('字段校验失败')), false);
 });
 

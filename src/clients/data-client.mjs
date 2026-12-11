@@ -101,25 +101,39 @@ export class DataClient {
         ? 16 * 60 * 1000
         : path.includes('refresh')
           ? 31 * 60 * 1000
-          : path.includes('/freeze') || path.includes('/changes')
+          : path.includes('/freeze') ||
+              path.includes('/changes') ||
+              path.includes('/consumer/manifest')
             ? 180000
             : 60000;
     const retryable = isRetryableDataPath(path, input);
-    const response = await this.#fetchWithRetry(
-      path,
-      token => ({
-        method: input === undefined ? 'GET' : 'POST',
-        headers: {
-          Authorization: 'Bearer ' + token,
-          'Content-Type': 'application/json',
-        },
-        body: input === undefined ? undefined : JSON.stringify(input),
-      }),
-      { retryable, timeout }
-    );
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new AppError(result.error || '资料服务操作未完成', response.status);
-    return result;
+    const maxBodyRetries = retryable ? this.retryDelays.length : 0;
+    for (let bodyAttempt = 0; ; bodyAttempt++) {
+      const response = await this.#fetchWithRetry(
+        path,
+        token => ({
+          method: input === undefined ? 'GET' : 'POST',
+          headers: {
+            Authorization: 'Bearer ' + token,
+            'Content-Type': 'application/json',
+          },
+          body: input === undefined ? undefined : JSON.stringify(input),
+        }),
+        { retryable, timeout }
+      );
+      let result;
+      try {
+        result = await response.json();
+      } catch {
+        if (!response.ok) throw new AppError('资料服务操作未完成', response.status);
+        if (bodyAttempt >= maxBodyRetries) throw new AppError('本地资料服务响应中断，请重试', 503);
+        const waitMs = this.retryDelays[bodyAttempt] ?? 0;
+        if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+        continue;
+      }
+      if (!response.ok) throw new AppError(result?.error || '资料服务操作未完成', response.status);
+      return result;
+    }
   }
 
   async file(path) {

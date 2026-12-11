@@ -286,9 +286,9 @@ export function isRateLimitError(error) {
 
 export function transientConnection(error) {
   return (
-    error?.status === 503 ||
+    [502, 503, 504].includes(error?.status) ||
     isRateLimitError(error) ||
-    /routing discovery (?:failed|timed out)|timeout|timed out|connection reset|connection closed|reconnecting|overloaded|temporarily unavailable|upstream connect|stream disconnected|连接已断开|接口暂未响应|本地资料服务暂不可用|429|502|503|504/i.test(
+    /routing discovery (?:failed|timed out)|timeout|timed out|connection reset|connection closed|reconnecting|overloaded|temporarily unavailable|upstream connect|stream disconnected|连接已断开|接口暂未响应|资料服务(?:暂不可用|响应中断|未返回有效版本清单)|429|502|503|504/i.test(
       String(error?.message || error)
     )
   );

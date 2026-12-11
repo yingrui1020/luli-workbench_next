@@ -174,9 +174,22 @@ async function reconcileMaterials() {
     sources.syncing = false;
   }
 }
+let stopping = false;
 await reconcileMaterials();
-const materialTimer = setInterval(reconcileMaterials, 5000);
-materialTimer.unref();
+let materialTimer = null;
+const scheduleReconcileMaterials = (delay = 15000) => {
+  if (stopping) return;
+  materialTimer = setTimeout(async () => {
+    materialTimer = null;
+    if (stopping) return;
+    const started = performance.now();
+    await reconcileMaterials();
+    const elapsed = performance.now() - started;
+    scheduleReconcileMaterials(Math.min(60000, Math.max(15000, Math.round(elapsed * 3))));
+  }, delay);
+  materialTimer.unref();
+};
+scheduleReconcileMaterials(15000);
 const configuredConcurrency = Number(
   process.env.LULI_ONTOLOGY_CONCURRENCY ?? local.ontologyConcurrency
 );
@@ -198,7 +211,6 @@ const orchestrator = new BatchOrchestrator(agent, {
   triggerOverview: (ontologyId, batchId) => publisher.triggerOverview(ontologyId, { batchId }),
   recover: materialConsumption,
 });
-let stopping = false;
 let publicationTimer = null;
 const schedulePublicationSync = (delay = 10000) => {
   if (!automatic || stopping) return;
@@ -2383,7 +2395,7 @@ async function stop() {
   if (stopping) return;
   stopping = true;
   server.close();
-  clearInterval(materialTimer);
+  if (materialTimer) clearTimeout(materialTimer);
   clearInterval(removalTimer);
   clearTimeout(publicationTimer);
   clearInterval(rosterTimer);

@@ -5,6 +5,7 @@ import {
   renameSync,
   existsSync,
   unlinkSync,
+  statSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -43,6 +44,8 @@ export class MaterialMirror {
     this.client = client;
     this.readOnly = true;
     this.cache = new BoundedCache(mirrorCacheLimits);
+    this.verifiedSources = new Map();
+    this.verifiedVersions = new Map();
     this.remote = true;
     mkdirSync(this.rawRoot, { recursive: true, mode: 0o700 });
     this.stateFile = join(this.root, 'catalog.json');
@@ -113,6 +116,8 @@ export class MaterialMirror {
     this.#saveState(next);
     for (const hash of hashes) {
       this.cache.delete(hash);
+      this.verifiedSources.delete(hash);
+      this.verifiedVersions.delete(hash);
       const path = join(this.rawRoot, hash + '.json');
       if (existsSync(path)) unlinkSync(path);
     }
@@ -292,17 +297,38 @@ export class MaterialMirror {
     this.assertCurrentManifest(manifest);
     const fresh = manifest.sources.filter(s => this.state.removals?.[s.id]?.blocked);
     if (fresh.length) this.releaseSources(fresh.map(s => s.id));
+    const diskStamp = id => {
+      try {
+        const st = statSync(join(this.rawRoot, id + '.json'));
+        return { size: st.size, mtimeMs: st.mtimeMs };
+      } catch {
+        return null;
+      }
+    };
+    const sourceMatches = (snapSourceId, targetId) =>
+      snapSourceId === targetId ||
+      this.sameSource(snapSourceId, targetId) ||
+      (manifest.aliases || []).some(
+        alias => alias.id === snapSourceId && alias.sourceId === targetId
+      );
     for (const source of manifest.sources) {
+      const cached = this.verifiedSources.get(source.snapshotId);
+      const stamp = cached ? diskStamp(source.snapshotId) : null;
+      if (cached && stamp && cached.size === stamp.size && cached.mtimeMs === stamp.mtimeMs) {
+        if (!sourceMatches(cached.sourceId, source.id))
+          throw new AppError('来源当前版本的原文身份不一致', 422);
+        continue;
+      }
       await this.prefetch(source.id, source.snapshotId, manifest.id);
       const snapshot = this.readSnapshot(source.snapshotId);
-      if (
-        snapshot.source?.id !== source.id &&
-        !this.sameSource(snapshot.source?.id, source.id) &&
-        !(manifest.aliases || []).some(
-          alias => alias.id === snapshot.source?.id && alias.sourceId === source.id
-        )
-      )
+      if (!sourceMatches(snapshot.source?.id, source.id))
         throw new AppError('来源当前版本的原文身份不一致', 422);
+      const nextStamp = diskStamp(source.snapshotId);
+      if (nextStamp)
+        this.verifiedSources.set(source.snapshotId, {
+          sourceId: snapshot.source?.id,
+          ...nextStamp,
+        });
     }
     for (const version of manifest.versions) {
       if (
@@ -311,19 +337,33 @@ export class MaterialMirror {
         !Array.isArray(version.blockIds)
       )
         throw new AppError('资料版本清单与来源不匹配', 422);
+      const vKey = version.sourceId + '|' + sha(canonical(version.blockIds));
+      const cachedV = this.verifiedVersions.get(version.snapshotId);
+      const stamp = cachedV ? diskStamp(version.snapshotId) : null;
+      if (
+        cachedV &&
+        stamp &&
+        cachedV.size === stamp.size &&
+        cachedV.mtimeMs === stamp.mtimeMs &&
+        cachedV.keys.has(vKey)
+      )
+        continue;
       await this.prefetch(version.sourceId, version.snapshotId, manifest.id);
       const snapshot = this.readSnapshot(version.snapshotId);
-      if (
-        !this.sameSource(snapshot.source?.id, version.sourceId) &&
-        snapshot.source?.id !== version.sourceId &&
-        !(manifest.aliases || []).some(
-          alias => alias.id === snapshot.source?.id && alias.sourceId === version.sourceId
-        )
-      )
+      if (!sourceMatches(snapshot.source?.id, version.sourceId))
         throw new AppError('原文与资料来源身份不一致', 422);
       const blockIds = new Set(snapshot.blocks.map(block => block.id));
       if (version.blockIds.some(id => !blockIds.has(id)))
         throw new AppError('资料清单包含不存在的原文位置', 422);
+      const nextStamp = diskStamp(version.snapshotId);
+      if (nextStamp) {
+        const entry =
+          cachedV && cachedV.size === nextStamp.size && cachedV.mtimeMs === nextStamp.mtimeMs
+            ? cachedV
+            : { ...nextStamp, keys: new Set() };
+        entry.keys.add(vKey);
+        this.verifiedVersions.set(version.snapshotId, entry);
+      }
     }
     this.assertCurrentManifest(manifest);
     const next = structuredClone(this.state);
