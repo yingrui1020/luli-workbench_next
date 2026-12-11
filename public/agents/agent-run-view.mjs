@@ -22,6 +22,7 @@ import {
 import { renderReadingMarkdown } from '../core/reading-markdown.mjs';
 import {
   humanizeDecisionText,
+  renderDecisionBackgroundHtml,
   renderRecordDiffView,
   renderDecisionEvidenceList,
 } from './review-readability.mjs';
@@ -1350,12 +1351,12 @@ export function issueDrawerView(issue, queue = [], policy = null, uiState = {}) 
       )}${b('复制异常信息给 AI', 'history-issue-copy', dat('id', issue.id), 'primary')}</div></footer>`;
   }
 
-  const cleaned = humanizeDecisionText(issue.description);
   const selectedChoice = uiState.choiceValue ?? issue.options?.[0]?.label ?? '';
   const options = (issue.options || [])
     .map(opt => {
       const checked = opt.label === selectedChoice;
-      return `<label class="rh-option-card${checked ? ' is-selected' : ''}"><input type="radio" name="rh-issue-choice" value="${e(opt.label)}" ${checked ? 'checked' : ''}><span class="rh-option-copy"><strong>${e(opt.label)}</strong>${opt.description ? `<small>${e(opt.description)}</small>` : ''}</span></label>`;
+      const optDesc = opt.description ? humanizeDecisionText(opt.description).text : '';
+      return `<label class="rh-option-card${checked ? ' is-selected' : ''}"><input type="radio" name="rh-issue-choice" value="${e(opt.label)}" ${checked ? 'checked' : ''}><span class="rh-option-copy"><strong>${e(opt.label)}</strong>${optDesc ? `<small>${e(optDesc)}</small>` : ''}</span></label>`;
     })
     .join('');
   const stepBadge =
@@ -1366,16 +1367,9 @@ export function issueDrawerView(issue, queue = [], policy = null, uiState = {}) 
     ? `<span class="rh-biz-pill">${e(issue.businessObject)}</span>`
     : '';
   const heading = issue.knowledgeTitle || '需业务确认';
-  const rawDetails = cleaned.hadRawIds
-    ? `<details class="rh-raw-note"><summary>查看原始审查记录（含定位编号）</summary><p>${e(cleaned.original)}</p></details>`
-    : '';
   return `<div class="rh-drawer-head"><div class="rh-drawer-head-main"><div class="rh-drawer-kicker">${stepBadge}${bizTag}</div><h2 id="rh-drawer-title">${e(heading)}</h2><p class="small muted">提交确认后将自动修订、复审并发布</p></div>${b('关闭', 'history-close')}</div>
     <div class="rh-issue-drawer-body">
-      <section class="rh-decision-card">
-        <div class="rh-decision-label">需要确认的问题</div>
-        <div class="review-reading rh-decision-prose">${renderReadingMarkdown(cleaned.text || issue.description)}</div>
-        ${rawDetails}
-      </section>
+      ${renderDecisionBackgroundHtml(issue, { bgExpanded: Boolean(uiState.bgExpanded) })}
       <section class="rh-drawer-section rh-decision-panel">
         <div class="rh-section-head"><h3>${options ? '请选择处理方式' : '填写业务确认结论'}</h3>${options ? '<span class="small muted">选中后即可直接提交</span>' : ''}</div>
         ${options ? `<div class="rh-option-list">${options}</div>` : ''}
@@ -1407,6 +1401,7 @@ export function createHistoryController({ state, go, render, reload, control, ro
     issueType: '',
     diffMode: 'auto',
     refsExpanded: false,
+    bgExpanded: false,
     expandedPubIds: new Set(),
     selectedPubIds: null,
   };
@@ -1500,6 +1495,7 @@ export function createHistoryController({ state, go, render, reload, control, ro
       dialog.innerHTML = issueDrawerView(issue, queue, policy, {
         diffMode: issueUi.diffMode,
         refsExpanded: issueUi.refsExpanded,
+        bgExpanded: issueUi.bgExpanded,
         choiceValue,
         answerNote,
       });
@@ -1879,6 +1875,11 @@ export function createHistoryController({ state, go, render, reload, control, ro
       renderCurrentIssueDrawer({ preserveScroll: true });
       return true;
     }
+    if (action === 'history-bg-toggle' && dialog?.open) {
+      issueUi.bgExpanded = d.expanded === '1';
+      renderCurrentIssueDrawer({ preserveScroll: true });
+      return true;
+    }
     if (action === 'history-publish-batch-submit' && dialog?.open && api) {
       const selectedIds = new Set(
         [...dialog.querySelectorAll('input[name="rh-pub-item"]:checked')].map(el => el.value)
@@ -1966,6 +1967,7 @@ export function createHistoryController({ state, go, render, reload, control, ro
       issueUi.issueId = issue.id;
       issueUi.issueType = issue.type;
       issueUi.refsExpanded = false;
+      issueUi.bgExpanded = false;
       renderCurrentIssueDrawer();
       if (!dialog.open) dialog.showModal();
       return true;

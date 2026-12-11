@@ -1076,7 +1076,46 @@
   background: var(--table-heading);
   display: flex;
   flex-direction: column;
+  gap: var(--space-3);
+}
+.rh-decision-bg {
+  display: flex;
+  flex-direction: column;
   gap: var(--space-2);
+}
+.rh-decision-paras {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.rh-decision-paras p {
+  margin: 0;
+  font-size: var(--body-font);
+  line-height: 1.65;
+  color: var(--text);
+}
+.rh-bg-toggle {
+  align-self: flex-start;
+  padding-inline: 0;
+  text-decoration: none;
+}
+.rh-bg-toggle:hover {
+  text-decoration: underline;
+}
+.rh-decision-ask {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.rh-decision-bg + .rh-decision-ask {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--row-border);
+}
+.rh-decision-ask-text {
+  margin: 0;
+  font-size: var(--list-font);
+  line-height: 1.6;
+  color: var(--text-secondary);
 }
 .rh-decision-label {
   font-size: var(--list-support-font);

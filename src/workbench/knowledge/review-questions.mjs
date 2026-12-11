@@ -40,6 +40,7 @@ export function questionGroups(work, proposals) {
         options: Array.isArray(q.options) ? q.options : [],
         proposalTitles: [],
         recordNames: [],
+        records: [],
         subjectIds: [],
         members: [],
         sources: [],
@@ -56,6 +57,15 @@ export function questionGroups(work, proposals) {
         if (rName && !group.recordNames.includes(rName)) group.recordNames.push(rName);
         if (rec.subjectId && !group.subjectIds.includes(rec.subjectId))
           group.subjectIds.push(rec.subjectId);
+        const text = String(rec.text || rec.summary || '').trim();
+        if (text && !group.records.some(item => item.id === rec.id)) {
+          group.records.push({
+            id: rec.id,
+            name: rName || p.title || '',
+            text,
+            subjectId: rec.subjectId || '',
+          });
+        }
       }
     }
     group.members.push({

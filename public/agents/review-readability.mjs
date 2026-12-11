@@ -11,6 +11,10 @@ export function humanizeDecisionText(raw) {
   if (!original) return { text: '', hadRawIds: false, original: '' };
   let text = original;
 
+  // Parenthesized figure/doc IDs: （图 LqOvdZO7...，Test Merchant 测试店铺） -> （Test Merchant 测试店铺）
+  text = text.replace(/（图\s*[A-Za-z0-9]{16,}[，,]\s*([^）]+)）/g, '（$1）');
+  text = text.replace(/（(?:图\s*)?[A-Za-z0-9]{16,}(?:-[A-Za-z0-9]+)*）/g, '');
+  text = text.replace(/图\s+[A-Za-z0-9]{16,}/g, '对应配图');
   // Message resource / attachment IDs: om_x100...-resource-1
   text = text.replace(
     /((?:录屏|首帧|截图|图片|附件|视频)\s*)om_x[0-9a-f]{12,}(?:-resource-\d+)?/gi,
@@ -334,6 +338,103 @@ export function renderRecordDiffView(rec, { diffMode = 'auto', showTitle = false
     ${bodyHtml}
     ${evHtml}
   </div>`;
+}
+
+export function splitReadableParagraphs(text) {
+  const s = String(text || '').trim();
+  if (!s) return [];
+  const explicit = s
+    .split(/\n+/)
+    .map(p => p.trim())
+    .filter(Boolean);
+  if (explicit.length > 1) return explicit;
+  // Break long single-block prose cleanly at natural Chinese contrast cues or sentence groups
+  const withCues = s.replace(
+    /([。！？])((?:旧记录|对外版|两版|另，|需注意|实际校验|其中|但需注意|此外|背景|方案|原件))/g,
+    '$1\n$2'
+  );
+  const cued = withCues
+    .split(/\n+/)
+    .map(p => p.trim())
+    .filter(Boolean);
+  if (cued.length > 1) return cued;
+  if (s.length <= 160) return [s];
+  const sentences = s.match(/[^。！？]+[。！？]?/g) || [s];
+  const paras = [];
+  let buf = '';
+  for (const sent of sentences) {
+    if (buf && (buf + sent).length > 140) {
+      paras.push(buf.trim());
+      buf = sent;
+    } else {
+      buf += sent;
+    }
+  }
+  if (buf.trim()) paras.push(buf.trim());
+  return paras;
+}
+
+export function renderDecisionBackgroundHtml(issue, { bgExpanded = false } = {}) {
+  const cleanedDesc = humanizeDecisionText(issue?.description || '');
+  const records = (issue?.records || [])
+    .map(rec => ({
+      name: rec.name || '',
+      cleaned: humanizeDecisionText(rec.text || ''),
+    }))
+    .filter(rec => rec.cleaned.text);
+
+  const hasRecords = records.length > 0;
+  let bgHtml = '';
+  if (hasRecords) {
+    const allParas = [];
+    for (const rec of records) {
+      const paras = splitReadableParagraphs(rec.cleaned.text);
+      for (const p of paras) allParas.push({ recName: rec.name, text: p });
+    }
+    const maxPreviewChars = 260;
+    const previewParas = [];
+    let charCount = 0;
+    for (const item of allParas) {
+      if (!previewParas.length || charCount + item.text.length <= maxPreviewChars) {
+        previewParas.push(item);
+        charCount += item.text.length;
+      } else {
+        break;
+      }
+    }
+    const isTruncated = !bgExpanded && previewParas.length < allParas.length;
+    const shown = bgExpanded ? allParas : previewParas;
+    const toggleBtn = isTruncated
+      ? b(
+          `展开完整背景（共 ${allParas.length} 段）`,
+          'history-bg-toggle',
+          dat('expanded', '1'),
+          'inline-action rh-bg-toggle'
+        )
+      : bgExpanded && previewParas.length < allParas.length
+        ? b('收起部分背景', 'history-bg-toggle', dat('expanded', '0'), 'inline-action rh-bg-toggle')
+        : '';
+    bgHtml = `<div class="rh-decision-bg">
+      <div class="rh-decision-label">事件背景（AI 读到的两方说法与依据情况）</div>
+      <div class="rh-decision-paras">${shown.map(item => `<p>${e(item.text)}</p>`).join('')}</div>
+      ${toggleBtn}
+    </div>`;
+  }
+
+  const rawDetails = cleanedDesc.hadRawIds
+    ? `<details class="rh-raw-note"><summary>查看原始审查记录（含定位编号）</summary><p>${e(cleanedDesc.original)}</p></details>`
+    : '';
+  const askLabel = hasRecords ? '审查员补充说明（需你确认）' : '需要确认的问题';
+  const descText = cleanedDesc.text || issue?.description || '';
+  const askHtml = descText
+    ? `<div class="rh-decision-ask">
+        <div class="rh-decision-label">${askLabel}</div>
+        <p class="rh-decision-ask-text">${e(descText)}</p>
+        ${rawDetails}
+      </div>`
+    : '';
+
+  return `<section class="rh-decision-card">${bgHtml}${askHtml}</section>`;
 }
 
 export function renderDecisionEvidenceList(sources = [], { expanded = false } = {}) {

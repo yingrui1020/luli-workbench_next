@@ -444,6 +444,12 @@ test('待确认与待发布可读性增强：清理内部编号、前置选项�
   const sameDiff = buildInlineDiffHtml('完全一致', '完全一致');
   assert.equal(sameDiff.kind, 'unchanged');
 
+  const cleaned3 = humanizeDecisionText(
+    '3.1 在线报名演示截图（图 LqOvdZO7MoxFvMxXoI8mP825ywh，Test Merchant 测试店铺）；价格门槛表（FmoudIUWvowNh1xCeTXmImWEyTh）行 2。'
+  );
+  assert.doesNotMatch(cleaned3.text, /LqOvdZO7|FmoudIUW/);
+  assert.match(cleaned3.text, /（Test Merchant 测试店铺）/);
+
   const decHtml = issueDrawerView(
     {
       id: 'q-1',
@@ -453,6 +459,13 @@ test('待确认与待发布可读性增强：清理内部编号、前置选项�
       businessObject: '2026 BFCM 大促',
       knowledgeTitle: '商品报名价格门槛口径',
       description: cleaned1.original,
+      records: [
+        {
+          id: 'c-1',
+          name: 'HH Standard 档价格要求',
+          text: '对外版：商家一页纸写 lower of，两条件取较低者。旧记录：早期文档写两者取价格要求最高的一项。另，演示截图（图 LqOvdZO7MoxFvMxXoI8mP825ywh，Test Merchant 测试店铺）仅为测试店铺。',
+        },
+      ],
       options: [
         { label: '取较低金额', description: '沿用正式表格口径' },
         { label: '取较高金额', description: '按评论修订口径' },
@@ -474,6 +487,9 @@ test('待确认与待发布可读性增强：清理内部编号、前置选项�
   );
   assert.match(decHtml, /2026 BFCM 大促/);
   assert.match(decHtml, /商品报名价格门槛口径/);
+  assert.match(decHtml, /事件背景（AI 读到的两方说法与依据情况）/);
+  assert.match(decHtml, /对外版：商家一页纸写 lower of/);
+  assert.doesNotMatch(decHtml, /LqOvdZO7/);
   assert.match(decHtml, /查看原始审查记录/);
   assert.match(decHtml, /价格力口径表/);
   assert.match(decHtml, /在飞书打开 ↗/);
