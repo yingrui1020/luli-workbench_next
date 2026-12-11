@@ -607,8 +607,22 @@ export class KnowledgeStore extends Store {
         if (changed) delete record.identityVerification;
       }
     }
-    // Supplying fresh evidence never removes the evidence that supported the earlier version.
-    record.evidence = unique([...(existing?.evidence || []), ...(record.evidence || [])]);
+    // Reviewed/human publication carries an audited evidence set:
+    // - Human-approved reviewed publication honors explicit evidence removals (e.g. dropping obsolete snapshots/images).
+    // - Automatic reviewed publication replaces older citations from the same sourceId so snapshot refreshes do not double-count past the 40-evidence cap.
+    // - Direct non-reviewed writes keep additive evidence behavior so earlier citations are never silently dropped.
+    if (context.reviewedEvidence === 'replace') {
+      record.evidence = unique(record.evidence || []);
+    } else if (context.reviewedEvidence === 'replace-same-source') {
+      const incoming = record.evidence || [];
+      const refreshedSources = new Set(incoming.map(ev => ev?.sourceId).filter(Boolean));
+      const retained = (existing?.evidence || []).filter(
+        ev => !ev?.sourceId || !refreshedSources.has(ev.sourceId)
+      );
+      record.evidence = unique([...retained, ...incoming]);
+    } else {
+      record.evidence = unique([...(existing?.evidence || []), ...(record.evidence || [])]);
+    }
     return record;
   }
 
@@ -2260,11 +2274,10 @@ export class KnowledgeStore extends Store {
           checkQuestionCoverage(r.overview, r.overviewQuestions, expectedUsable);
         }
       }
-      const result = this.normalize(
-        r,
-        current.get(r.id),
-        automatic || reviewedOverview ? { actor: 'agent', runId: p.runId } : context
-      );
+      const result = this.normalize(r, current.get(r.id), {
+        ...(automatic || reviewedOverview ? { actor: 'agent', runId: p.runId } : context),
+        reviewedEvidence: automatic ? 'replace-same-source' : 'replace',
+      });
       if (reviewedOverview)
         result.overviewMeta = {
           ...result.overviewMeta,
@@ -2277,7 +2290,19 @@ export class KnowledgeStore extends Store {
     for (const r of records)
       if (r.kind === 'ontology' && changedOverview(r, current.get(r.id)))
         r.overviewMeta.basis = this.overviewBasis(r.overview, combined);
-    for (const r of combined) this.validate(r, combined);
+    for (const r of combined) {
+      try {
+        this.validate(r, combined);
+      } catch (err) {
+        if (changes.has(r.id) && err?.message) {
+          const label = r.name || owningProposal.get(owners.get(r.id))?.title || r.id;
+          if (!err.message.includes(label)) {
+            fail(`「${label}」无法发布：${err.message}`, err.status || 400);
+          }
+        }
+        throw err;
+      }
+    }
     const at = now(),
       ids = records.map(r => r.id);
     return this.publish(combined, {
@@ -2823,7 +2848,10 @@ export class KnowledgeStore extends Store {
           ? mergeReviewedRecord(existing, value)
           : value;
       if (!combined) fail('同编号候选已变化，请重新核对', 409);
-      return this.normalize(combined, existing, context);
+      return this.normalize(combined, existing, {
+        ...context,
+        reviewedEvidence: context.actor === 'human' ? 'replace' : 'replace-same-source',
+      });
     });
     const combined = replace(this.snapshot.records, records);
     for (const record of records)

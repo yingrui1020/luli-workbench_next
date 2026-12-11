@@ -683,3 +683,81 @@ test('waiting/stalled runs normalize to 已暂停 status badge instead of dumpin
   assert.match(runStatus('已发布'), /run-status is-done/);
   assert.match(runStatus('执行失败'), /run-status is-failed/);
 });
+
+test('reviewed publication replaces superseded source-snapshot evidence instead of stacking past 40-evidence limit', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'luli-ev-replace-'));
+  const store = new KnowledgeStore(dir);
+  t.after(async () => {
+    store.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  store.mutate(
+    {
+      operationId: randomUUID(),
+      expectedGeneration: store.publication().generation,
+      action: 'upsert',
+      record: { id: 'ops', kind: 'ontology', name: '活动运营本体' },
+    },
+    { actor: 'human' }
+  );
+  const oldSnap = 'a'.repeat(64);
+  const newSnap = 'b'.repeat(64);
+  const otherSnap = 'c'.repeat(64);
+  const existing = {
+    id: 'claim-grid-2',
+    kind: 'claim',
+    ontologyId: 'ops',
+    claimType: 'fact',
+    name: '直播资源表记录 2',
+    text: '旧版说明',
+    evidence: [
+      ...Array.from({ length: 28 }, (_, i) => ({
+        sourceId: 'src-grid',
+        snapshotId: oldSnap,
+        blockId: `old-row-${i}`,
+        quote: `old ${i}`,
+      })),
+      {
+        sourceId: 'src-other',
+        snapshotId: otherSnap,
+        blockId: 'other-1',
+        quote: 'other',
+      },
+    ],
+  };
+  const refreshed = {
+    ...existing,
+    text: '新版说明',
+    evidence: Array.from({ length: 26 }, (_, i) => ({
+      sourceId: 'src-grid',
+      snapshotId: newSnap,
+      blockId: `new-row-${i}`,
+      quote: `new ${i}`,
+    })),
+  };
+
+  // Human reviewed publish honors exact reviewed evidence (26 entries, drops oldSnap and removed src-other)
+  const humanNorm = store.normalize(refreshed, existing, {
+    actor: 'human',
+    reviewedEvidence: 'replace',
+  });
+  assert.equal(humanNorm.evidence.length, 26);
+  assert.ok(humanNorm.evidence.every(ev => ev.snapshotId === newSnap));
+
+  // Automatic reviewed publish replaces older snapshot of refreshed src-grid while keeping untouched src-other
+  const autoNorm = store.normalize(refreshed, existing, {
+    actor: 'agent',
+    reviewedEvidence: 'replace-same-source',
+  });
+  assert.equal(autoNorm.evidence.length, 27);
+  assert.equal(autoNorm.evidence.filter(ev => ev.sourceId === 'src-grid').length, 26);
+  assert.equal(autoNorm.evidence.filter(ev => ev.sourceId === 'src-other').length, 1);
+
+  // Direct non-reviewed normalize preserves additive evidence behavior
+  const directNorm = store.normalize(
+    { ...existing, evidence: [refreshed.evidence[0]] },
+    { ...existing, evidence: existing.evidence.slice(0, 2) },
+    { actor: 'human' }
+  );
+  assert.equal(directNorm.evidence.length, 3);
+});
