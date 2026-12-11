@@ -18,9 +18,7 @@ const declaredCssVars = new Set();
 // Home page UI overhaul is intentionally deferred; keep home-workspace.css temporarily allowlisted for non-5-tier font sizes.
 const ALLOWED_FONT_SIZES = new Set([22, 16, 14, 13, 12]);
 const FONT_SCALE_DEFERRED_ALLOWLIST = new Set(['home-workspace.css']);
-// Temporary merge budget while sibling branch fix-agents-ontology cleans relation-canvas.css:137 (15px).
-// Tighten this map to empty once branches merge.
-const NON_5_TIER_LEGACY_BUDGET = new Map([['relation-canvas.css', 1]]);
+const NON_5_TIER_LEGACY_BUDGET = new Map();
 
 for (const name of allCssFiles) {
   const source = stripCssComments(readFileSync(join(publicDir, name), 'utf8'));
