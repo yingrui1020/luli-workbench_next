@@ -26,7 +26,11 @@ import { Readable } from 'node:stream';
 import { AppError, canonical, sha } from './src/workbench/knowledge/store.mjs';
 import { applyLarkConfig } from './src/shared/storage-utils.mjs';
 import { KnowledgeStore as Store } from './src/workbench/knowledge/knowledge-store.mjs';
-import { boundedPage, inOntology } from './src/workbench/knowledge/knowledge-model.mjs';
+import {
+  boundedPage,
+  classifyPublishableRecords,
+  inOntology,
+} from './src/workbench/knowledge/knowledge-model.mjs';
 import { SourceService, safeSourceUrl } from './src/materials/store/source-service.mjs';
 import {
   KnowledgeAgent as AgentRuntime,
@@ -468,10 +472,15 @@ function actionableIssues(ontologyId) {
       });
     }
     const readySet = new Set(work.humanPublishIds || work.readyIds || []);
+    const currentById = new Map(store.snapshot.records.map(r => [r.id, r]));
     for (const proposal of value.proposals || []) {
       if (proposal.state !== 'pending' || !readySet.has(proposal.id)) continue;
       const recordIds = work.readyRecords?.[proposal.id] || [];
       if (!recordIds.length) continue;
+      const selectedRecords = (proposal.records || []).filter(r => recordIds.includes(r.id));
+      const classification = classifyPublishableRecords(selectedRecords, currentById, {
+        automaticEnabled: Boolean(work.automatic?.enabled),
+      });
       publishables.push({
         id: 'pub:' + proposal.id,
         type: 'publish',
@@ -481,16 +490,22 @@ function actionableIssues(ontologyId) {
         ontologyId: oid,
         title: proposal.title || '待发布知识候选',
         summary: proposal.summary || '',
+        publishCategory: classification.category,
+        publishLabel: classification.label,
+        publishReason: classification.reason,
         recordIds,
-        records: (proposal.records || [])
-          .filter(r => recordIds.includes(r.id))
-          .map(r => ({
+        records: selectedRecords.map(r => {
+          const existing = currentById.get(r.id);
+          return {
             id: r.id,
             kind: r.kind,
             name: r.name || r.title || r.id,
             text: r.text || r.summary || '',
+            beforeText: existing ? existing.text || existing.summary || '' : '',
+            beforeEvidenceCount: existing ? (existing.evidence || []).length : null,
             evidenceCount: (r.evidence || []).length,
-          })),
+          };
+        }),
         totalCount: (proposal.records || []).length,
         targetChanged: Boolean(proposal.targetChanged),
         automaticEnabled: Boolean(work.automatic?.enabled),
@@ -691,28 +706,64 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
             : run.batchStage
               ? 'ontology-coordinator'
               : 'ontology-manager';
-        const add = (agentId, model, effort, name) =>
+        const add = (agentId, model, effort, name, extra = {}) => {
+          const prev = agents.get(agentId);
+          const nextRuns = (prev?.runs || 0) + (extra.runs || 0);
+          const nextTokens =
+            Number.isFinite(extra.tokens) || Number.isFinite(prev?.tokens)
+              ? (prev?.tokens || 0) + (Number.isFinite(extra.tokens) ? extra.tokens : 0)
+              : null;
+          const nextDurationMs =
+            Number.isFinite(extra.durationMs) || Number.isFinite(prev?.durationMs)
+              ? (prev?.durationMs || 0) + (Number.isFinite(extra.durationMs) ? extra.durationMs : 0)
+              : null;
           agents.set(agentId, {
             id: agentId,
-            model,
-            effort,
-            name: name || directory.get(agentId)?.name,
+            model: model || prev?.model,
+            effort: effort || prev?.effort,
+            name: name || prev?.name || directory.get(agentId)?.name,
+            role: directory.get(agentId)?.role || prev?.role || '',
+            runs: nextRuns,
+            tokens: nextTokens,
+            durationMs: nextDurationMs,
           });
+        };
+        const tokenSummary = agent.repo.tokens.summary(run);
+        const turns = tokenSummary.turns || [];
+        let execTokens = null;
+        let reviewTokens = null;
+        for (const turn of turns) {
+          const t = turn.totals?.totalTokens;
+          if (!Number.isFinite(t)) continue;
+          if (turn.stage === 'review') reviewTokens = (reviewTokens || 0) + t;
+          else execTokens = (execTokens || 0) + t;
+        }
+        const totalRunTokens = tokenSummary.totals?.totalTokens;
+        if (execTokens === null && reviewTokens === null && Number.isFinite(totalRunTokens)) {
+          execTokens = totalRunTokens;
+        }
+        const runDuration =
+          run.updatedAt && run.createdAt
+            ? Math.max(0, Date.parse(run.updatedAt) - Date.parse(run.createdAt))
+            : null;
         add(
           kind,
           run.model || run.definition.model,
           run.effort || run.definition.effort,
-          run.definition.name
+          run.definition.name,
+          { runs: 1, tokens: execTokens, durationMs: runDuration }
         );
-        if (run.qualityReview?.threadId)
+        if (run.qualityReview?.threadId) {
+          const reviewRounds = (run.reviewHistory?.length || 0) + 1;
           add(
             'independent-reviewer',
             run.qualityReview.model,
             run.qualityReview.effort,
-            run.reviewerConfig?.name
+            run.reviewerConfig?.name,
+            { runs: reviewRounds, tokens: reviewTokens, durationMs: null }
           );
-        const tokens = agent.repo.tokens.summary(run).totals?.totalTokens;
-        if (Number.isFinite(tokens)) totalTokens = (totalTokens || 0) + tokens;
+        }
+        if (Number.isFinite(totalRunTokens)) totalTokens = (totalTokens || 0) + totalRunTokens;
       }
       const sourceTitles = [];
       for (const sid of sourceIds) {

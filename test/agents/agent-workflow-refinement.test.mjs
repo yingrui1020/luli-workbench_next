@@ -11,7 +11,11 @@ import {
   buildBatchHistoryView,
   historyIndex,
 } from '../../src/workbench/agents/agent-run-history.mjs';
-import { historyView } from '../../public/agents/agent-run-view.mjs';
+import { batchPublishDrawerView, historyView } from '../../public/agents/agent-run-view.mjs';
+import {
+  adoptionPolicy,
+  classifyPublishableRecords,
+} from '../../src/workbench/knowledge/knowledge-model.mjs';
 import { agentView } from '../../public/agents/agent-view.mjs';
 import { agentConfigView, agentConfigInput } from '../../public/agents/agent-model-settings.mjs';
 import { runStatus } from '../../public/materials/material-sync-ui.mjs';
@@ -208,7 +212,7 @@ test('ontology navigation removes 待确认, Agent 管理 keeps 2 tabs with badg
   });
   assert.match(agentMarkup, /Agent 清单/);
   assert.match(agentMarkup, /执行记录[\s\S]*<span class="badge"[^>]*>2<\/span>/);
-  assert.match(agentMarkup, /连续处理待确认（2）/);
+  assert.match(agentMarkup, /待确认（2）/);
 
   const batch = buildBatchHistoryView(
     {
@@ -331,10 +335,129 @@ test('independent-reviewer config includes auto-publish toggle and 执行记录 
     ],
     runIndex: [],
   });
-  assert.match(runsHtml, /自动发布：已关闭/);
-  assert.match(runsHtml, /data-id="independent-reviewer"/);
+  assert.doesNotMatch(runsHtml, /自动发布：已关闭/);
   assert.match(runsHtml, /待发布（1）/);
+  assert.match(runsHtml, /data-action="history-publish-batch"/);
   assert.match(runsHtml, /去发布/);
+
+  const drawerHtml = batchPublishDrawerView(
+    [
+      {
+        id: 'pub:p-1',
+        type: 'publish',
+        proposalId: 'p-1',
+        title: '2026 Holiday Haul',
+        publishCategory: 'human_edited',
+        publishLabel: '涉及人工内容',
+        publishReason: '修改了人工编辑过的内容',
+        recordIds: ['ops-holiday-haul-2026'],
+        records: [{ id: 'ops-holiday-haul-2026', evidenceCount: 2, beforeEvidenceCount: 2 }],
+      },
+    ],
+    { ontologyId: 'ops', enabled: false }
+  );
+  assert.match(drawerHtml, /当前本体未开启自动发布/);
+  assert.match(drawerHtml, /data-id="independent-reviewer"/);
+  assert.match(drawerHtml, /涉及人工内容（1）/);
+  assert.match(drawerHtml, /批量发布已选（1）/);
+});
+
+test('graduated auto-publish allows AI-owned non-shrinking claim enrichment while guarding human edits and evidence drops', () => {
+  const baseClaim = {
+    id: 'c-1',
+    kind: 'claim',
+    ontologyId: 'ops',
+    claimType: 'fact',
+    state: 'adopted',
+    provenance: 'agent',
+    text: '原始描述',
+    evidence: [{ sourceId: 's1', snapshotId: 'a'.repeat(64), blockId: 'b1', quote: 'q1' }],
+  };
+  const enriched = {
+    ...baseClaim,
+    text: '补充最新周报细节后的描述',
+    evidence: [
+      ...baseClaim.evidence,
+      { sourceId: 's2', snapshotId: 'b'.repeat(64), blockId: 'b2', quote: 'q2' },
+    ],
+  };
+  // Unreviewed submit still goes through independent review
+  assert.ok(adoptionPolicy(enriched, baseClaim).review.length > 0);
+  // After independent review, AI-owned non-shrinking enrichment auto-publishes
+  assert.deepEqual(adoptionPolicy(enriched, baseClaim, { autoPublish: true }).review, []);
+
+  // Human-edited claim is always protected
+  const humanClaim = { ...baseClaim, provenance: 'human' };
+  assert.deepEqual(adoptionPolicy(enriched, humanClaim, { autoPublish: true }).review, [
+    '修改了人工编辑过的内容',
+  ]);
+  const clsHuman = classifyPublishableRecords([enriched], new Map([[humanClaim.id, humanClaim]]), {
+    automaticEnabled: true,
+  });
+  assert.equal(clsHuman.category, 'human_edited');
+
+  // Evidence-shrinking claim stays held for human review
+  const shrunk = { ...enriched, evidence: [] };
+  assert.deepEqual(adoptionPolicy(shrunk, baseClaim, { autoPublish: true }).review, [
+    '删减了原有依据',
+  ]);
+  const clsShrunk = classifyPublishableRecords([shrunk], new Map([[baseClaim.id, baseClaim]]), {
+    automaticEnabled: true,
+  });
+  assert.equal(clsShrunk.category, 'evidence_reduced');
+});
+
+test('执行记录 参与 Agent 列每行一个，超过 3 个折叠并展示丰富悬停数据', () => {
+  const html = historyView({
+    ontology: 'ops',
+    data: { agents: [], records: [{ id: 'ops', kind: 'ontology', name: '活动运营本体' }] },
+    batchIndex: [
+      {
+        id: 'b-4agents',
+        title: '多 Agent 批次',
+        status: 'partial',
+        agentIds: [
+          {
+            id: 'ontology-coordinator',
+            name: '本体统筹 Agent',
+            model: 'm1',
+            effort: 'low',
+            runs: 2,
+            tokens: 10000,
+          },
+          {
+            id: 'ontology-manager',
+            name: '本体管理 Agent',
+            model: 'm2',
+            effort: 'high',
+            runs: 8,
+            tokens: 500000,
+          },
+          {
+            id: 'independent-reviewer',
+            name: '独立审查员',
+            model: 'm3',
+            effort: 'high',
+            runs: 8,
+            tokens: 200000,
+          },
+          {
+            id: 'light-verifier',
+            name: '轻量核对 Agent',
+            model: 'm4',
+            effort: 'low',
+            runs: 1,
+            tokens: 5000,
+          },
+        ],
+      },
+    ],
+    runIndex: [],
+  });
+  assert.match(html, /class="rh-agents-stack"/);
+  assert.match(html, /data-rich-popover="1"/);
+  assert.match(html, /\+1 更多（共 4 个）/);
+  assert.doesNotMatch(html, /<span>轻量核对 Agent<\/span>/);
 });
 
 test('waiting/stalled runs normalize to 已暂停 status badge instead of dumping raw phase prose', async t => {

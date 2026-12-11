@@ -626,7 +626,11 @@ export function validateRecord(record, records, { existing = null } = {}) {
   }
 }
 
-export function adoptionPolicy(record, existing, { actor = 'agent', verification = null } = {}) {
+export function adoptionPolicy(
+  record,
+  existing,
+  { actor = 'agent', verification = null, autoPublish = false } = {}
+) {
   if (actor === 'human') return { review: [], notices: [] };
   const review = [],
     notices = [];
@@ -665,8 +669,15 @@ export function adoptionPolicy(record, existing, { actor = 'agent', verification
       canonical(record.supersedes) !== canonical(existing?.supersedes || [])
     )
       review.push('替代已采纳结论');
-    if (existing && claimFingerprint(record) !== claimFingerprint(existing))
-      review.push('已采纳事实的含义、范围或时间发生变化');
+    if (existing && claimFingerprint(record) !== claimFingerprint(existing)) {
+      if (autoPublish) {
+        if (existing.provenance === 'human') review.push('修改了人工编辑过的内容');
+        else if ((record.evidence || []).length < (existing.evidence || []).length)
+          review.push('删减了原有依据');
+      } else {
+        review.push('已采纳事实的含义、范围或时间发生变化');
+      }
+    }
     if (record.state === 'contested') review.push('分歧需要裁决');
     if (existing && record.state !== existing.state) review.push('改变已采纳知识条目的使用状态');
     if (record.scopeUncertain || record.timeUncertain || record.permanenceUncertain)
@@ -694,6 +705,58 @@ export function adoptionPolicy(record, existing, { actor = 'agent', verification
   if (!existing && ['role', 'orgUnit'].includes(record.kind))
     notices.push(record.kind === 'role' ? '新增角色' : '新增组织单元');
   return { review: [...new Set(review)], notices: [...new Set(notices)] };
+}
+
+export function classifyPublishableRecords(
+  records,
+  currentById,
+  { automaticEnabled = false } = {}
+) {
+  if (!automaticEnabled) {
+    return { category: 'manual_policy', label: '待人工发布', reason: '当前本体未开启自动发布' };
+  }
+  const reasons = [];
+  let hasHuman = false;
+  let hasEvidenceReduced = false;
+  for (const r of records || []) {
+    const existing = currentById.get(r.id);
+    if (
+      existing?.provenance === 'human' ||
+      existing?.guideHumanModified ||
+      existing?.overviewMeta?.humanModified
+    ) {
+      hasHuman = true;
+    }
+    if (
+      r.kind === 'claim' &&
+      existing &&
+      (r.evidence || []).length < (existing.evidence || []).length
+    ) {
+      hasEvidenceReduced = true;
+    }
+    for (const item of adoptionPolicy(r, existing, { autoPublish: true }).review) {
+      if (!reasons.includes(item)) reasons.push(item);
+    }
+  }
+  if (hasHuman) {
+    return {
+      category: 'human_edited',
+      label: '涉及人工内容',
+      reason: reasons[0] || '修改了人工维护过的内容',
+    };
+  }
+  if (hasEvidenceReduced) {
+    return {
+      category: 'evidence_reduced',
+      label: '删减原有依据',
+      reason: reasons[0] || '新版本减少了原有原文依据',
+    };
+  }
+  return {
+    category: 'protected',
+    label: '高风险或受保护项',
+    reason: reasons[0] || '涉及受保护对象或需人工确认的规则变更',
+  };
 }
 
 export function linkedGroups(records, { publishedIds = null } = {}) {

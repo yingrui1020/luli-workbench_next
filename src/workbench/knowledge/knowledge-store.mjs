@@ -1858,7 +1858,7 @@ export class KnowledgeStore extends Store {
       if (!approved.has(r.id) || (directoryOwnsOrganization(r.ontologyId) && directoryClaimKind(r)))
         continue;
       const existing = current.get(r.id);
-      if (adoptionPolicy(r, existing).review.length) continue;
+      if (adoptionPolicy(r, existing, { autoPublish: true }).review.length) continue;
       if (r.kind === 'ontology') {
         if (
           !policy?.overviewEnabled ||

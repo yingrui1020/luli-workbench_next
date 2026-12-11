@@ -9,7 +9,7 @@ export function factHint(label, description, value = '') {
 
 export function mountTooltips(root, tip, { signal } = {}) {
   const opts = signal ? { signal } : undefined;
-  const hintSelector = '[data-tip], [data-toolbar-hint]';
+  const hintSelector = '[data-tip]:not([data-rich-popover]), [data-toolbar-hint]';
   let host,
     pending,
     showTimer,

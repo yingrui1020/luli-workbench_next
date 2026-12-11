@@ -220,6 +220,46 @@ function resolveAgentIdentity(state, value, live = false) {
   return { ...item, ...value, name: value.name || item?.name || 'Agent 未记录' };
 }
 
+function renderRunAgentCell(state, participants, live, isBatch) {
+  const resolved = participants.map(person => {
+    const info = resolveAgentIdentity(state, person, live);
+    return {
+      info,
+      usage: person,
+      card: {
+        id: info.id || person.id || '',
+        name: info.name,
+        icon: info.icon || 'robot',
+        tone: info.tone || '',
+        role: info.role || person.role || '',
+        model: person.model || info.model || '未记录',
+        effort: person.effort || info.effort || '未记录',
+        runs: Number.isFinite(person.runs) ? person.runs : isBatch ? null : 1,
+        tokens: Number.isFinite(person.tokens) ? person.tokens : null,
+        durationMs: Number.isFinite(person.durationMs) ? person.durationMs : null,
+      },
+    };
+  });
+  const visible = resolved.slice(0, 3);
+  const overflow = resolved.length - visible.length;
+  const itemsHtml = visible
+    .map(({ info, usage, card }) => {
+      const base = agentIdentity(info, { usage });
+      return base.replace(
+        '<span class="agent-identity',
+        `<span data-rich-popover="1" data-agent-card="${e(JSON.stringify(card))}" class="agent-identity`
+      );
+    })
+    .join('');
+  const moreHtml =
+    overflow > 0
+      ? `<span class="rh-agent-more" tabindex="0" data-rich-popover="1" data-agents-all="${e(
+          JSON.stringify(resolved.map(r => r.card))
+        )}">+${overflow} 更多（共 ${resolved.length} 个）</span>`
+      : '';
+  return `<div class="rh-agents-stack">${itemsHtml}${moreHtml}</div>`;
+}
+
 function list(state, tools, extra) {
   const f = historyFilter(state.ontology);
   const query = f.text.trim().toLocaleLowerCase();
@@ -279,9 +319,7 @@ function list(state, tools, extra) {
       const subtitle = formatBatchSubtitle(row);
       return `<tr><td class="rh-title-cell">${b(e(row.title || '执行记录'), action, attrs, 'content-link')}${subtitle}</td>
       <td class="rh-source-col">${e(row.triggerLabel || (row.replay ? '隔离回放' : '单次运行'))}</td>
-      <td class="rh-agents-col"><div class="agent-identity-group">${participants
-        .map(person => agentIdentity(resolveAgentIdentity(state, person, live), { usage: person }))
-        .join('')}</div></td>
+      <td class="rh-agents-col">${renderRunAgentCell(state, participants, live, Boolean(row.batch))}</td>
       <td class="rh-number">${e(row.concurrency ?? (row.batch ? '—' : 1))}</td>
       <td>${runStatus(row.status, progress)}</td><td>${formatStampCell(row.createdAt)}</td>
       <td class="rh-number">${duration(row.durationMs)}</td><td class="rh-number">${wan(row.totalTokens ?? row.totals?.tokens)}</td>
@@ -321,37 +359,16 @@ function list(state, tools, extra) {
   const openPublishables = state.runIssues?.publishables || [];
   const openSystems = state.runIssues?.systems || [];
   const policy = state.publicationPolicy || state.data?.publicationPolicy || null;
-  const policyTip = policy?.error
-    ? `自动发布已开启，最近提示：${policy.error}（点击配置规则）`
-    : '点击配置审查后自动发布规则';
-  const policyTone = policy?.enabled
-    ? policy?.error
-      ? ' is-warning'
-      : ' is-enabled'
-    : ' is-disabled';
-  const policyPill = policy
-    ? b(
-        policy.enabled ? '自动发布：已开启' : '自动发布：已关闭',
-        'agent-detail',
-        `data-id="independent-reviewer" title="${e(policyTip)}"`,
-        `inline-action rh-policy-link${policyTone}`
-      )
-    : '';
   const quickSweep = openDecisions.length
     ? b(
-        `连续处理待确认（${openDecisions.length}）`,
+        `待确认（${openDecisions.length}）`,
         'history-issue',
         dat('id', openDecisions[0].id) + ' data-type="decision"',
         'secondary'
       )
     : '';
   const quickPublish = openPublishables.length
-    ? b(
-        `待发布（${openPublishables.length}）`,
-        'history-issue',
-        dat('id', openPublishables[0].id) + ' data-type="publish"',
-        'secondary'
-      )
+    ? b(`待发布（${openPublishables.length}）`, 'history-publish-batch', '', 'secondary')
     : '';
   const statusOptions = statuses.map(([k, label]) => [
     k,
@@ -388,7 +405,6 @@ function list(state, tools, extra) {
       '本体'
     )}
     ${selector('history-source', sources, f.source, '触发来源')}${selector('history-status', statusOptions, f.status, '状态')}
-    ${policyPill}
     </div>${actionBar}</div>
     <section class="rh-paper rh-list">${table(
       [
@@ -1038,7 +1054,74 @@ function callForSegment(row, key) {
   );
 }
 
-function issueDrawerView(issue, queue = []) {
+export function batchPublishDrawerView(queue = [], policy = null) {
+  const groups = new Map();
+  for (const item of queue) {
+    const label = item.publishLabel || (item.automaticEnabled ? '高风险或受保护项' : '待人工发布');
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label).push(item);
+  }
+  const selectableCount = queue.filter(item => !item.targetChanged).length;
+  const policyNotice =
+    policy && (!policy.enabled || policy.error)
+      ? `<div class="rh-issue-line ${policy.error ? 'is-warning' : ''}"><span>${
+          policy.error
+            ? `自动发布已开启，但最近有一条受阻提示：${e(policy.error)}`
+            : '当前本体未开启自动发布，已通过独立审查的知识将在此等待确认。'
+        }</span>${b('配置独立审查员', 'agent-detail', 'data-id="independent-reviewer"', 'inline-action')}</div>`
+      : '';
+  const groupHtml = [...groups.entries()]
+    .map(([label, items], gIdx) => {
+      const selectableInGroup = items.filter(item => !item.targetChanged);
+      const rowsHtml = items
+        .map(item => {
+          const recCount = item.recordIds?.length || 1;
+          const evNote = item.records?.[0]
+            ? item.records[0].beforeEvidenceCount != null &&
+              item.records[0].beforeEvidenceCount !== item.records[0].evidenceCount
+              ? `依据 ${item.records[0].beforeEvidenceCount} → ${item.records[0].evidenceCount}`
+              : `${item.records[0].evidenceCount} 处依据`
+            : '';
+          const meta = [item.publishReason, `${recCount} 项`, evNote].filter(Boolean).join(' · ');
+          return `<div class="rh-pub-row${item.targetChanged ? ' is-blocked' : ''}">
+            <label class="rh-pub-check">
+              <input type="checkbox" name="rh-pub-item" data-group="${gIdx}" value="${e(item.id)}" ${
+                item.targetChanged ? 'disabled' : 'checked'
+              }>
+              <span class="rh-pub-main">
+                <strong>${e(item.title || '待发布候选')}</strong>
+                <small class="muted">${e(item.targetChanged ? '关联对象已有更新，请点右侧查看并刷新依赖' : meta)}</small>
+              </span>
+            </label>
+            ${b('查看详情', 'history-issue', dat('id', item.id) + ' data-type="publish"', 'inline-action')}
+          </div>`;
+        })
+        .join('');
+      return `<section class="rh-pub-group" data-pub-group="${gIdx}">
+        <header class="rh-pub-group-head">
+          <label><input type="checkbox" data-pub-group-toggle="${gIdx}" ${
+            selectableInGroup.length ? 'checked' : 'disabled'
+          }> <strong>${e(label)}（${items.length}）</strong></label>
+        </header>
+        <div class="rh-pub-group-list">${rowsHtml}</div>
+      </section>`;
+    })
+    .join('');
+  return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">待发布知识（${queue.length}）</h2><p class="small muted">以下条目均已通过独立审查员核验，按变动类型分组展示，可勾选后一键批量发布</p></div>${b('关闭', 'history-close')}</div>
+    <div class="rh-issue-drawer-body">
+      ${policyNotice}
+      ${groupHtml || '<p class="muted">当前没有待发布知识。</p>'}
+      <p id="rh-issue-error" class="form-error" role="alert"></p>
+    </div>
+    <footer class="rh-drawer-footer"><span class="small muted" id="rh-pub-selected-count">已选 ${selectableCount} / ${queue.length} 项</span><div class="head-actions">${b('关闭', 'history-close', '', 'secondary')}${b(
+      `批量发布已选（${selectableCount}）`,
+      'history-publish-batch-submit',
+      selectableCount ? '' : 'disabled',
+      'primary'
+    )}</div></footer>`;
+}
+
+function issueDrawerView(issue, queue = [], policy = null) {
   const isSys = issue.type === 'system';
   const isPub = issue.type === 'publish';
   const pos = queue.findIndex(item => item.id === issue.id);
@@ -1064,20 +1147,35 @@ function issueDrawerView(issue, queue = []) {
                 'inline-action'
               )
             : ''
-        }</div>`
+        }${isPub ? b(`批量总览（${queue.length}）`, 'history-publish-batch', '', 'inline-action') : ''}</div>`
       : `<span class="small muted">${isSys ? '复制 ID 给 AI 排查' : isPub ? '审查通过后发布' : '确认后自动续跑发布'}</span>`;
   if (isPub) {
     const records = (issue.records || [])
-      .map(
-        rec =>
-          `<div class="notice-row"><strong>${e(rec.name || rec.id)}</strong>${rec.text ? `<p>${e(rec.text)}</p>` : ''}${rec.evidenceCount ? `<p class="small muted">${rec.evidenceCount} 处原文依据</p>` : ''}</div>`
-      )
+      .map(rec => {
+        const diffHtml = rec.beforeText
+          ? `<details class="rh-pub-diff"><summary>查看修改前原文</summary><p>${e(rec.beforeText)}</p></details>`
+          : '';
+        const evMeta =
+          rec.beforeEvidenceCount != null && rec.beforeEvidenceCount !== rec.evidenceCount
+            ? `原文依据：${rec.beforeEvidenceCount} → ${rec.evidenceCount} 处`
+            : rec.evidenceCount
+              ? `${rec.evidenceCount} 处原文依据`
+              : '';
+        return `<div class="notice-row"><strong>${e(rec.name || rec.id)}</strong>${rec.text ? `<p>${e(rec.text)}</p>` : ''}${diffHtml}${evMeta ? `<p class="small muted">${e(evMeta)}</p>` : ''}</div>`;
+      })
       .join('');
-    const subtitle = issue.automaticEnabled
-      ? '本批涉及受保护或人工维护内容，需你确认后发布'
-      : '已通过独立审查，确认后将写入正式知识库';
-    return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">确认发布 · ${e(issue.title || '待发布候选')}</h2><p class="small muted">${subtitle}</p></div>${b('关闭', 'history-close')}</div>
+    const subtitle = issue.publishReason
+      ? `${issue.publishReason}，确认后将写入正式知识库`
+      : issue.automaticEnabled
+        ? '本批涉及受保护或人工维护内容，需你确认后发布'
+        : '已通过独立审查，确认后将写入正式知识库';
+    const policyBanner =
+      policy && !policy.enabled
+        ? `<div class="rh-issue-line"><span>自动发布当前已关闭，可前往独立审查员配置开启。</span>${b('去配置', 'agent-detail', 'data-id="independent-reviewer"', 'inline-action')}</div>`
+        : '';
+    return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">确认发布 · ${e(issue.title || '待发布候选')}</h2><p class="small muted">${e(subtitle)}</p></div>${b('关闭', 'history-close')}</div>
       <div class="rh-issue-drawer-body">
+        ${policyBanner}
         ${issue.summary ? `<p>${e(issue.summary)}</p>` : ''}
         ${
           issue.targetChanged
@@ -1183,6 +1281,111 @@ export function createHistoryController({ state, go, render, reload, control, ro
   tip.hidden = true;
   document.body.append(tip);
   const hideModel = mountTooltips(root, tip);
+  const popover = document.createElement('div');
+  popover.id = 'agent-rich-popover';
+  popover.className = 'rh-agent-popover';
+  popover.setAttribute('role', 'tooltip');
+  popover.hidden = true;
+  document.body.append(popover);
+  let popHost = null;
+  let popHideTimer = null;
+  function hideAgentPopover() {
+    clearTimeout(popHideTimer);
+    popHost = null;
+    popover.hidden = true;
+  }
+  function renderAgentCardHtml(card) {
+    const badge = agentIdentity({
+      id: card.id,
+      name: card.name,
+      icon: card.icon,
+      tone: card.tone,
+    });
+    const rows = [
+      ['使用模型', card.model || '未记录'],
+      ['推理强度', card.effort || '未记录'],
+      ['本批执行', Number.isFinite(card.runs) ? `${card.runs} 次` : '—'],
+      ['消耗 Token', Number.isFinite(card.tokens) ? `${wan(card.tokens)} 万` : '未记录'],
+    ];
+    if (Number.isFinite(card.durationMs) && card.durationMs > 0) {
+      rows.push(['执行耗时', duration(card.durationMs)]);
+    }
+    return `<div class="rh-popover-head">${badge}${card.role ? `<p class="rh-popover-role">${e(card.role)}</p>` : ''}</div>
+      <dl class="rh-popover-grid">${rows.map(([k, v]) => `<div><dt>${e(k)}</dt><dd>${e(v)}</dd></div>`).join('')}</dl>`;
+  }
+  function renderAllAgentsHtml(cards) {
+    const rows = cards
+      .map(card => {
+        const badge = agentIdentity({
+          id: card.id,
+          name: card.name,
+          icon: card.icon,
+          tone: card.tone,
+        });
+        const meta = [
+          card.model || '未记录',
+          card.effort || null,
+          Number.isFinite(card.tokens) ? `${wan(card.tokens)} 万` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        return `<div class="rh-popover-agent-row">${badge}<span class="rh-popover-agent-meta">${e(meta)}</span></div>`;
+      })
+      .join('');
+    return `<div class="rh-popover-head"><strong>全部参与 Agent（${cards.length} 个）</strong></div><div class="rh-popover-agent-list">${rows}</div>`;
+  }
+  function showAgentPopover(target) {
+    clearTimeout(popHideTimer);
+    const singleRaw = target.getAttribute('data-agent-card');
+    const allRaw = target.getAttribute('data-agents-all');
+    if (!singleRaw && !allRaw) return;
+    try {
+      popover.innerHTML = singleRaw
+        ? renderAgentCardHtml(JSON.parse(singleRaw))
+        : renderAllAgentsHtml(JSON.parse(allRaw));
+    } catch {
+      return;
+    }
+    popHost = target;
+    popover.hidden = false;
+    const r = target.getBoundingClientRect();
+    const box = popover.getBoundingClientRect();
+    const gap = 8;
+    const left = Math.max(12, Math.min(window.innerWidth - box.width - 12, r.left));
+    const top =
+      r.bottom + gap + box.height <= window.innerHeight - 12
+        ? r.bottom + gap
+        : Math.max(12, r.top - box.height - gap);
+    popover.style.left = `${Math.round(left)}px`;
+    popover.style.top = `${Math.round(top)}px`;
+  }
+  root.addEventListener('pointerover', event => {
+    const target = event.target.closest?.('[data-rich-popover="1"]');
+    if (target && root.contains(target)) showAgentPopover(target);
+  });
+  root.addEventListener('pointerout', event => {
+    const target = event.target.closest?.('[data-rich-popover="1"]');
+    if (!target || target !== popHost) return;
+    if (
+      event.relatedTarget &&
+      (target.contains(event.relatedTarget) || popover.contains(event.relatedTarget))
+    )
+      return;
+    popHideTimer = setTimeout(hideAgentPopover, 120);
+  });
+  popover.addEventListener('pointerenter', () => clearTimeout(popHideTimer));
+  popover.addEventListener('pointerleave', () => {
+    popHideTimer = setTimeout(hideAgentPopover, 120);
+  });
+  root.addEventListener('focusin', event => {
+    const target = event.target.closest?.('[data-rich-popover="1"]');
+    if (target && root.contains(target)) showAgentPopover(target);
+  });
+  root.addEventListener('focusout', event => {
+    if (popHost && (!event.relatedTarget || !popHost.contains(event.relatedTarget)))
+      hideAgentPopover();
+  });
+  window.addEventListener('scroll', hideAgentPopover, { passive: true, capture: true });
   const hideSegment = mountBatchTimelineTooltip(root, segment => {
     const batch = state.batchDetail;
     const row = batchRows(batch).find(row => row.key === segment.runKey);
@@ -1195,6 +1398,7 @@ export function createHistoryController({ state, go, render, reload, control, ro
   function close() {
     clearTimeout(searchTimer);
     hideModel();
+    hideAgentPopover();
     hideSegment();
     if (dialog?.open) dialog.close();
     batchPane = null;
@@ -1208,6 +1412,7 @@ export function createHistoryController({ state, go, render, reload, control, ro
     const focus = document.activeElement,
       selection = focus?.selectionStart;
     hideModel();
+    hideAgentPopover();
     hideSegment();
     render();
     if (focus?.id) {
@@ -1256,6 +1461,39 @@ export function createHistoryController({ state, go, render, reload, control, ro
       f.page = 0;
       clearTimeout(searchTimer);
       reload();
+    }
+    if (
+      dialog?.open &&
+      event.target.matches?.('[data-pub-group-toggle], input[name="rh-pub-item"]')
+    ) {
+      if (event.target.hasAttribute('data-pub-group-toggle')) {
+        const g = event.target.getAttribute('data-pub-group-toggle');
+        const checked = event.target.checked;
+        for (const box of dialog.querySelectorAll(
+          `input[name="rh-pub-item"][data-group="${g}"]:not(:disabled)`
+        )) {
+          box.checked = checked;
+        }
+      } else {
+        const g = event.target.getAttribute('data-group');
+        const groupBoxes = [
+          ...dialog.querySelectorAll(`input[name="rh-pub-item"][data-group="${g}"]:not(:disabled)`),
+        ];
+        const toggle = dialog.querySelector(`[data-pub-group-toggle="${g}"]`);
+        if (toggle && groupBoxes.length) {
+          toggle.checked = groupBoxes.every(b => b.checked);
+          toggle.indeterminate = !toggle.checked && groupBoxes.some(b => b.checked);
+        }
+      }
+      const total = dialog.querySelectorAll('input[name="rh-pub-item"]').length;
+      const selected = dialog.querySelectorAll('input[name="rh-pub-item"]:checked').length;
+      const counter = dialog.querySelector('#rh-pub-selected-count');
+      if (counter) counter.textContent = `已选 ${selected} / ${total} 项`;
+      const submitBtn = dialog.querySelector('[data-action="history-publish-batch-submit"]');
+      if (submitBtn) {
+        submitBtn.disabled = selected === 0;
+        submitBtn.textContent = `批量发布已选（${selected}）`;
+      }
     }
   });
   document.addEventListener('keydown', event => {
@@ -1376,18 +1614,9 @@ export function createHistoryController({ state, go, render, reload, control, ro
       }
       return true;
     }
-    if (action === 'history-issue') {
-      const pool = [
-        ...(state.batchDetail?.issues || []),
-        ...(state.agentDetail?.issues || []),
-        ...(state.runIssues?.decisions || []),
-        ...(state.runIssues?.publishables || []),
-        ...(state.runIssues?.systems || []),
-      ];
-      const byId = new Map(pool.map(item => [item.id, item]));
-      const issue = byId.get(d.id);
-      if (!issue) return true;
-      const queue = [...byId.values()].filter(item => item.type === issue.type);
+    if (action === 'history-publish-batch') {
+      const queue = state.runIssues?.publishables || [];
+      const policy = state.publicationPolicy || state.data?.publicationPolicy || null;
       opener = node;
       if (!dialog) {
         dialog = document.createElement('dialog');
@@ -1401,7 +1630,78 @@ export function createHistoryController({ state, go, render, reload, control, ro
       }
       batchPane = null;
       dialog.classList.add('rh-batch-drawer');
-      dialog.innerHTML = issueDrawerView(issue, queue);
+      dialog.innerHTML = batchPublishDrawerView(queue, policy);
+      if (!dialog.open) dialog.showModal();
+      return true;
+    }
+    if (action === 'history-publish-batch-submit' && dialog?.open && api) {
+      const selectedIds = new Set(
+        [...dialog.querySelectorAll('input[name="rh-pub-item"]:checked')].map(el => el.value)
+      );
+      const queue = state.runIssues?.publishables || [];
+      const chosen = queue.filter(item => selectedIds.has(item.id) && !item.targetChanged);
+      if (!chosen.length) return true;
+      const errBox = dialog.querySelector('#rh-issue-error');
+      node.disabled = true;
+      if (errBox) errBox.textContent = '';
+      try {
+        const expectedGeneration = state.data?.publication?.generation;
+        const ontologyId = chosen[0].ontologyId || state.ontology;
+        await api('/api/command', {
+          action: 'publishReviewed',
+          ontologyId,
+          proposals: chosen.map(item => ({
+            id: item.proposalId,
+            expectedHash: item.expectedHash,
+            recordIds: item.recordIds,
+          })),
+          expectedGeneration,
+          operationId: crypto.randomUUID(),
+        });
+        const totalRecords = chosen.reduce((n, item) => n + (item.recordIds?.length || 1), 0);
+        toast?.(`已批量发布 ${chosen.length} 组（共 ${totalRecords} 项知识）到正式知识库`);
+        await reload();
+        const remaining = state.runIssues?.publishables || [];
+        if (remaining.length) {
+          const policy = state.publicationPolicy || state.data?.publicationPolicy || null;
+          dialog.innerHTML = batchPublishDrawerView(remaining, policy);
+        } else {
+          close();
+        }
+      } catch (err) {
+        if (errBox) errBox.textContent = err.message || '批量发布未完成，可逐项查看详情确认';
+      } finally {
+        if (node.isConnected) node.disabled = false;
+      }
+      return true;
+    }
+    if (action === 'history-issue') {
+      const pool = [
+        ...(state.batchDetail?.issues || []),
+        ...(state.agentDetail?.issues || []),
+        ...(state.runIssues?.decisions || []),
+        ...(state.runIssues?.publishables || []),
+        ...(state.runIssues?.systems || []),
+      ];
+      const byId = new Map(pool.map(item => [item.id, item]));
+      const issue = byId.get(d.id);
+      if (!issue) return true;
+      const queue = [...byId.values()].filter(item => item.type === issue.type);
+      const policy = state.publicationPolicy || state.data?.publicationPolicy || null;
+      opener = node;
+      if (!dialog) {
+        dialog = document.createElement('dialog');
+        dialog.className = 'rh-drawer';
+        dialog.setAttribute('aria-labelledby', 'rh-drawer-title');
+        document.body.append(dialog);
+        dialog.addEventListener(
+          'close',
+          () => opener?.isConnected && opener.focus({ preventScroll: true })
+        );
+      }
+      batchPane = null;
+      dialog.classList.add('rh-batch-drawer');
+      dialog.innerHTML = issueDrawerView(issue, queue, policy);
       if (!dialog.open) dialog.showModal();
       return true;
     }
