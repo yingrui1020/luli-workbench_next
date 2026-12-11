@@ -1,10 +1,10 @@
-import { historyView } from './agent-run-view.mjs';
+import { historyView, canonicalStatusBadge } from './agent-run-view.mjs';
 import { effectiveAgentModel, modelModes } from './agent-model-settings.mjs';
 import { recordTime } from '../projects/project-progress.mjs';
 import { routeHash } from '../core/workbench-route.mjs';
 import { utilityButton, listActions } from '../core/list-controls.mjs';
 import { escape as e, button as b } from '../core/ui.mjs';
-import { agentDirectory, agentIdentity, runStatus } from '../materials/material-sync-ui.mjs';
+import { agentDirectory, agentIdentity } from '../materials/material-sync-ui.mjs';
 
 const extractButton = b('提炼业务知识', 'agent-extract', '', 'primary');
 
@@ -41,7 +41,7 @@ export function agentView(state) {
           tab: 'context',
           run: run.id,
         });
-        return `<li><a href="${e(url)}">${e(run.name)}</a> · ${runStatus(run.status)} · ${e(recordTime(run.startedAt || run.queuedAt))}</li>`;
+        return `<li><a href="${e(url)}">${e(run.name)}</a> · ${canonicalStatusBadge(run.status)} · ${e(recordTime(run.startedAt || run.queuedAt))}</li>`;
       })
       .join('');
     const extra = projects
@@ -60,7 +60,6 @@ export function agentView(state) {
   const rows = agents
     .map(agent => {
       const model = effectiveAgentModel(agent, state.data.defaults);
-      const config = `data-id="${e(agent.id)}"`;
       const launch = ['ontology-coordinator', 'ontology-manager'].includes(agent.id)
         ? b(
             '发起任务',
@@ -74,8 +73,8 @@ export function agentView(state) {
       <span class="badge">${(agent.contextReads || []).filter(item => item.required || item.enabled).length} 项上下文</span></td>
       <td>${e(model.model || '未指定')} · ${e(model.effort || '未指定')}
         ${agent.modelMode ? `<span class="badge">${e(modelModes[agent.modelMode])}</span>` : ''}</td>
-      <td>${runStatus(agent.enabled ? 'completed' : 'cancelled', agent.enabled ? '已启用' : '已停用')}</td>
-      <td><div class="agent-row-actions">${b('配置', 'agent-detail', config, 'inline-action')}${launch}</div></td></tr>`;
+      <td><span class="badge ${agent.enabled ? 'is-success' : ''}">${agent.enabled ? '已启用' : '已停用'}</span></td>
+      <td><div class="agent-row-actions">${launch || '<span class="small muted">流程自动触发</span>'}</div></td></tr>`;
     })
     .join('');
   const tools = listActions({
@@ -95,7 +94,18 @@ export function agentView(state) {
     null;
   const autoPublishOn = Boolean(policy?.enabled);
   const autoOverviewOn = Boolean(policy?.overviewEnabled ?? state.data?.overviewEnabled);
-  const policyStrip = `<section class="rh-paper rh-batch-panel" aria-label="当前本体发布策略"><div class="list-toolbar"><div><strong>本体发布策略</strong>${currentOntology ? `<span class="small muted"> · ${e(currentOntology.name)}</span>` : ''}</div><div class="head-actions"><span>审查通过后自动发布：${runStatus(autoPublishOn ? 'completed' : 'cancelled', autoPublishOn ? '已开启' : '已关闭')}</span>${b(autoPublishOn ? '关闭自动发布' : '开启自动发布', 'agent-toggle-autopublish', '', 'inline-action')}<span>自动更新业务综述：${runStatus(autoOverviewOn ? 'completed' : 'cancelled', autoOverviewOn ? '已开启' : '已关闭')}</span>${b(autoOverviewOn ? '关闭综述自动更新' : '开启综述自动更新', 'agent-toggle-overview', '', 'inline-action')}${b('发布规则配置', 'agent-detail', 'data-id="independent-reviewer"', 'inline-action')}</div></div></section>`;
+  const ontologyContext =
+    ontologies.length > 1
+      ? `<label class="rh-policy-ontology"><span class="small muted">当前本体</span><select id="agent-policy-ontology" aria-label="切换本体发布策略">${ontologies
+          .map(
+            o =>
+              `<option value="${e(o.id)}"${o.id === (currentOntology?.id || state.ontology) ? ' selected' : ''}>${e(o.name)}</option>`
+          )
+          .join('')}</select></label>`
+      : currentOntology
+        ? `<span class="badge">${e(currentOntology.name)}</span>`
+        : '';
+  const policyStrip = `<section class="rh-paper rh-policy-strip" aria-label="当前本体发布策略"><div class="rh-policy-row"><div class="rh-policy-title"><strong>本体发布策略</strong>${ontologyContext}</div><div class="head-actions rh-policy-actions"><span>审查通过后自动发布：<span class="badge ${autoPublishOn ? 'is-success' : ''}">${autoPublishOn ? '已开启' : '已关闭'}</span></span>${b(autoPublishOn ? '关闭自动发布' : '开启自动发布', 'agent-toggle-autopublish', '', 'inline-action')}<span>自动更新业务综述：<span class="badge ${autoOverviewOn ? 'is-success' : ''}">${autoOverviewOn ? '已开启' : '已关闭'}</span></span>${b(autoOverviewOn ? '关闭综述自动更新' : '开启综述自动更新', 'agent-toggle-overview', '', 'inline-action')}${b('发布规则配置', 'agent-detail', 'data-id="independent-reviewer"', 'inline-action')}</div></div></section>`;
   return (
     header +
     `<div id="agent-panel-list" class="workspace-body" role="tabpanel" aria-labelledby="agent-tab-list">

@@ -15,6 +15,7 @@ import {
   date,
   typeDescription,
   referencePending,
+  trapDialogFocus,
 } from '../core/ui.mjs';
 import { documentHeadings } from '../core/reading-markdown.mjs';
 import { TERM_CONCEPT_FILTER, TERM_DEFINITION_FILTER } from '../core/workbench-route.mjs';
@@ -69,7 +70,7 @@ export function createOntologyWorkspace(ctx) {
   async function loadGraph() {
     if (!graph) {
       const { createExplorationView } = await import('./exploration-view.mjs');
-      graph ??= createExplorationView(ctx);
+      graph ??= createExplorationView({ ...ctx, headerManagesExpand: true });
     }
     return graph;
   }
@@ -157,14 +158,15 @@ export function createOntologyWorkspace(ctx) {
     const { summary, ontology, doc, body, prefix } = readingDocument();
     const autoOverview =
       summary && ontology.constructionMode === 'manual'
-        ? b(
-            state.data.overviewEnabled ? '关闭综述自动更新' : '启用综述自动更新',
+        ? `<span class="badge ${state.data.overviewEnabled ? 'is-success' : ''}">自动更新：${state.data.overviewEnabled ? '已开启' : '已关闭'}</span>` +
+          b(
+            state.data.overviewEnabled ? '关闭自动更新' : '开启自动更新',
             'overview-policy',
             '',
             'inline-action'
           )
         : '';
-    return `<section class="content-panel guide-reader"><div class="work-heading"><h2>${summary ? '业务综述' : '提炼与判断规则'}</h2><div class="head-actions">${summary ? b('整理综述', 'agent-start', 'data-task="overview"' + (!(state.data.hasClaims ?? claims().length) ? ' disabled title="请先确认并发布知识"' : '')) : ''}${autoOverview}${b(summary ? '编辑综述' : '编辑指南', summary ? 'edit-overview' : 'edit', `data-id="${e(ontology.id)}"`, 'inline-action')}</div></div><div class="reader-toolbar compact"><div class="reader-tools"><span id="reader-section" class="muted">${summary ? '综述' : '指南'}</span></div><span class="small muted">${summary && !body ? '尚未生成' : `保存于 ${date(doc?.updatedAt || ontology.updatedAt)} · 第 ${doc?.revision ?? ontology.version ?? 1} 版`}</span></div>${doc?.stale ? '<p class="scope reader-notice" role="status">相关知识或依据已有变化，请核对综述中的引用。</p>' : ''}${doc?.knowledgeSync && !['processed', 'no_change'].includes(doc.knowledgeSync.state) ? '<p class="scope reader-notice">你编辑的综述已保存，相关知识仍待核对。</p>' : ''}<div class="reader-content">${readerToc()}<div class="reading-document">${summary && !body ? `<div class="empty"><p>尚未建立业务综述</p><p>先选择资料并提炼知识，确认后再整理综述。也可以直接手工编写。</p><div class="form-actions">${b('提炼业务知识', 'extract-knowledge', '', 'primary')}</div></div>` : renderGuideBody(body || '写清这个本体涵盖哪些业务、要回答哪些问题，以及如何提炼、核对和维护知识。', prefix)}</div></div>${!summary ? `<p class="small muted reader-footer">${ontology.guideHumanModified ? '包含人工修改，Agent 改写须经确认。' : '由本体管理 Agent 起草和维护，可直接修改。'}</p>` : ''}</section>`;
+    return `<section class="content-panel guide-reader"><div class="work-heading"><h2>${summary ? '业务综述' : '提炼与判断规则'}</h2><div class="head-actions">${summary ? b('整理综述', 'agent-start', 'data-task="overview"' + (!(state.data.hasClaims ?? claims().length) ? ' disabled title="请先确认并发布知识"' : '')) : ''}${autoOverview}${b(summary ? '编辑综述' : '编辑指南', summary ? 'edit-overview' : 'edit', `data-id="${e(ontology.id)}"`, 'secondary')}</div></div><div class="reader-toolbar compact"><div class="reader-tools"><span id="reader-section" class="small muted"></span></div><span class="small muted">${summary && !body ? '尚未生成' : `保存于 ${date(doc?.updatedAt || ontology.updatedAt)} · 第 ${doc?.revision ?? ontology.version ?? 1} 版`}</span></div>${doc?.stale ? '<p class="scope reader-notice" role="status">相关知识或依据已有变化，请核对综述中的引用。</p>' : ''}${doc?.knowledgeSync && !['processed', 'no_change'].includes(doc.knowledgeSync.state) ? '<p class="scope reader-notice">你编辑的综述已保存，相关知识仍待核对。</p>' : ''}<div class="reader-content">${readerToc()}<div class="reading-document">${summary && !body ? `<div class="empty"><p>尚未建立业务综述</p><p>先选择资料并提炼知识，确认后再整理综述。也可以直接手工编写。</p><div class="form-actions">${b('提炼业务知识', 'extract-knowledge', '', 'primary')}</div></div>` : renderGuideBody(body || '写清这个本体涵盖哪些业务、要回答哪些问题，以及如何提炼、核对和维护知识。', prefix)}</div></div>${!summary ? `<p class="small muted reader-footer">${ontology.guideHumanModified ? '包含人工修改，Agent 改写须经确认。' : '由本体管理 Agent 起草和维护，可直接修改。'}</p>` : ''}</section>`;
   }
   const objectLink = id =>
     b(
@@ -413,8 +415,12 @@ export function createOntologyWorkspace(ctx) {
   }
   function knowledge() {
     const { filtered, rule } = knowledgeResults();
-    state.page = Math.min(state.page, Math.max(0, Math.ceil(filtered.length / 20) - 1));
-    const shown = filtered.slice(state.page * 20, state.page * 20 + 20),
+    const serverPaged = Boolean(state.data?.slim && state.data?.pagination && !state.ruleFilter);
+    const totalCount = serverPaged
+      ? (state.data.pagination.total ?? state.data.pagination.claimsTotal ?? filtered.length)
+      : filtered.length;
+    state.page = Math.min(state.page, Math.max(0, Math.ceil(totalCount / 20) - 1));
+    const shown = serverPaged ? filtered : filtered.slice(state.page * 20, state.page * 20 + 20),
       open = state.previewClosed !== '1';
     const selected = state.id ? claims().find(c => c.id === state.id) : shown[0],
       index = filtered.findIndex(c => c.id === selected?.id);
@@ -424,17 +430,17 @@ export function createOntologyWorkspace(ctx) {
       state.knowledgeSort === 'updated' || (!pattern && state.knowledgeSort === 'auto');
     const openPreview = extra => b('展开阅读区', 'ow-preview-open', `id="preview-open" ${extra}`);
     const previewControl = open
-      ? b(
-          '收起阅读区',
-          'ow-preview-close',
-          state.id ? '' : 'data-auto-preview-close',
-          'inline-action'
-        ) + (!state.id ? openPreview('data-compact-preview-open') : '')
+      ? !state.id
+        ? openPreview('data-compact-preview-open')
+        : ''
       : openPreview('');
     const actions = listActions({
-      tools: utilityButton('刷新列表', 'agent-refresh') + columnMenu(columnKey('knowledge')),
+      tools:
+        utilityButton('刷新列表', 'agent-refresh') +
+        columnMenu(columnKey('knowledge')) +
+        previewControl,
       primary: b('提炼业务知识', 'extract-knowledge', '', 'primary'),
-      secondary: b('手工新增知识', 'new-claim') + previewControl,
+      secondary: b(`${icon('plus')}新增知识`, 'new-claim'),
     });
     const toolbar = ontologyToolbar({
       label: '搜索与筛选知识',
@@ -456,32 +462,46 @@ export function createOntologyWorkspace(ctx) {
      <caption class="sr-only">知识列表</caption><colgroup><col><col class="kind"><col class="source-column"></colgroup>
      <thead><tr><th scope="col">知识 / 关联对象</th><th scope="col">类型 / 状态</th><th scope="col">依据 ${referencePending()}</th></tr></thead>
      <tbody>${shown.map(c => knowledgeRow(c, open && c.id === selected?.id, pattern, highlightPattern, showUpdated)).join('') || `<tr><td colspan="3">${empty(claims().length ? '没有符合条件的知识' : '尚未建立知识', claims().length ? b('清除筛选', 'ow-clear') : '选择资料提炼业务知识，也可以手工新增知识。')}</td></tr>`}</tbody>
-    </table></div><footer class="list-footer">${pagination(filtered.length, '条知识')}</footer>
-   </section>${open ? `<aside class="knowledge-preview content-panel" aria-label="知识阅读区"><div class="preview-toolbar"><span class="small muted">${index >= 0 ? `${index + 1} / ${filtered.length} 条` : '知识详情'}</span><div class="head-actions">${b('上一条', 'ow-read-step', `id="read-previous" data-index="${index - 1}" ${index <= 0 ? 'disabled' : ''}`)}${b('下一条', 'ow-read-step', `id="read-next" data-index="${index + 1}" ${index < 0 || index >= filtered.length - 1 ? 'disabled' : ''}`)}${b(icon('close'), 'ow-preview-close', 'id="preview-close" aria-label="收起阅读区"', 'icon-only')}</div></div><div class="preview-content" data-scroll-key="preview:${e(state.ontology)}:${e(selected?.id || '')}">${selected ? `${index < 0 ? '<p class="scope">这条知识不在当前筛选结果中，筛选条件已保留。</p>' : ''}${claimDetail(selected)}` : empty(state.id ? '该知识已不存在，或不在当前本体' : '选择一条知识开始阅读')}</div></aside>` : ''}</div>`;
+    </table></div><footer class="list-footer">${pagination(totalCount, '条知识')}</footer>
+   </section>${open ? `<aside class="knowledge-preview content-panel" aria-label="知识阅读区"><div class="preview-toolbar"><span class="small muted">${index >= 0 ? `${serverPaged ? state.page * 20 + index + 1 : index + 1} / ${totalCount} 条` : '知识详情'}</span><div class="head-actions">${b('上一条', 'ow-read-step', `id="read-previous" data-index="${index - 1}" ${index <= 0 ? 'disabled' : ''}`)}${b('下一条', 'ow-read-step', `id="read-next" data-index="${index + 1}" ${index < 0 || index >= filtered.length - 1 ? 'disabled' : ''}`)}${b(icon('close'), 'ow-preview-close', 'id="preview-close" aria-label="收起阅读区" title="收起阅读区"', 'icon-only dialog-close')}</div></div><div class="preview-content" data-scroll-key="preview:${e(state.ontology)}:${e(selected?.id || '')}">${selected ? `${index < 0 ? '<p class="scope">这条知识不在当前筛选结果中，筛选条件已保留。</p>' : ''}${claimDetail(selected)}` : empty(state.id ? '该知识已不存在，或不在当前本体' : '选择一条知识开始阅读')}</div></aside>` : ''}</div>`;
+  }
+  function typeCount(typeKey) {
+    const byKind = state.data?.counts?.objectsByKind;
+    if (byKind && Object.hasOwn(byKind, typeKey)) return byKind[typeKey];
+    return objects().filter(o => o.kind === typeKey).length;
+  }
+  function claimTypeCount(key) {
+    const byType = state.data?.counts?.claimsByType;
+    if (byType && Object.hasOwn(byType, key)) return byType[key];
+    return claims().filter(c => !c.organizationHistory && c.claimType === key).length;
   }
   function typeList() {
-    return `<div class="list-toolbar"><h2>对象类型</h2>${listActions({ tools: utilityButton('刷新列表', 'agent-refresh') + columnMenu(columnKey('types')), primary: b(`${icon('plus')}新增对象类型`, 'new-type', '', 'primary') })}</div><section class="content-panel object-table-panel list-table-panel"><div class="table-wrap"><table class="data-table schema-table" data-column-table="${e(columnKey('types'))}" data-fixed-columns="0"><colgroup><col class="schema-name"><col><col class="schema-fields"><col class="schema-number"><col class="schema-actions"></colgroup><thead><tr><th scope="col">对象类型</th><th scope="col">用途</th><th scope="col">主要字段</th><th scope="col" class="number">已有对象</th><th scope="col" class="actions">操作</th></tr></thead><tbody>${types()
+    return `<div class="list-toolbar"><span class="small muted">${types().length} 种对象类型</span>${listActions({ tools: utilityButton('刷新列表', 'agent-refresh') + columnMenu(columnKey('types')), primary: b(`${icon('plus')}新增对象类型`, 'new-type', '', 'primary') })}</div><section class="content-panel object-table-panel list-table-panel"><div class="table-wrap"><table class="data-table schema-table" data-column-table="${e(columnKey('types'))}" data-fixed-columns="0"><colgroup><col class="schema-name"><col><col class="schema-fields"><col class="schema-number"><col class="schema-actions"></colgroup><thead><tr><th scope="col">对象类型</th><th scope="col">用途</th><th scope="col">主要字段</th><th scope="col" class="number">已有对象</th><th scope="col" class="actions">操作</th></tr></thead><tbody>${types()
       .map(
         t =>
-          `<tr><td>${b(e(typeName(t)), 'open-record', `data-id="${e(t.id)}"`, 'text-title')}</td><td>${e(typeDescription(t))}<span class="row-summary">${t.evidenceRequired ? 'Agent 新增内容须附原文依据' : t.typeKey === 'person' ? '身份与任职分别核实' : '来源要求见类型定义'}</span></td><td class="list-support-cell">名称、别名、说明${t.fields.length ? '、' + t.fields.map(f => e(f.label)).join('、') : ''}</td><td class="number">${objects().filter(o => o.kind === t.typeKey).length}</td><td class="actions">${b('查看对象', 'ow-objects', `data-kind="${e(t.typeKey)}"`, 'inline-action')}${b('编辑', 'edit', `data-id="${e(t.id)}"`, 'inline-action')}</td></tr>`
+          `<tr><td>${b(e(typeName(t)), 'open-record', `data-id="${e(t.id)}"`, 'text-title')}</td><td>${e(typeDescription(t))}<span class="row-summary">${t.evidenceRequired ? 'Agent 新增内容须附原文依据' : t.typeKey === 'person' ? '身份与任职分别核实' : '来源要求见类型定义'}</span></td><td class="list-support-cell">名称、别名、说明${t.fields.length ? '、' + t.fields.map(f => e(f.label)).join('、') : ''}</td><td class="number">${typeCount(t.typeKey)}</td><td class="actions">${b('查看对象', 'ow-objects', `data-kind="${e(t.typeKey)}"`, 'inline-action')}${b('编辑', 'edit', `data-id="${e(t.id)}"`, 'inline-action')}</td></tr>`
       )
       .join(
         ''
       )}</tbody></table></div><footer class="list-footer"><div class="pagination"><span>${types().length} 种对象类型</span><span>点击类型名称查看定义。事实和任职在「业务知识」中维护。</span></div></footer></section>`;
   }
   function knowledgeTypeList() {
-    return `<div class="list-toolbar"><h2>知识类型</h2>${listActions({ tools: utilityButton('刷新列表', 'agent-refresh') + columnMenu(columnKey('knowledge-types')) })}</div><section class="content-panel knowledge-table-panel list-table-panel"><div class="table-wrap"><table class="data-table schema-table" data-column-table="${e(columnKey('knowledge-types'))}" data-fixed-columns="0"><colgroup><col class="schema-name"><col><col class="schema-fields"><col class="schema-number"><col class="schema-actions"></colgroup><thead><tr><th scope="col">知识类型</th><th scope="col">用途</th><th scope="col">引用对象</th><th scope="col" class="number">已有知识</th><th scope="col" class="actions">操作</th></tr></thead><tbody>${state.data.knowledgeTypes.map(t => `<tr><td><span class="list-name">${e(t.name)}</span></td><td>${e(t.description)}</td><td class="list-support-cell">${t.references.map(r => e(r.label) + (r.required ? '（必填）' : '')).join('、')}</td><td class="number">${claims().filter(c => !c.organizationHistory && c.claimType === t.key).length}</td><td class="actions">${b('查看知识', 'ow-claim-type', `data-kind="${e(t.key)}"`, 'inline-action')}</td></tr>`).join('')}</tbody></table></div><footer class="list-footer"><div class="pagination"><span>${state.data.knowledgeTypes.length} 种知识类型</span><span>共同内容：名称、正文、范围与时间、原文依据、可用状态</span></div></footer><div class="schema-explanation"><p class="small muted">Agent 新增知识需核对原文；人工内容保留维护者记录。</p>${assignmentDiagram()}</div></section>`;
+    return `<div class="list-toolbar"><span class="small muted">${state.data.knowledgeTypes.length} 种知识类型</span>${listActions({ tools: utilityButton('刷新列表', 'agent-refresh') + columnMenu(columnKey('knowledge-types')) })}</div><section class="content-panel knowledge-table-panel list-table-panel"><div class="table-wrap"><table class="data-table schema-table" data-column-table="${e(columnKey('knowledge-types'))}" data-fixed-columns="0"><colgroup><col class="schema-name"><col><col class="schema-fields"><col class="schema-number"><col class="schema-actions"></colgroup><thead><tr><th scope="col">知识类型</th><th scope="col">用途</th><th scope="col">引用对象</th><th scope="col" class="number">已有知识</th><th scope="col" class="actions">操作</th></tr></thead><tbody>${state.data.knowledgeTypes.map(t => `<tr><td><span class="list-name">${e(t.name)}</span></td><td>${e(t.description)}</td><td class="list-support-cell">${t.references.map(r => e(r.label) + (r.required ? '（必填）' : '')).join('、')}</td><td class="number">${claimTypeCount(t.key)}</td><td class="actions">${b('查看知识', 'ow-claim-type', `data-kind="${e(t.key)}"`, 'inline-action')}</td></tr>`).join('')}</tbody></table></div><footer class="list-footer"><div class="pagination"><span>${state.data.knowledgeTypes.length} 种知识类型</span><span>共同内容：名称、正文、范围与时间、原文依据、可用状态</span></div></footer><div class="schema-explanation"><p class="small muted">Agent 新增知识需核对原文；人工内容保留维护者记录。</p>${assignmentDiagram()}</div></section>`;
   }
   function structures() {
     const selected = state.id && types().find(t => t.id === state.id);
     if (state.subview === 'objects' && !selected) return typeList();
     if (state.subview === 'objects')
-      return `<div class="list-toolbar"><span class="muted">对象类型</span>${listActions({ primary: b('新增对象类型', 'new-type', '', 'primary') })}</div><div class="type-grid">${(selected ? [selected] : types()).map(t => `<section class="content-panel"><div class="toolbar"><h2>${e(typeName(t))}</h2><span class="badge">${objects().filter(o => o.kind === t.typeKey).length} 个对象</span></div><p class="prose">${e(typeDescription(t))}</p><dl class="time-facts"><dt>公共字段</dt><dd>名称、别名、说明、来源依据</dd>${t.fields.map(f => `<dt>${e(f.label)}</dt><dd>${e({ text: '文字', number: '数字', boolean: '是 / 否', date: '日期', choice: '选项', reference: '关联对象', referenceList: '多个关联对象' }[f.type])}${f.required ? ' · 必填' : ''}</dd>`).join('')}<dt>来源要求</dt><dd>${t.evidenceRequired ? 'Agent 新增内容须附原文依据' : '允许建立参考名册，身份与任职分别核实'}</dd></dl><div class="toolbar">${b('查看对象', 'ow-objects', `data-kind="${e(t.typeKey)}"`, 'inline-action')}${b('编辑类型', 'edit', `data-id="${e(t.id)}"`, 'inline-action')}</div></section>`).join('')}</div>${selected ? b('查看全部类型', 'ow-all-types') : ''}`;
+      return `<div class="list-toolbar">${b('← 返回全部对象类型', 'ow-all-types', '', 'inline-action')}${listActions({ primary: b(`${icon('plus')}新增对象类型`, 'new-type', '', 'primary') })}</div><section class="content-panel type-detail-card"><div class="toolbar"><h2>${e(typeName(selected))}</h2><span class="badge">${typeCount(selected.typeKey)} 个对象</span></div><p class="prose">${e(typeDescription(selected))}</p><dl class="time-facts"><dt>公共字段</dt><dd>名称、别名、说明、来源依据</dd>${selected.fields.map(f => `<dt>${e(f.label)}</dt><dd>${e({ text: '文字', number: '数字', boolean: '是 / 否', date: '日期', choice: '选项', reference: '关联对象', referenceList: '多个关联对象' }[f.type])}${f.required ? ' · 必填' : ''}</dd>`).join('')}<dt>来源要求</dt><dd>${selected.evidenceRequired ? 'Agent 新增内容须附原文依据' : '允许建立参考名册，身份与任职分别核实'}</dd></dl><div class="toolbar">${b('查看对象', 'ow-objects', `data-kind="${e(selected.typeKey)}"`, 'inline-action')}${b('编辑类型', 'edit', `data-id="${e(selected.id)}"`, 'inline-action')}</div></section>`;
     if (state.subview === 'knowledge') return knowledgeTypeList();
     const rules = relationRules(types()),
       chosen = rules.find(r => r.id === state.ruleFilter) || rules[0],
-      matches = chosen ? ruleClaims(chosen, claims(), records()) : [];
-    return `<div class="toolbar">${filterSelect(
+      ruleStat = chosen && state.data?.counts?.rules?.[chosen.id],
+      matches = chosen && !ruleStat ? ruleClaims(chosen, claims(), records()) : [],
+      totalMatches = ruleStat ? ruleStat.total : matches.length,
+      usableMatches = ruleStat ? ruleStat.usable : matches.filter(c => c.usable).length,
+      examples = ruleStat ? ruleStat.examples || [] : matches.slice(0, 3);
+    return `<div class="workspace-filter list-filter-row"><div class="filter-group">${filterSelect(
       '选择关系规则',
       'ruleFilter',
       chosen?.id || '',
@@ -489,12 +509,9 @@ export function createOntologyWorkspace(ctx) {
         r.id,
         `${typeName(typeFor(r.from))} → ${r.label} → ${typeName(typeFor(r.to))}`,
       ])
-    )}<span class="muted">${rules.length} 条类型规则</span></div><section class="content-panel network-panel"><p class="small muted">箭头表示允许建立的关系。选择规则查看已有知识。</p><div id="rules-canvas" tabindex="0" role="application" aria-label="类型关系规则图，支持拖动和缩放"></div>${
+    )}</div><span class="small muted">${rules.length} 条类型规则</span></div><section class="content-panel network-panel"><p class="small muted">箭头表示允许建立的关系。选择规则查看已有知识。</p><div id="rules-canvas" tabindex="0" role="application" aria-label="类型关系规则图，支持拖动和缩放"></div>${
       chosen
-        ? `<div class="rule-direction"><span>${e(typeName(typeFor(chosen.from)))}</span><span>→ ${e(chosen.label)} →</span><span>${e(typeName(typeFor(chosen.to)))}</span></div><div class="toolbar section"><span>${matches.length ? `${matches.filter(c => c.usable).length} 条当前可用 · 共 ${matches.length} 条知识` : '已定义规则，暂无对应知识'}</span>${b('查看对应知识', 'ow-rule', `data-rule="${e(chosen.id)}"`, 'inline-action')}</div>${matches
-            .slice(0, 3)
-            .map(c => b(e(c.name), 'open-record', `data-id="${e(c.id)}"`, 'inline-action'))
-            .join('')}`
+        ? `<div class="rule-direction"><span>${e(typeName(typeFor(chosen.from)))}</span><span>→ ${e(chosen.label)} →</span><span>${e(typeName(typeFor(chosen.to)))}</span></div><div class="toolbar section"><span>${totalMatches ? `${usableMatches} 条当前可用 · 共 ${totalMatches} 条知识` : '已定义规则，暂无对应知识'}</span>${b('查看对应知识', 'ow-rule', `data-rule="${e(chosen.id)}"`, 'inline-action')}</div>${examples.length ? `<div class="toolbar compact rule-examples">${examples.map(c => b(e(c.name), 'open-record', `data-id="${e(c.id)}"`, 'inline-action content-link')).join('')}</div>` : ''}`
         : empty('尚未定义关系规则')
     }${assignmentDiagram()}</section>`;
   }
@@ -509,13 +526,11 @@ export function createOntologyWorkspace(ctx) {
   function actions() {
     return (
       (history.state?.returnTo ? b('返回原位置', 'ow-back', '', 'inline-action') : '') +
-      (state.view === 'graph'
-        ? ''
-        : b('展开工作区', 'ow-expand', 'id="expand-workspace" aria-expanded="false"'))
+      b('展开工作区', 'ow-expand', 'id="expand-workspace" aria-expanded="false"')
     );
   }
   function expandedBar() {
-    return `<div class="expanded-toolbar"><h1>${state.view === 'graph' ? '知识关系' : state.subview === 'list' ? '知识清单' : '知识探索'}</h1><span class="small muted">${e(record(state.ontology)?.name)}</span>${history.state?.returnTo ? b('返回原位置', 'ow-back', '', 'inline-action') : ''}${state.view === 'graph' ? '' : b('收起工作区', 'ow-expand', 'id="collapse-workspace" aria-expanded="true"')}</div>`;
+    return `<div class="expanded-toolbar"><h1>${state.view === 'graph' ? '知识关系' : state.subview === 'list' ? '知识清单' : '知识探索'}</h1><span class="small muted">${e(record(state.ontology)?.name)}</span>${history.state?.returnTo ? b('返回原位置', 'ow-back', '', 'inline-action') : ''}${b('收起工作区', 'ow-expand', 'id="collapse-workspace" aria-expanded="true"')}</div>`;
   }
   function readKnowledge(id) {
     if (!claims().some(c => c.id === id)) return;
@@ -528,6 +543,7 @@ export function createOntologyWorkspace(ctx) {
     }
     url();
     render();
+    ctx.ensureFullRecord?.(id);
   }
   function openRecord(id) {
     if (!isBusiness()) return false;
@@ -560,7 +576,7 @@ export function createOntologyWorkspace(ctx) {
   function overlay() {
     if (!isBusiness() || !state.readingId) return '';
     const item = claims().find(c => c.id === state.readingId);
-    return `<dialog id="knowledge-drawer" class="knowledge-drawer" aria-labelledby="knowledge-drawer-title"><header class="preview-toolbar"><h2 id="knowledge-drawer-title">知识详情</h2>${b(icon('close'), 'ow-close-reading', 'id="knowledge-drawer-close" aria-label="关闭知识详情"', 'icon-only')}</header><div class="preview-content" data-scroll-key="drawer:${e(state.ontology)}:${e(state.readingId)}"><p class="form-error" role="alert" hidden></p>${item ? claimDetail(item) : empty('该知识已不存在，或不在当前本体')}</div></dialog>`;
+    return `<dialog id="knowledge-drawer" class="knowledge-drawer" aria-labelledby="knowledge-drawer-title"><header class="preview-toolbar"><h2 id="knowledge-drawer-title">知识详情</h2>${b(icon('close'), 'ow-close-reading', 'id="knowledge-drawer-close" aria-label="关闭知识详情" title="关闭"', 'icon-only dialog-close')}</header><div class="preview-content" data-scroll-key="drawer:${e(state.ontology)}:${e(state.readingId)}"><p class="form-error" role="alert" hidden></p>${item ? claimDetail(item) : empty('该知识已不存在，或不在当前本体')}</div></dialog>`;
   }
   function closeReading() {
     state.readingId = '';
@@ -616,6 +632,7 @@ export function createOntologyWorkspace(ctx) {
     document.body.classList.toggle('knowledge-reading', !!drawer);
     if (drawer) {
       drawer.showModal();
+      drawer.addEventListener('keydown', event => trapDialogFocus(drawer, event));
       drawer.addEventListener('cancel', event => {
         event.preventDefault();
         closeReading();
@@ -696,6 +713,7 @@ export function createOntologyWorkspace(ctx) {
       state.readingId = '';
       url();
       render();
+      ctx.ensureObjectClaims?.(data.id);
       document.getElementById('object-reader-title')?.focus({ preventScroll: true });
     }
     if (action === 'ow-object-tab') {
@@ -711,7 +729,11 @@ export function createOntologyWorkspace(ctx) {
       state.id = '';
       state.page = 0;
       url();
-      render();
+      if (state.data?.slim && state.view === 'library' && state.subview === 'list') {
+        await ctx.load();
+      } else {
+        render();
+      }
       document.getElementById('knowledge-filters-toggle')?.focus();
     }
     if (action === 'ow-read') readKnowledge(data.id);
@@ -766,7 +788,11 @@ export function createOntologyWorkspace(ctx) {
       state.ruleFilter = '';
       state.page = 0;
       url();
-      render();
+      if (state.data?.slim && state.view === 'library' && state.subview === 'list') {
+        await ctx.load();
+      } else {
+        render();
+      }
     }
     if (action === 'ow-clear-context') {
       state.id = '';
@@ -774,7 +800,11 @@ export function createOntologyWorkspace(ctx) {
       state.ruleFilter = '';
       state.page = 0;
       url();
-      render();
+      if (state.data?.slim && state.view === 'library' && state.subview === 'list') {
+        await ctx.load();
+      } else {
+        render();
+      }
     }
     if (action === 'ow-clear-selection') {
       state.selectedIds = [];

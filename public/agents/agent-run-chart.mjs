@@ -113,7 +113,9 @@ export function chart(run, index, rounds, selected, folded) {
     const calls = run.calls.filter(c => c.round === n && (c.stage === 'review') === stage);
     if (!calls.length) return '';
     const known = calls.filter(complete);
-    return `<div class="rh-lane ${selected === n ? 'selected' : ''}" data-lane="${n}"><span>${e(roundLabel(n))} · ${stage ? '独立审查' : e(calls[0].phase)}</span><div class="rh-track">${known.map(c => track(c)).join('')}${known.length === calls.length ? '' : '<small>时间未记录</small>'}</div></div>`;
+    const missingSome = known.length > 0 && known.length < calls.length;
+    const missingAll = known.length === 0;
+    return `<div class="rh-lane ${selected === n ? 'selected' : ''}" data-lane="${n}"><span class="rh-lane-label"><span>${e(roundLabel(n))} · ${stage ? '独立审查' : e(calls[0].phase)}</span>${missingSome ? '<small class="rh-lane-note">部分时间未记录</small>' : ''}</span><div class="rh-track">${known.map(c => track(c)).join('')}${missingAll ? '<small class="rh-track-empty">时间未记录</small>' : ''}</div></div>`;
   };
   const axis = blocks.length
     ? [0, 0.25, 0.5, 0.75, 1]

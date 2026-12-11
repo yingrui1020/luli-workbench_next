@@ -1,3 +1,8 @@
+/* External rule for Cytoscape container so Cytoscape skips inline <style> CSP injection. */
+.__________cytoscape_container {
+  position: relative;
+}
+
 /* Geometry uses graph coordinates. Only the left pane is panned and zoomed. */
 .relation-stage {
   position: absolute;
@@ -87,46 +92,50 @@
   gap: 7px;
   min-width: 0;
   min-height: 0;
-  padding: 0 8px;
+  padding: 5px 10px;
   box-sizing: border-box;
   border: 1px solid var(--control-border);
-  border-radius: var(--radius-control);
+  border-radius: var(--radius-panel);
   color: var(--text);
   background: var(--surface);
-  font: 500 var(--body-font)/18px var(--font);
-  white-space: nowrap;
+  font: 500 var(--list-font)/1.3 var(--font);
+  white-space: normal;
+  text-align: left;
   cursor: grab;
   touch-action: none;
 }
 .relation-stage .node.org {
-  color: var(--selection-text);
-  background: var(--primary-soft);
-  border-color: color-mix(in srgb, var(--primary) 55%, var(--surface));
-  font-weight: 650;
+  color: var(--text);
+  background: var(--table-heading);
+  border-color: var(--control-border);
+  border-radius: var(--radius-control);
+  font-weight: 600;
 }
 .relation-stage .node.role {
-  color: var(--success);
-  background: var(--success-soft);
-  border-color: color-mix(in srgb, var(--success) 45%, var(--surface));
-  border-radius: 14px;
-  font-weight: 650;
+  color: var(--text);
+  background: var(--surface);
+  border-color: var(--control-border);
+  border-radius: 999px;
+  font-weight: 500;
 }
 .relation-stage .node.topic {
-  color: color-mix(in srgb, var(--warning) 55%, var(--text));
-  border-color: color-mix(in srgb, var(--warning) 40%, var(--border));
+  color: var(--text);
+  background: var(--surface);
+  border-color: var(--control-border);
+  border-radius: var(--radius-panel);
 }
 .relation-stage .node.person {
   font-size: var(--item-font);
+  background: var(--surface);
   border-color: var(--border);
   border-radius: 20px;
 }
 .relation-stage .node.seed {
-  color: var(--surface);
-  background: var(--primary);
-  border-color: var(--primary-hover);
-  border-radius: var(--radius-panel);
-  font-size: 17px;
-  font-weight: 650;
+  color: var(--selection-text);
+  background: var(--primary-soft);
+  border: 2px solid var(--primary);
+  font-size: 15px;
+  font-weight: 600;
 }
 .relation-stage .node.active,
 .relation-stage .node:focus-visible,
@@ -139,9 +148,14 @@
 }
 .relation-stage .name {
   min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
 }
 .relation-stage .mark,
 .relation-stage .seed-dot,
@@ -155,18 +169,21 @@
   height: 9px;
   box-sizing: border-box;
 }
-.relation-stage .mark.org,
-.relation-stage .seed-dot {
-  background: currentColor;
+.relation-stage .mark.org {
+  background: var(--text-secondary);
   border-radius: 2px;
+}
+.relation-stage .seed-dot {
+  background: var(--primary);
+  border-radius: 50%;
 }
 .relation-stage .mark.role {
   width: 13px;
-  border: 1.5px solid currentColor;
+  border: 1.5px solid var(--text-secondary);
   border-radius: 6px;
 }
 .relation-stage .mark.topic {
-  border: 1.5px solid currentColor;
+  border: 1.5px solid var(--text-secondary);
   transform: rotate(45deg);
 }
 .relation-stage .avatar,
@@ -176,11 +193,11 @@
   border-radius: 50%;
 }
 .relation-stage .avatar {
-  width: 19px;
-  height: 19px;
+  width: 20px;
+  height: 20px;
   background: var(--primary-soft);
-  color: var(--text-secondary);
-  font-size: 11px;
+  color: var(--selection-text);
+  font-size: var(--list-support-font);
   line-height: 1;
 }
 .relation-stage .toggle {
@@ -260,9 +277,9 @@
   line-height: 1.1;
 }
 .relation-stage .world[data-compact='yes'] .avatar {
-  width: 14px;
-  height: 14px;
-  font-size: 10px;
+  width: 16px;
+  height: 16px;
+  font-size: var(--list-support-font);
 }
 .relation-stage .world[data-compact='yes'] .mark,
 .relation-stage .world[data-compact='yes'] .seed-dot {
@@ -306,6 +323,11 @@
 }
 .graph-workspace .graph-caption {
   padding-block: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .graph-workspace .graph-footer {
   min-height: 33px;
@@ -338,7 +360,7 @@
 }
 @media (min-width: 721px) {
   .workbench-shell:not(.knowledge-expanded) .graph-workspace .graph-stage-row {
-    height: clamp(240px, 51dvh, 510px);
+    height: clamp(440px, calc(100dvh - 300px), 760px);
     min-height: 0;
     flex: none;
   }

@@ -5,10 +5,14 @@
   border-radius: var(--radius-panel);
   color: var(--text);
 }
-.rh-paper h2,
-.rh-drawer h2 {
+.rh-paper h2 {
   font-size: var(--title-font);
   line-height: var(--title-line);
+  margin: 0;
+}
+.rh-drawer h2 {
+  font-size: var(--section-font);
+  line-height: var(--section-line);
   margin: 0;
 }
 .rh-paper h3,
@@ -48,7 +52,7 @@
   color: var(--text);
 }
 .rh-toolbar.workspace-filter .search-field {
-  width: 168px;
+  width: 256px;
   max-width: 100%;
 }
 .rh-toolbar > .list-actions {
@@ -384,15 +388,35 @@
   justify-content: space-between;
   font-variant-numeric: tabular-nums;
 }
+.rh-lane-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.rh-lane-label > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rh-lane-note {
+  color: var(--text-muted);
+  font-size: var(--list-support-font);
+  line-height: 1.25;
+}
 .rh-track {
   position: relative;
   min-height: 24px;
   background: var(--table-heading);
+  display: flex;
+  align-items: center;
 }
-.rh-track small {
+.rh-track small,
+.rh-track-empty {
   position: relative;
+  padding-inline: 6px;
   pointer-events: none;
-  background: var(--surface);
+  color: var(--text-muted);
 }
 .rh-track > svg:is(.rh-bar, .rh-hit, .rh-batch-bars) {
   position: absolute;
@@ -431,13 +455,71 @@
   position: fixed;
   inset: 0 0 0 auto;
   margin: 0;
-  width: min(580px, 100vw);
+  width: min(640px, 100vw);
   max-width: 100vw;
   height: 100dvh;
   max-height: 100dvh;
   border-radius: 0;
   overflow: auto;
   padding: var(--page-padding);
+}
+.rh-drawer-subbar {
+  padding: var(--space-2) var(--space-5);
+  border-bottom: 1px solid var(--row-border);
+  background: var(--table-heading);
+}
+.rh-agents-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.rh-policy-strip {
+  padding: var(--space-3) var(--space-4);
+  margin-bottom: var(--section-gap);
+}
+.rh-policy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+}
+.rh-policy-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.rh-policy-ontology {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.rh-policy-ontology select {
+  width: auto;
+  min-width: 120px;
+}
+.rh-policy-actions {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+.agent-directory-table tbody tr {
+  min-height: 52px;
+}
+.agent-directory-table tbody td {
+  padding-block: 12px;
+}
+.agent-directory-table .agent-identity button.content-link {
+  text-align: left;
+  justify-content: flex-start;
+}
+.agent-model-table .inline-action {
+  padding-left: 0;
+}
+.agent-model-warning {
+  margin-bottom: var(--space-3);
 }
 .rh-drawer::backdrop {
   background: var(--overlay);
@@ -904,6 +986,38 @@
   flex-wrap: wrap;
   gap: var(--space-2);
   font-size: var(--control-font);
+  min-width: 0;
+  flex: 1;
+}
+.rh-issue-summary {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rh-issue-diag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--list-support-font);
+  color: var(--text-muted);
+}
+.rh-issue-diag summary {
+  cursor: pointer;
+  white-space: nowrap;
+}
+.rh-issue-more {
+  border-top: 1px dashed var(--border);
+  padding-top: var(--space-2);
+}
+.rh-issue-more > summary {
+  cursor: pointer;
+  font-size: var(--list-support-font);
+  color: var(--text-secondary);
+}
+.rh-issue-more-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
 }
 .rh-issue-id {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -919,6 +1033,10 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  flex-shrink: 0;
+}
+.rh-issue-actions button {
+  white-space: nowrap;
   flex-shrink: 0;
 }
 .rh-issue-copybox {
@@ -998,7 +1116,7 @@
   white-space: nowrap;
 }
 .rh-drawer.rh-issue-drawer {
-  width: min(760px, 100vw);
+  width: min(640px, 100vw);
 }
 .rh-issue-drawer-body > * {
   flex-shrink: 0;

@@ -110,9 +110,9 @@ export function modelSettingsView(state) {
         ? `当前来源：${okProviders[0].label}`
         : 'Codex · ChatGPT 订阅';
   const warningLine = catalog?.warnings?.length
-    ? `<p class="small muted" role="status">部分模型来源暂不可用：${e(catalog.warnings.join('；'))}</p>`
+    ? `<p class="small muted agent-model-warning" role="status">部分模型来源暂不可用：${e(catalog.warnings.join('；'))}</p>`
     : '';
-  return `<header class="modal-head"><h2 id="agent-model-dialog-title">默认模型设置</h2><div class="head-actions">${b(icon('close'), 'agent-model-close', `aria-label="关闭模型设置" ${busy ? 'disabled' : ''}`, 'icon-only')}</div></header><div class="modal-body">
+  return `<header class="modal-head"><h2 id="agent-model-dialog-title">默认模型设置</h2><div class="head-actions">${b(icon('close'), 'agent-model-close', `aria-label="关闭模型设置" title="关闭" ${busy ? 'disabled' : ''}`, 'icon-only dialog-close')}</div></header><div class="modal-body">
     <p class="agent-settings-intro">这里设置新任务的执行与审查默认模型。</p>
     ${error ? `<p class="form-error" role="alert">${e(error)} ${b('放弃草稿并重新读取', 'agent-model-reload', '', 'inline-action')}</p>` : ''}
     ${catalogError ? `<p class="form-error" role="alert">${e(catalogError)}；已保存的配置仍保留。${b('重试获取模型', 'agent-model-catalog', '', 'inline-action')}</p>` : ''}
@@ -475,7 +475,7 @@ export function agentConfigView(
     })
     .join('');
   return `<header class="modal-head"><h2 id="agent-config-title">${agentIdentity(agent)} · 配置</h2>
-    <button type="button" data-config-close>关闭</button></header>
+    <button type="button" class="icon-only dialog-close" data-config-close aria-label="关闭配置抽屉" title="关闭">${icon('close')}</button></header>
     <form class="agent-config-form"><div class="modal-body">
       <section class="agent-config-section"><h3>1. 基础信息</h3>
         <fieldset class="agent-icon-picker"><legend>Agent 图标</legend><div>

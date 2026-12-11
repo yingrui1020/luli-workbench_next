@@ -12,6 +12,9 @@ export function createAgents({ workbench }) {
     hasLocation() {
       return workbench.hasLocation?.() ?? false;
     },
+    hasWarmCache() {
+      return workbench.hasWarmCache?.() ?? false;
+    },
     scroll() {
       return workbench.scroll?.() ?? 0;
     },

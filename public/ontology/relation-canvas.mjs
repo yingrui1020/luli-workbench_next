@@ -41,17 +41,16 @@ export function mountRelationCanvas(container, config, index, typeLabels, notify
   for (const item of items.values()) {
     const seed = item.id === root,
       person = item.kind === 'person',
-      bold = seed || item.kind === 'org' || item.kind === 'role';
-    measure.font = (bold ? '650 ' : '500 ') + (seed ? 17 : person ? 13 : 14) + 'px ' + font;
-    const expandable = index.neighbourhood.get(item.id).lines.size > 1 || seed;
-    item.w = Math.min(
-      seed ? 348 : 294,
-      Math.max(
-        66,
-        Math.ceil(measure.measureText(item.name).width) + (person ? 42 : 37) + (expandable ? 27 : 0)
-      )
-    );
-    item.h = seed ? 46 : person ? 30 : 34;
+      bold = seed || item.kind === 'org';
+    measure.font = (bold ? '600 ' : '500 ') + (seed ? 15 : person ? 13 : 13) + 'px ' + font;
+    const degree = index.neighbourhood.get(item.id)?.lines.size || 0;
+    const expandable = seed ? degree > 0 : degree > 1;
+    const chrome = (person ? 44 : 38) + (expandable ? 26 : 0);
+    const maxW = seed ? 310 : 252;
+    const textW = Math.ceil(measure.measureText(item.name).width);
+    const wrapped = textW + chrome > maxW;
+    item.w = Math.min(maxW, Math.max(72, textW + chrome));
+    item.h = wrapped ? (seed ? 54 : 48) : seed ? 42 : person ? 32 : 34;
   }
   const seedPoint = { x: 0, y: 0 },
     initial = new Map([[root, seedPoint]]);
@@ -60,7 +59,8 @@ export function mountRelationCanvas(container, config, index, typeLabels, notify
     tip = $('tip'),
     viewport = $('viewport'),
     paper = $('paper');
-  let expanded = new Map([[root, null]]),
+  const rootHasRelations = (index.neighbourhood.get(root)?.lines.size || 0) > 0;
+  let expanded = new Map(rootHasRelations ? [[root, null]] : []),
     active = root,
     graph,
     positions = new Map(initial),
@@ -290,7 +290,7 @@ export function mountRelationCanvas(container, config, index, typeLabels, notify
       positions = new Map([...graph.ids].map(key => [key, initial.get(key) || positions.get(key)]));
   }
   function resetModel() {
-    expanded = new Map([[root, null]]);
+    expanded = new Map(rootHasRelations ? [[root, null]] : []);
     active = root;
     positions = new Map(initial);
     movedByBranch.clear();
@@ -521,9 +521,10 @@ export function mountRelationCanvas(container, config, index, typeLabels, notify
     for (const id of visible) {
       const item = items.get(id),
         p = positions.get(id);
-      const open = expanded.has(id),
-        toggle = open || canOpen(id);
-      const style = id === root ? 'seed' : item.kind;
+      const hasRelations = (index.neighbourhood.get(id)?.lines.size || 0) > 0;
+      const open = hasRelations && expanded.has(id),
+        toggle = hasRelations && (open || canOpen(id));
+      const style = id === root ? item.kind + ' seed' : item.kind;
       const roster = config.rosterCards?.get(id);
       const el = create(roster ? 'div' : 'button', 'node ' + style + (toggle ? '' : ' leaf'));
       el.type = 'button';
@@ -543,9 +544,9 @@ export function mountRelationCanvas(container, config, index, typeLabels, notify
       decorateNode(el, id);
       if (id === chosen) el.classList.add('active');
       const mark =
-        id !== root && item.kind === 'person'
+        item.kind === 'person'
           ? create('span', 'avatar', item.name[0])
-          : create('i', id === root ? 'seed-dot' : 'mark ' + item.kind);
+          : create('i', 'mark ' + item.kind);
       mark.setAttribute('aria-hidden', 'true');
       el.append(mark, create('span', 'name', item.name));
       if (toggle) {
@@ -1370,7 +1371,11 @@ export function mountRelationCanvas(container, config, index, typeLabels, notify
       lines: drawnEdges,
       claimIds,
       lineCount: drawnEdges.length,
-      toggle: !!(chosen && (expanded.has(chosen) || canOpen(chosen))),
+      toggle: !!(
+        chosen &&
+        (index.neighbourhood.get(chosen)?.lines.size || 0) > 0 &&
+        (expanded.has(chosen) || canOpen(chosen))
+      ),
       zoom: Math.round(transform.k * 100),
       notice: notice || hint,
     });
@@ -1518,7 +1523,11 @@ export function mountRelationCanvas(container, config, index, typeLabels, notify
   }
   const saved = config.branchState;
   if (saved) {
-    expanded = new Map(saved.expanded.filter(id => items.has(id)).map(id => [id, null]));
+    expanded = new Map(
+      saved.expanded
+        .filter(id => items.has(id) && (index.neighbourhood.get(id)?.lines.size || 0) > 0)
+        .map(id => [id, null])
+    );
     refreshGraph();
     for (const id of expanded.keys())
       if (id !== root) expanded.set(id, graph.discoveredBy.get(id) || root);

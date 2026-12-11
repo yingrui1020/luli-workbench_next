@@ -62,7 +62,7 @@ export function createAgentTaskController({
           ? `[data-action="${active.dataset.action}"]`
           : '';
     const ontologies = getOntologies();
-    dialog.innerHTML = `<header class="modal-head"><h2 id="agent-task-title">${step === 1 ? '发起任务' : agentTaskTypes[type].name}</h2>${b(icon('close'), 'task-close', `aria-label="关闭发起任务" ${busy ? 'disabled' : ''}`, 'icon-only')}</header><form id="agent-task-form"><div class="modal-body">${taskSteps(step)}${
+    dialog.innerHTML = `<header class="modal-head"><h2 id="agent-task-title">${step === 1 ? '发起任务' : agentTaskTypes[type].name}</h2>${b(icon('close'), 'task-close', `aria-label="关闭发起任务" title="关闭" ${busy ? 'disabled' : ''}`, 'icon-only dialog-close')}</header><form id="agent-task-form"><div class="modal-body">${taskSteps(step)}${
       step === 1
         ? `<fieldset class="agent-task-choices"><legend>本次需要 Agent 做什么？</legend>${Object.entries(
             agentTaskTypes
@@ -73,7 +73,7 @@ export function createAgentTaskController({
             )
             .join('')}</fieldset>`
         : `<p class="scope">只整合已经发布的知识及其依据，不直接从未确认资料生成业务结论。</p><div class="fields"><label class="field"><span>目标本体</span><select name="ontologyId" ${busy ? 'disabled' : ''}>${ontologies.map(o => `<option value="${e(o.id)}" ${o.id === draft.ontologyId ? 'selected' : ''}>${e(o.name)}</option>`).join('')}</select></label><label class="field"><span>本次整理要求 *</span><textarea name="instruction" required ${busy ? 'disabled' : ''} placeholder="这次希望综述重点说明什么？">${e(draft.instruction)}</textarea></label></div><section class="agent-task-basis"></section>`
-    }<p class="form-error" role="alert"></p>${step === 2 ? b('重新读取知识', 'task-reload', 'hidden', 'inline-action') : ''}</div><footer class="agent-dialog-footer"><span class="small muted">${step === 1 ? '选择任务后再确认本体、范围与要求' : '在「Agent 管理 → 执行记录」看进度，在本体的「待确认」中审核候选。'}</span>${step === 2 ? b('上一步', 'task-back', busy ? 'disabled' : '') : b('取消', 'task-close')}<button type="submit" class="primary">${busy ? '正在创建…' : step === 1 ? '下一步' : '生成综述候选'}</button></footer></form>`;
+    }<p class="form-error" role="alert"></p>${step === 2 ? b('重新读取知识', 'task-reload', 'hidden', 'inline-action') : ''}</div><footer class="agent-dialog-footer"><span class="small muted">${step === 1 ? '选择任务后再确认本体、范围与要求' : '在「Agent 管理 → 执行记录」查看进度并处理待确认事项。'}</span>${step === 2 ? b('上一步', 'task-back', busy ? 'disabled' : '') : b('取消', 'task-close')}<button type="submit" class="primary">${busy ? '正在创建…' : step === 1 ? '下一步' : '生成综述候选'}</button></footer></form>`;
     updateStatus();
     if (focus) dialog.querySelector(focus)?.focus({ preventScroll: true });
   }

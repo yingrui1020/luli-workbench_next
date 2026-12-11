@@ -1,6 +1,7 @@
 import { createTeamExplorer } from '../people/team-graph.mjs';
 import { graphDutyKnowledge } from '../people/organization-knowledge.mjs';
 import {
+  utilityButton,
   listActions,
   ontologySearch,
   ontologyFilters,
@@ -8,7 +9,15 @@ import {
 } from '../core/list-controls.mjs';
 import { indexExploration } from './exploration-relations.mjs';
 import { mountRelationCanvas } from './relation-canvas.mjs';
-import { escape as e, button as b, field, date, icon, onSearchInput } from '../core/ui.mjs';
+import {
+  escape as e,
+  button as b,
+  field,
+  date,
+  icon,
+  onSearchInput,
+  trapDialogFocus,
+} from '../core/ui.mjs';
 import { typeName, knowledgeRefs, objectsOf, filterObjects } from './ontology-model.mjs';
 import {
   buildKnowledgeGraph,
@@ -113,7 +122,50 @@ export function createExplorationView(ctx) {
     }
     return value;
   }
-  const graph = () => buildExplorationGraph(records(), claims(), current().config);
+  const CORE_NODE_THRESHOLD = 80;
+  const CORE_NODE_LIMIT = 45;
+  function graph() {
+    const value = current(),
+      config = value.config,
+      full = buildExplorationGraph(records(), claims(), config);
+    if (
+      config.mode === 'all' &&
+      value.presentation === 'network' &&
+      full.nodes.length > CORE_NODE_THRESHOLD &&
+      value.showAllNetwork !== true
+    ) {
+      const degree = new Map();
+      for (const edge of full.edges) {
+        degree.set(edge.from, (degree.get(edge.from) || 0) + 1);
+        degree.set(edge.to, (degree.get(edge.to) || 0) + 1);
+      }
+      const keep = new Set(config.selected || []);
+      const ranked = full.nodes
+        .slice()
+        .sort((a, b) => (degree.get(b.id) || 0) - (degree.get(a.id) || 0));
+      for (const node of ranked) {
+        if (keep.size >= CORE_NODE_LIMIT) break;
+        keep.add(node.id);
+      }
+      const coreNodes = full.nodes.filter(n => keep.has(n.id));
+      const coreEdges = full.edges.filter(e => keep.has(e.from) && keep.has(e.to));
+      return {
+        ...full,
+        nodes: coreNodes,
+        edges: coreEdges,
+        relationshipCount: new Set(coreEdges.map(edge => edge.record.id)).size,
+        totalNetworkNodes: full.nodes.length,
+        totalNetworkRelationships: full.relationshipCount,
+        isCoreSubset: true,
+      };
+    }
+    return {
+      ...full,
+      totalNetworkNodes: full.nodes.length,
+      totalNetworkRelationships: full.relationshipCount,
+      isCoreSubset: false,
+    };
+  }
   const persist = () => {
     try {
       sessionStorage.setItem(`luli-canvas:${state.ontology}`, JSON.stringify(current()));
@@ -229,7 +281,8 @@ export function createExplorationView(ctx) {
       back +
       b('新建探索', 'ex-new') +
       b('已保存探索', 'ex-list') +
-      (value.saved ? b('更新当前探索', 'ex-update') : '');
+      (!overviewMode && value.saved ? b('更新当前探索', 'ex-update') : '') +
+      (!overviewMode ? b(value.saved ? '另存为' : '保存探索', 'ex-save') : '');
     const search = `<div class="graph-search-anchor">
    ${ontologySearch({ id: 'graph-search', value: value.query, placeholder: '搜对象名称或别名', label: '在本体中查找对象' })}
    <div id="graph-search-results" class="graph-search-results" role="region" aria-label="对象搜索结果" ${value.searchOpen ? '' : 'hidden'}>${value.searchOpen ? searchResults() : ''}</div>
@@ -240,7 +293,8 @@ export function createExplorationView(ctx) {
       search,
       filters: searchFilters(value),
       actions: listActions({
-        secondary: secondary + b(value.saved ? '另存为' : '保存探索', 'ex-save'),
+        tools: utilityButton('刷新列表', 'agent-refresh'),
+        secondary,
         primary: b('提炼业务知识', 'extract-knowledge', '', 'primary'),
       }),
     });
@@ -248,6 +302,14 @@ export function createExplorationView(ctx) {
 
   function toolbar(value, rules, overviewMode) {
     const config = value.config;
+    const expandButton =
+      !ctx.headerManagesExpand && (!overviewMode || state.expanded === '1')
+        ? b(
+            state.expanded === '1' ? '收起工作区' : '展开工作区',
+            'ow-expand',
+            `id="${state.expanded === '1' ? 'collapse-workspace' : 'expand-workspace'}" aria-expanded="${state.expanded === '1'}"`
+          )
+        : '';
     return `${value.saved ? `<p class="small muted">已打开：${e(value.saved.name)} · 画布调整后请保存</p>` : ''}${value.notice ? `<p class="scope" role="status">${e(value.notice)}</p>` : ''}
  <div class="toolbar compact graph-controls"><div class="graph-controls-left">
   <div class="filter-group">${filterSelect('关系类别', 'exRelation', config.relation, [['all', '全部关系'], ...(state.data?.allOrganizationManaged ? [] : [['assignment', '人员任职']]), ...rules])}</div>
@@ -257,7 +319,7 @@ export function createExplorationView(ctx) {
         `<label class="checkbox"><input id="graph-kind-${e(t.typeKey)}" type="checkbox" data-ex-kind="${e(t.typeKey)}" ${config.kinds.includes(t.typeKey) ? 'checked' : ''}>${e(typeName(t))}</label>`
     )
     .join('')}</div>
- </div><div class="head-actions">${!overviewMode || state.expanded === '1' ? b(state.expanded === '1' ? '收起工作区' : '展开工作区', 'ow-expand', `id="${state.expanded === '1' ? 'collapse-workspace' : 'expand-workspace'}" aria-expanded="${state.expanded === '1'}"`) : ''}${settings(value)}${config.mode === 'local' && config.seeds.length ? b('回到起点', 'ex-home', 'id="exploration-home" title="收起后续分支，回到起点和直接关联"') : ''}${b('适配画布', 'ex-fit')}${b('−', 'ex-zoom-out', 'aria-label="缩小"', 'secondary icon-only')}<output data-graph-zoom aria-label="画布缩放比例"></output>${b('+', 'ex-zoom-in', 'aria-label="放大"', 'secondary icon-only')}</div></div>`;
+ </div><div class="head-actions">${expandButton}${settings(value)}${config.mode === 'local' && config.seeds.length ? b('回到起点', 'ex-home', 'id="exploration-home" title="收起后续分支，回到起点和直接关联"') : ''}${b('适配画布', 'ex-fit')}${b('−', 'ex-zoom-out', 'aria-label="缩小"', 'secondary icon-only')}<output data-graph-zoom aria-label="画布缩放比例"></output>${b('+', 'ex-zoom-in', 'aria-label="放大"', 'secondary icon-only')}</div></div>`;
   }
   function toggleSettings(open, focus = false) {
     settingsOpen = open;
@@ -293,7 +355,7 @@ export function createExplorationView(ctx) {
           ['assignment', 'relation'].includes(c.claimType) &&
           knowledgeRefs(c).some(id => config.selected.includes(id))
       );
-    return `<aside class="exploration-inspector" aria-label="关系详情"><div class="preview-toolbar"><h2>${selected.length > 1 ? `所选对象 · ${selected.length}` : '关系详情'}</h2>${selected.length ? b('取消选择', 'ex-clear-selection', '', 'inline-action') : ''}</div><div class="inspector-content" data-scroll-key="graph:${e(state.ontology)}:${e(config.selected.join(','))}">${selected.length ? `<h3>${selected.map(o => e(o.name)).join('、')}</h3><p class="small muted">${selected.length === 1 ? e(typeName(types().find(t => t.typeKey === selected[0].kind))) : `${selected.length} 个对象`} · ${related.length} 条可用关系知识</p><div class="inspector-actions">${teamExplorer.entry(config)}${b('展开关联', 'ex-expand', '', 'primary')}${b(config.selected.every(id => config.pinned.includes(id)) ? '取消固定' : '固定位置', 'ex-pin')}${b('移出画布', 'ex-remove')}</div>${selected.length === 1 ? `<div class="toolbar compact">${b('对象档案', 'open-record', `data-id="${e(selected[0].id)}"`, 'inline-action content-link')}${b('查看全部知识', 'ow-knowledge', `data-id="${e(selected[0].id)}"`, 'inline-action')}</div>` : ''}${graphDutyKnowledge(claims(), config.selected)}<section class="object-section"><h3>关系依据</h3>${related.map(c => `<div class="business-knowledge-row">${b(e(c.name), 'open-record', `id="graph-knowledge-${e(c.id)}" data-id="${e(c.id)}"`, 'text-title')}<p class="small muted">${e(ctx.scope(c))}</p></div>`).join('') || '<p class="muted">暂无当前可用关系，可查看对象档案中的其他知识。</p>'}</section>` : '<div class="empty"><p>选择一个对象</p><p class="small">在上方查找，或点击画布中的对象，在这里查看关系和依据。</p></div>'}</div></aside>`;
+    return `<aside class="exploration-inspector" aria-label="关系详情"><div class="preview-toolbar"><h2>${selected.length > 1 ? `所选对象 · ${selected.length}` : '关系详情'}</h2>${selected.length ? b('取消选择', 'ex-clear-selection', '', 'inline-action') : ''}</div><div class="inspector-content" data-scroll-key="graph:${e(state.ontology)}:${e(config.selected.join(','))}">${selected.length ? `<h3>${selected.map(o => e(o.name)).join('、')}</h3><p class="small muted">${selected.length === 1 ? e(typeName(types().find(t => t.typeKey === selected[0].kind))) : `${selected.length} 个对象`} · ${related.length} 条可用关系知识</p><div class="inspector-actions">${teamExplorer.entry(config)}${b('展开关联', 'ex-expand', '', 'primary')}${b(config.selected.every(id => config.pinned.includes(id)) ? '取消固定' : '固定位置', 'ex-pin')}${b('移出画布', 'ex-remove')}</div>${selected.length === 1 ? `<div class="toolbar compact">${b('对象档案', 'open-record', `data-id="${e(selected[0].id)}"`, 'inline-action content-link')}${b('查看全部知识', 'ow-knowledge', `data-id="${e(selected[0].id)}"`, 'inline-action content-link')}</div>` : ''}${graphDutyKnowledge(claims(), config.selected)}<section class="object-section"><h3>关系依据</h3>${related.map(c => `<div class="business-knowledge-row">${b(e(c.name), 'open-record', `id="graph-knowledge-${e(c.id)}" data-id="${e(c.id)}"`, 'text-title')}<p class="small muted">${e(ctx.scope(c))}</p></div>`).join('') || '<p class="muted">暂无当前可用关系，可查看对象档案中的其他知识。</p>'}</section>` : '<div class="empty"><p>选择一个对象</p><p class="small">在上方查找，或点击画布中的对象，在这里查看关系和依据。</p></div>'}</div></aside>`;
   }
   function overview(data) {
     const all = objectsOf(records(), types()),
@@ -302,7 +364,7 @@ export function createExplorationView(ctx) {
       .map(t => {
         const rows = all.filter(o => o.kind === t.typeKey);
         return b(
-          `<span>${icon(t.typeKey === 'person' ? 'agent' : t.typeKey === 'orgUnit' ? 'network' : t.typeKey === 'role' ? 'notebook' : 'shapes')}${e(typeName(t))}</span><strong>${rows.length}</strong><small>${rows.filter(o => active.has(o.id)).length} 个有当前可用关系</small>`,
+          `<span>${icon(t.typeKey === 'person' ? 'person' : t.typeKey === 'orgUnit' ? 'network' : t.typeKey === 'role' ? 'notebook' : 'shapes')}${e(typeName(t))}</span><strong>${rows.length}</strong><small>${rows.filter(o => active.has(o.id)).length} 个有当前可用关系</small>`,
           'ex-group',
           `data-kind="${e(t.typeKey)}"`,
           'overview-group'
@@ -328,7 +390,24 @@ export function createExplorationView(ctx) {
             .map(r => [r.key, r.label])
         ).entries(),
       ];
-    return `${searchActions(value, overviewMode)}<section class="network-panel graph-workspace ${overviewMode ? 'is-overview' : ''} ${project ? 'team-graph project-exploration' : ''}">${toolbar(value, rules, overviewMode)}${overviewMode ? overview(data) : `<div class="graph-caption"><span>${config.mode === 'all' ? '完整关系图' : `局部探索 · ${config.seeds.length} 个起点`} · ${data.nodes.length} 个对象 · ${data.relationshipCount} 条可用关系知识 · ${data.edges.length} 段连线${data.hiddenUnconnectedCount ? ` · 隐藏 ${data.hiddenUnconnectedCount} 个未关联对象` : ''}</span>${project ? teamExplorer.html(true) : teamExplorer.missingNotice()}</div><div class="graph-stage-row"><div class="network-stage"><div id="network-canvas" tabindex="0" role="application" aria-label="知识关系画布，方向键平移，加减缩放，Shift 点击或框选多个对象"></div>${!data.nodes.length ? '<div class="canvas-empty">查找一个对象，开始探索它的关联。</div>' : ''}</div>${inspector(config)}</div><footer class="graph-footer"><span>拖动调整位置；Shift 点击或框选多个对象。</span><span>${config.selected.length} 个选中 · ${data.nodes.filter(n => config.pinned.includes(n.id)).length} 个固定</span></footer>`}</section>`;
+    const coreToggle =
+      config.mode === 'all' && data.totalNetworkNodes > CORE_NODE_THRESHOLD
+        ? b(
+            data.isCoreSubset
+              ? `查看全部 ${data.totalNetworkNodes} 个对象`
+              : `切换核心视图（前 ${CORE_NODE_LIMIT} 个枢纽）`,
+            'ex-toggle-core',
+            '',
+            'inline-action'
+          )
+        : '';
+    const captionPrefix =
+      config.mode === 'all'
+        ? data.isCoreSubset
+          ? `核心关系视图 · 已聚焦核心 ${data.nodes.length} / 共 ${data.totalNetworkNodes} 个对象`
+          : `完整关系图 · ${data.nodes.length} 个对象`
+        : `局部探索 · ${config.seeds.length} 个起点 · ${data.nodes.length} 个对象`;
+    return `${searchActions(value, overviewMode)}<section class="network-panel graph-workspace ${overviewMode ? 'is-overview' : ''} ${project ? 'team-graph project-exploration' : ''}">${toolbar(value, rules, overviewMode)}${overviewMode ? overview(data) : `<div class="graph-caption"><span>${captionPrefix} · ${data.relationshipCount} 条可用关系知识 · ${data.edges.length} 段连线${data.hiddenUnconnectedCount ? ` · 隐藏 ${data.hiddenUnconnectedCount} 个未关联对象` : ''}</span>${coreToggle}${project ? teamExplorer.html(true) : teamExplorer.missingNotice()}</div><div class="graph-stage-row"><div class="network-stage"><div id="network-canvas" tabindex="0" role="application" aria-label="知识关系画布，方向键平移，加减缩放，Shift 点击或框选多个对象"></div>${!data.nodes.length ? '<div class="canvas-empty">查找一个对象，开始探索它的关联。</div>' : ''}</div>${inspector(config)}</div><footer class="graph-footer"><span>拖动调整位置；Shift 点击或框选多个对象。</span><span>${config.selected.length} 个选中 · ${data.nodes.filter(n => config.pinned.includes(n.id)).length} 个固定</span></footer>`}</section>`;
   }
   function updateBranch(model, roster = null) {
     const value = current(),
@@ -481,6 +560,7 @@ export function createExplorationView(ctx) {
       dialog.className = 'workspace-dialog';
       dialog.setAttribute('aria-labelledby', 'exploration-title');
       document.body.append(dialog);
+      dialog.addEventListener('keydown', event => trapDialogFocus(dialog, event));
       dialog.addEventListener('cancel', event => {
         event.preventDefault();
         close();
@@ -498,7 +578,7 @@ export function createExplorationView(ctx) {
         }
       });
     }
-    dialog.innerHTML = `<header class="modal-head"><h2 id="exploration-title">${title}</h2>${b('关闭', 'ex-close')}</header><div class="modal-body">${action ? `<form>${body}<p class="form-error" role="alert"></p><div class="form-actions">${b('取消', 'ex-close')}<button type="submit" class="primary">${action === 'expand' ? '展开所选对象' : '保存'}</button></div></form>` : body}</div>`;
+    dialog.innerHTML = `<header class="modal-head"><h2 id="exploration-title">${title}</h2>${b(icon('close'), 'ex-close', 'aria-label="关闭对话框" title="关闭"', 'icon-only dialog-close')}</header><div class="modal-body">${action ? `<form>${body}<p class="form-error" role="alert"></p><div class="form-actions">${b('取消', 'ex-close')}<button type="submit" class="primary">${action === 'expand' ? '展开所选对象' : '保存'}</button></div></form>` : body}</div>`;
     if (!dialog.open) dialog.showModal();
     queueMicrotask(() =>
       (dialog.querySelector('input') || dialog.querySelector('button'))?.focus()
@@ -686,6 +766,12 @@ export function createExplorationView(ctx) {
       update();
       document.getElementById('network-canvas')?.focus({ preventScroll: true });
     }
+    if (action === 'ex-toggle-core') {
+      capture();
+      value.showAllNetwork = !value.showAllNetwork;
+      value.config.viewport = null;
+      update();
+    }
     if (action === 'ex-group') {
       value.group = data.kind;
       value.searchOpen = true;
@@ -839,7 +925,8 @@ export function createExplorationView(ctx) {
       value.presentation = 'network';
       value.searchOpen = false;
       update();
-      network?.ensureVisible(data.id);
+      if (network?.focus) network.focus(data.id);
+      else network?.ensureVisible(data.id);
     }
     if (action === 'ex-clear-selection') {
       config.selected = [];

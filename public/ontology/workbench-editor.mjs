@@ -2,6 +2,7 @@ import { organizationLink } from '../people/organization-knowledge.mjs';
 import {
   escape as e,
   button as b,
+  icon,
   searchInput,
   field,
   select,
@@ -201,11 +202,17 @@ export function createEditor({
     else if (context) sessionStorage.removeItem(draftKey());
     documentEditor?.destroy();
     documentEditor = null;
+    modal.classList.remove('wb-doc-modal');
     modal.close();
     context = null;
     previousFocus?.focus?.();
   }
   function show(title, content, next, { readOnly = false } = {}) {
+    if (state.ontologyMenu) {
+      state.ontologyMenu = false;
+      document.querySelector('.ontology-menu')?.setAttribute('hidden', '');
+      document.querySelector('#ontology-trigger')?.setAttribute('aria-expanded', 'false');
+    }
     if (!modal.open) previousFocus = document.activeElement;
     documentEditor?.destroy();
     documentEditor = null;
@@ -215,7 +222,9 @@ export function createEditor({
       ...next,
       readOnly,
     };
-    modal.innerHTML = `<header class="modal-head"><h2 id="dialog-title">${e(title)}</h2>${b('关闭', 'close', 'aria-label="关闭对话框"')}</header><div class="modal-body">${content}</div>`;
+    const isDocModal = String(content || '').includes('data-document-host');
+    modal.classList.toggle('wb-doc-modal', isDocModal);
+    modal.innerHTML = `<header class="modal-head"><h2 id="dialog-title">${e(title)}</h2>${b(icon('close'), 'close', 'aria-label="关闭对话框" title="关闭"', 'icon-only dialog-close')}</header><div class="modal-body">${content}</div>`;
     modal.setAttribute('aria-labelledby', 'dialog-title');
     if (!modal.open) modal.showModal();
     restore();
@@ -472,16 +481,24 @@ export function createEditor({
       return;
     }
     const initial = structuredClone(item),
+      isNew = !record(item.id),
       type = types().find(type => type.typeKey === item.kind);
     let content, title;
     if (item.kind === 'ontology') {
-      title = '编辑指南';
-      const legacy = item.guideFormat === 'inline-links' ? [] : item.guideRefs || [];
-      content =
-        docField(item.body) +
-        (legacy.length
-          ? `<p class="small muted">旧版的 ${legacy.length} 条引用排在知识选择列表开头，可插入正文。</p>`
-          : '');
+      if (isNew) {
+        title = '新建本体';
+        content =
+          field('本体名称', 'name', item.name || '', { required: true }) +
+          `<div class="field"><span>初始指南正文</span>${docField(item.body)}</div>`;
+      } else {
+        title = '编辑指南';
+        const legacy = item.guideFormat === 'inline-links' ? [] : item.guideRefs || [];
+        content =
+          docField(item.body) +
+          (legacy.length
+            ? `<p class="small muted">旧版的 ${legacy.length} 条引用排在知识选择列表开头，可插入正文。</p>`
+            : '');
+      }
       if (state.data.companyBooks?.length)
         content += select(
           '可引用的公司组织',
@@ -491,7 +508,7 @@ export function createEditor({
           { empty: '暂不关联' }
         );
     } else if (item.kind === 'project') {
-      title = '编辑项目';
+      title = isNew ? '新增项目' : '编辑项目';
       content =
         field('项目名称', 'name', item.name, { required: true }) +
         field('目标与范围', 'body', item.body || '', { textarea: true, long: true }) +
@@ -518,19 +535,19 @@ export function createEditor({
           ['archived', '已归档'],
         ]);
     } else if (item.kind === 'claim') {
-      title = purpose === 'promote' ? '另存为通用知识' : '编辑知识';
+      title = purpose === 'promote' ? '另存为通用知识' : isNew ? '手工新增知识' : '编辑知识';
       content =
         claimFields(item) +
         (purpose === 'promote'
           ? field('长期适用的依据', 'promotionReason', '', { textarea: true, required: true })
           : '');
     } else if (item.kind === 'type') {
-      title = '编辑知识结构';
+      title = isNew ? '新增对象类型' : '编辑知识结构';
       content =
         field('类别名称', 'name', item.name, { required: true }) +
         field('类别标识', 'typeKey', item.typeKey || '', {
           required: true,
-          readOnly: !!record(item.id),
+          readOnly: !isNew,
           help: '用于稳定识别类别，使用英文字母，例如 businessTool。',
         }) +
         field('类别用途', 'body', typeDescription(item), { textarea: true }) +
@@ -557,9 +574,9 @@ export function createEditor({
             .map(type => [type.typeKey, type.name])
         );
     } else {
-      title = `编辑${type?.name || '业务对象'}`;
+      title = `${isNew ? '新增' : '编辑'}${type?.name || '业务对象'}`;
       content =
-        (!record(item.id)
+        (isNew
           ? select(
               '类别',
               'entityKind',
@@ -723,7 +740,7 @@ export function createEditor({
     if (action === 'reload-review') {
       close();
       await load();
-      go('review', data.id);
+      go('agents', '', { agentTab: 'runs' });
       return true;
     }
     if (action === 'amend-proposal') {
@@ -1514,6 +1531,10 @@ export function createEditor({
     remember();
     try {
       const purpose = context.purpose,
+        createdOntologyId =
+          purpose === 'edit' && context.record?.kind === 'ontology' && !record(context.record.id)
+            ? context.record.id
+            : '',
         advanceReview = purpose === 'review' || purpose === 'resolve',
         queueIndex = advanceReview
           ? state.data.proposals
@@ -1522,6 +1543,7 @@ export function createEditor({
           : -1,
         result = await save(new FormData(form));
       close(true);
+      if (createdOntologyId) state.ontology = createdOntologyId;
       await load();
       toast(
         purpose === 'agent-directed'
@@ -1530,7 +1552,9 @@ export function createEditor({
             ? '已清理旧草稿'
             : purpose === 'agent-run'
               ? '任务已启动，后台继续执行'
-              : '已保存'
+              : createdOntologyId
+                ? '本体已创建'
+                : '已保存'
       );
       if (purpose === 'agent-run') go('agents', result.id);
       if (purpose === 'person-link')
@@ -1541,8 +1565,7 @@ export function createEditor({
           page: 0,
         });
       if (advanceReview) {
-        const remaining = state.data.proposals.filter(p => p.state === 'pending');
-        go('review', remaining[Math.min(Math.max(0, queueIndex), remaining.length - 1)]?.id || '');
+        go('agents', '', { agentTab: 'runs' });
       }
     } catch (error) {
       errorNode.textContent = error.message;

@@ -24,12 +24,14 @@ import {
   createViewMemory,
   primaryView,
 } from '../core/workspace-state.mjs';
+import * as workspaceCache from '../core/workspace-cache.mjs';
 import {
   getCachedWorkspace,
   putCachedWorkspace,
   invalidateWorkspaceCache,
 } from '../core/workspace-cache.mjs';
 import { typeName, knowledgeRefs, knowledgeTypeName } from './ontology-model.mjs';
+import * as coreUi from '../core/ui.mjs';
 import {
   escape as e,
   button as b,
@@ -153,7 +155,11 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     dataOntology,
     indexOntology,
     dataKey,
-    pendingRequest;
+    pendingRequest,
+    pendingAutoOpenDecision = false,
+    pendingIssueId = '',
+    hydratedRecordIds = new Set(),
+    loadedObjectClaims = new Set();
   const records = () => state.data?.records || [],
     types = () =>
       (state.data?.types || [])
@@ -194,7 +200,12 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
   const refs = knowledgeRefs;
   const attr = id => `data-id="${e(id)}"`;
   function toast(text) {
+    if (typeof coreUi.showToast === 'function') {
+      coreUi.showToast(text);
+      return;
+    }
     const node = document.querySelector('#toast');
+    if (!node) return;
     node.textContent = text;
     node.classList.add('visible');
     clearTimeout(toastTimer);
@@ -251,11 +262,75 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
   let lastWorkspaceEtag = null;
   function hydrateClaims(data) {
     if (!data?.claimAssessments) return data;
-    const byId = new Map(data.records.map(record => [record.id, record]));
+    const byId = new Map((data.records || []).map(record => [record.id, record]));
     return {
       ...data,
-      claims: data.claims.map(assessment => ({ ...byId.get(assessment.id), ...assessment })),
+      claims: (data.claims || []).map(assessment => {
+        const merged = { ...byId.get(assessment.id), ...assessment };
+        if (merged.claimType === 'relation') {
+          if (!merged.fromId && merged.subjectId) merged.fromId = merged.subjectId;
+          if (!merged.toId && merged.targetId) merged.toId = merged.targetId;
+          if (!merged.relationType && merged.predicate) merged.relationType = merged.predicate;
+        }
+        return merged;
+      }),
     };
+  }
+  async function ensureFullRecord(id) {
+    if (!id || !state.data?.slim || hydratedRecordIds.has(id)) return;
+    const existing = record(id) || claims().find(c => c.id === id);
+    if (existing && existing._fullHydrated) return;
+    try {
+      const detail = await api('/api/record?id=' + encodeURIComponent(id));
+      const full = detail?.record;
+      if (!full || !state.data) return;
+      hydratedRecordIds.add(id);
+      full._fullHydrated = true;
+      const recIdx = (state.data.records || []).findIndex(r => r.id === id);
+      if (recIdx >= 0) state.data.records[recIdx] = { ...state.data.records[recIdx], ...full };
+      else state.data.records = [...(state.data.records || []), full];
+      const claimIdx = (state.data.claims || []).findIndex(c => c.id === id);
+      if (claimIdx >= 0) state.data.claims[claimIdx] = { ...state.data.claims[claimIdx], ...full };
+      if (active) render();
+    } catch {}
+  }
+  async function ensureObjectClaims(objectId) {
+    if (!objectId || !state.data?.slim || loadedObjectClaims.has(objectId)) return;
+    loadedObjectClaims.add(objectId);
+    try {
+      const params = new URLSearchParams({
+        ontology: state.ontology,
+        section: 'knowledge',
+        slim: '1',
+        mode: 'claims',
+        objectId,
+        limit: '200',
+      });
+      const res = await api('/api/workspace?' + params);
+      if (!res || !state.data) return;
+      const hydrated = hydrateClaims(res);
+      const existingIds = new Set((state.data.claims || []).map(c => c.id));
+      const nextClaims = [...(state.data.claims || [])];
+      for (const c of hydrated.claims || []) {
+        if (!existingIds.has(c.id)) {
+          existingIds.add(c.id);
+          nextClaims.push(c);
+        }
+      }
+      state.data.claims = nextClaims;
+      const recIds = new Set((state.data.records || []).map(r => r.id));
+      const nextRecords = [...(state.data.records || [])];
+      for (const r of hydrated.records || []) {
+        if (!recIds.has(r.id)) {
+          recIds.add(r.id);
+          nextRecords.push(r);
+        }
+      }
+      state.data.records = nextRecords;
+      if (active) render();
+    } catch {
+      loadedObjectClaims.delete(objectId);
+    }
   }
   async function fetchWorkspaceWithEtag(path, etag) {
     const headers = etag ? { 'If-None-Match': etag } : {};
@@ -302,20 +377,148 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
               : params.get(key)
         : structuredClone(urlDefaults[key]);
     state.searchOpen = false;
+    state.ontologyMenu = false;
     state.graphKinds = (params.get('kinds') || '').split(',').filter(Boolean);
     state.graphEmphasis = (params.get('emphasis') || '').split(',').filter(Boolean);
     if (!params.has('view')) Object.assign(state, viewMemory.restore(state.ontology, 'guide'));
     normalizeWorkspaceRoute(state, params);
+    pendingAutoOpenDecision = false;
+    pendingIssueId = params.get('issueId') || '';
+
+    // Merge legacy Ontology view=review into Agent Execution History pending-decision view.
+    if (state.view === 'review') {
+      state.view = 'agents';
+      state.agentTab = 'runs';
+      state.agentPage = '';
+      state.id = '';
+      state.batch = '';
+      historyFilter(state.ontology).status = 'decision';
+      pendingAutoOpenDecision = true;
+    }
+
+    // Honor Agent deep-link hash parameters from Home / external links.
+    if (state.view === 'agents' || params.get('module') === 'agents') {
+      state.view = 'agents';
+      const batchId = params.get('batchId');
+      const runId = params.get('runId');
+      const statusParam = params.get('status');
+      const modelsParam = params.get('models') === '1' || params.get('agentModal') === 'models';
+      if (modelsParam) {
+        state.agentPage = 'models';
+      }
+      if (batchId) {
+        state.agentTab = 'runs';
+        state.id = batchId;
+        state.batch = '1';
+      } else if (runId) {
+        state.agentTab = 'runs';
+        state.id = runId;
+        state.batch = '';
+      }
+      if (statusParam) {
+        historyFilter(state.ontology).status = statusParam;
+        if (!params.has('agentTab')) state.agentTab = 'runs';
+        if (statusParam === 'decision' && !state.id) {
+          pendingAutoOpenDecision = true;
+        }
+      }
+    }
+  }
+
+  function isDefaultFieldValue(key, value) {
+    if (value === '' || value === false || value === undefined || value === null) return true;
+    if (Array.isArray(value)) return value.length === 0;
+    const def = urlDefaults[key];
+    if (value === def) return true;
+    if ((value === 0 || value === '0') && (def === 0 || def === '0' || def === '')) return true;
+    return false;
+  }
+
+  function activeUrlFieldsForView(view, subview) {
+    if (view === 'agents') return ['agentTab', 'agentPage', 'id', 'batch'];
+    if (view === 'projects')
+      return ['id', 'filter', 'page', 'source', 'snapshot', 'block', 'section', 'offset'];
+    const base = [
+      'subview',
+      'id',
+      'filter',
+      'page',
+      'source',
+      'snapshot',
+      'block',
+      'section',
+      'offset',
+    ];
+    if (view === 'guide') return base;
+    if (view === 'structure') return [...base, 'ruleFilter'];
+    if (view === 'graph')
+      return [
+        ...base,
+        'expanded',
+        'readingId',
+        'graphProject',
+        'graphIsolated',
+        'graphFocus',
+        'graphDepth',
+        'graphSelected',
+        'teamScope',
+        'teamFocus',
+        'teamEdition',
+        'teamKnowledge',
+        'teamMode',
+        'teamCompare',
+        'teamOpen',
+        'teamRosterOpen',
+      ];
+    // view === 'library'
+    return [
+      ...base,
+      'expanded',
+      'readingId',
+      'previewClosed',
+      'objectTab',
+      'objectHistory',
+      'kind',
+      'claimType',
+      'claimStatus',
+      'objectSort',
+      'knowledgeSort',
+      'evidenceFilter',
+      'topicSection',
+      'topic',
+      'objectFilter',
+      'ruleFilter',
+      'onlyRelated',
+      'selectedIds',
+      ...(subview ? [] : []),
+    ];
   }
 
   function url(replace = false, extra = {}) {
+    const mod = ['projects', 'agents'].includes(state.view) ? state.view : 'ontology';
     const params = new URLSearchParams({
-      module: ['projects', 'agents'].includes(state.view) ? state.view : 'ontology',
+      module: mod,
+      ontology: state.ontology,
+      view: state.view,
     });
-    for (const key of urlFields)
-      if (state[key] !== '' && state[key] !== 0) params.set(key, state[key]);
-    params.set('kinds', state.graphKinds.join(','));
-    params.set('emphasis', state.graphEmphasis.join(','));
+    for (const key of activeUrlFieldsForView(state.view, state.subview)) {
+      const val = state[key];
+      if (isDefaultFieldValue(key, val)) continue;
+      params.set(key, Array.isArray(val) ? val.join(',') : val);
+    }
+    if (state.view === 'agents' && state.agentTab === 'runs') {
+      const st = historyFilter(state.ontology).status;
+      if (st && st !== 'all') params.set('status', st);
+    }
+    if (state.view === 'graph') {
+      const allTypeKeys = types().map(t => t.typeKey);
+      const customKinds =
+        state.graphKinds.length > 0 &&
+        (state.graphKinds.length !== allTypeKeys.length ||
+          state.graphKinds.some(k => !allTypeKeys.includes(k)));
+      if (customKinds) params.set('kinds', state.graphKinds.join(','));
+      if (state.graphEmphasis.length) params.set('emphasis', state.graphEmphasis.join(','));
+    }
     remember();
     history[replace ? 'replaceState' : 'pushState'](
       { ...history.state, ...extra },
@@ -380,10 +583,29 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     if (state.view === 'agents') return 'agents';
     if (state.view === 'review') return 'review';
     if (state.view === 'guide') return 'guide';
+    if (state.view === 'structure') return 'structure';
     return state.view === 'graph' ? 'graph' : 'knowledge';
   }
+  function knowledgeQuerySignature() {
+    if (state.view !== 'library' || state.subview !== 'list' || state.ruleFilter) return '';
+    return [
+      state.page,
+      state.claimType,
+      state.claimStatus,
+      state.filter,
+      state.objectFilter,
+      state.topicSection,
+      state.topic,
+    ].join('|');
+  }
   function pageKey(section = pageSection()) {
-    return [state.ontology, section, section === 'review' ? state.id : ''].join('/');
+    const extra =
+      section === 'review'
+        ? state.id
+        : section === 'knowledge'
+          ? state.subview + ':' + knowledgeQuerySignature()
+          : '';
+    return [state.ontology, section, extra].join('/');
   }
   function onRunHistory() {
     return (
@@ -425,12 +647,21 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     const agentPage = section === 'agents' && !state.source;
     const historyPage = agentPage && onRunHistory();
     const cached = historyPage && reuseHistory && dataKey === key;
-    const useIdbCache = !agentPage && !cached;
-    const cachedEntry = useIdbCache ? await getCachedWorkspace(key) : null;
+    const useIdbCache = !cached;
+    const cacheStorageKey = agentPage ? `agents:${ontology}:workspace` : key;
+    const readCache =
+      typeof workspaceCache.readSwrCache === 'function'
+        ? k => workspaceCache.readSwrCache(k, { persist: true })
+        : k => getCachedWorkspace(k);
+    const writeCache = (k, entry) =>
+      typeof workspaceCache.writeSwrCache === 'function'
+        ? workspaceCache.writeSwrCache(k, entry, { persist: true })
+        : putCachedWorkspace(k, entry);
+    const cachedEntry = useIdbCache ? await readCache(cacheStorageKey) : null;
     if (version !== serial) return;
     let paintedFromCache = false;
     if (cachedEntry?.data && !quiet && !state.source && active) {
-      const preview = hydrateClaims(structuredClone(cachedEntry.data));
+      const preview = hydrateClaims(cachedEntry.data);
       preview.knowledgeTypes ||= KNOWLEDGE_TYPES;
       state.data = preview;
       dataOntology = ontology;
@@ -443,26 +674,52 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
         paintedFromCache = true;
       }
     }
-    const workspacePath = agentPage
-      ? '/api/agent/workspace' + query + '&deferPending=1'
-      : '/api/workspace' +
-        query +
-        '&section=' +
-        encodeURIComponent(section) +
-        '&id=' +
-        encodeURIComponent(state.id);
-    const requestEtag = useIdbCache
-      ? cachedEntry?.etag || (dataKey === key ? lastWorkspaceEtag : null)
-      : null;
+    let workspacePath;
+    if (agentPage) {
+      workspacePath = '/api/agent/workspace' + query + '&deferPending=1';
+    } else {
+      const wsParams = new URLSearchParams({
+        ontology,
+        section,
+        id: state.id || '',
+      });
+      if (section === 'graph') {
+        wsParams.set('slim', '1');
+      } else if (section === 'knowledge' && !fullWorkspace && !state.ruleFilter) {
+        wsParams.set('slim', '1');
+        if (state.subview === 'list') {
+          wsParams.set('mode', 'claims');
+          wsParams.set('limit', '20');
+          wsParams.set('offset', String(Math.max(0, (state.page || 0) * 20)));
+          if (state.claimType && state.claimType !== 'all')
+            wsParams.set('claimType', state.claimType);
+          if (state.claimStatus && state.claimStatus !== 'all')
+            wsParams.set('claimStatus', state.claimStatus);
+          if (state.filter) wsParams.set('q', state.filter);
+          if (state.objectFilter) wsParams.set('objectId', state.objectFilter);
+          if (state.topicSection) wsParams.set('topicSection', state.topicSection);
+          if (state.topic) wsParams.set('topic', state.topic);
+        } else {
+          wsParams.set('mode', 'both');
+          wsParams.set('limit', '200');
+          if (state.id) wsParams.set('objectId', state.id);
+        }
+      }
+      workspacePath = '/api/workspace?' + wsParams;
+    }
+    const requestEtag =
+      useIdbCache && !agentPage
+        ? cachedEntry?.etag || (dataKey === key ? lastWorkspaceEtag : null)
+        : null;
     const workspaceRequest = cached
       ? { notModified: false, data: state.data, etag: lastWorkspaceEtag }
-      : useIdbCache
+      : useIdbCache && !agentPage
         ? fetchWorkspaceWithEtag(workspacePath, requestEtag)
         : api(workspacePath).then(data => ({ notModified: false, data, etag: null }));
     const requests = [
       Promise.resolve(workspaceRequest).then(async result => {
         if (result.notModified) {
-          let base = cachedEntry?.data ? structuredClone(cachedEntry.data) : state.data;
+          let base = cachedEntry?.data || state.data;
           if (base && !base.session && !state.session) {
             const sessionInfo = await api('/api/session');
             base.session = sessionInfo.session;
@@ -474,12 +731,12 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
           return { notModified: true, data: base, etag: result.etag };
         }
         let data = result.data;
-        if (useIdbCache && data?.revision) {
-          putCachedWorkspace(key, { etag: result.etag, revision: data.revision, data });
-        }
         if ((agentPage || fullWorkspace) && data.agents == null) {
           const directory = await readAgentDirectory(api);
           if (directory) data = { ...data, ...directory };
+        }
+        if (useIdbCache && (data?.revision || agentPage)) {
+          writeCache(cacheStorageKey, { etag: result.etag, revision: data.revision, data });
         }
         return { notModified: false, data, etag: result.etag };
       }),
@@ -534,6 +791,8 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
       data = state.data;
     }
     state.data = data;
+    hydratedRecordIds = new Set();
+    loadedObjectClaims = new Set(state.id ? [state.id] : []);
     dataOntology = ontology;
     dataKey = key;
     if (!historyPage) indexOntology = null;
@@ -600,6 +859,24 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
       !(workspaceResult.notModified && paintedFromCache && !state.source && !network)
     )
       render();
+    if (active && historyPage && !state.id) {
+      if (pendingIssueId) {
+        const targetIssueId = pendingIssueId;
+        pendingIssueId = '';
+        pendingAutoOpenDecision = false;
+        runHistory.openIssue(targetIssueId);
+      } else if (pendingAutoOpenDecision) {
+        pendingAutoOpenDecision = false;
+        runHistory.openFirstDecision();
+      }
+    }
+    if (active && state.data?.slim && state.view === 'library') {
+      if (state.subview === 'list' && state.id && state.previewClosed !== '1') {
+        ensureFullRecord(state.id);
+      } else if (state.subview === 'explore' && state.id) {
+        ensureObjectClaims(state.id);
+      }
+    }
     if (active && data.revision && data.pendingCount === undefined) {
       const stamp = ontology + '/' + data.revision;
       if (pendingRequest?.stamp !== stamp)
@@ -644,6 +921,15 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     return load({ reuseHistory: true });
   }
   function go(view, id, patch = {}) {
+    if (view === 'review') {
+      historyFilter(state.ontology).status = 'decision';
+      pendingAutoOpenDecision = true;
+      return go('agents', '', { agentTab: 'runs', ...patch });
+    }
+    runHistory.close();
+    agentConfig.close({ returnBack: false });
+    agentTasks.close();
+    agentModels.close({ restore: false });
     serial++;
     workspace.capture();
     remember();
@@ -808,6 +1094,8 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     remember,
     returnContext,
     openRecord,
+    ensureFullRecord,
+    ensureObjectClaims,
     mountNetwork: (...args) => networkModule.mountNetwork(...args),
     filterSelect,
     empty,
@@ -948,7 +1236,7 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
       .map(id => b(e(name(id)), 'open-record', attr(id), 'inline-action content-link'))
       .join(
         ''
-      )}</div><dl class="time-facts"><dt>适用时间</dt><dd>${e(claim.applicability?.label || claim.timeText || '未注明')}${claim.timeZone ? ` · ${e(claim.timeZone)}` : ''}</dd><dt>本体更新</dt><dd>${date(claim.updatedAt)}</dd></dl>${claim.supersedes?.length ? `<p>替代：${claim.supersedes.map(id => b(e(name(id)), 'open-record', attr(id), 'inline-action content-link')).join('')}</p>` : ''}${claim.promotionOf ? `<p>沉淀自 ${b(e(name(claim.promotionOf)), 'open-record', attr(claim.promotionOf), 'inline-action')}</p>` : ''}${claim.organizationHistory ? '' : `<div class="toolbar section">${claim.state === 'adopted' ? b('报告分歧', 'report-conflict', attr(claim.id)) : ''}${claim.projectId && claim.state === 'adopted' ? b('另存为通用知识', 'promote', attr(claim.id)) : ''}${claim.state === 'contested' ? b('查看待确认', 'view', 'data-view="review"', 'primary') : b('撤回知识', 'withdraw', attr(claim.id), 'inline-action')}</div>`}${evidence(claim.evidence, 'claim', !claim.organizationRefs?.length && (claim.evidence?.length || 0) <= 3)}${b('查看引用核对记录', 'checks', attr(claim.id), 'inline-action')}${footer(claim)}`;
+      )}</div><dl class="time-facts"><dt>适用时间</dt><dd>${e(claim.applicability?.label || claim.timeText || '未注明')}${claim.timeZone ? ` · ${e(claim.timeZone)}` : ''}</dd><dt>本体更新</dt><dd>${date(claim.updatedAt)}</dd></dl>${claim.supersedes?.length ? `<p>替代：${claim.supersedes.map(id => b(e(name(id)), 'open-record', attr(id), 'inline-action content-link')).join('')}</p>` : ''}${claim.promotionOf ? `<p>沉淀自 ${b(e(name(claim.promotionOf)), 'open-record', attr(claim.promotionOf), 'inline-action')}</p>` : ''}${claim.organizationHistory ? '' : `<div class="toolbar section">${claim.state === 'adopted' ? b('报告分歧', 'report-conflict', attr(claim.id)) : ''}${claim.projectId && claim.state === 'adopted' ? b('另存为通用知识', 'promote', attr(claim.id)) : ''}${claim.state === 'contested' ? b('查看待确认', 'agent-review', '', 'primary') : b('撤回知识', 'withdraw', attr(claim.id), 'inline-action danger')}</div>`}${evidence(claim.evidence, 'claim', !claim.organizationRefs?.length && (claim.evidence?.length || 0) <= 3)}${b('查看引用核对记录', 'checks', attr(claim.id), 'inline-action')}${footer(claim)}`;
   }
   function entityDetail(item) {
     const type = types().find(type => type.typeKey === item.kind),
@@ -1249,9 +1537,49 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     });
   }
   function openRecord(id) {
-    if (workspace.openRecord(id)) return;
+    if (workspace.openRecord(id)) {
+      if (state.data?.slim) {
+        if (state.readingId === id || (state.view === 'library' && state.subview === 'list'))
+          ensureFullRecord(id);
+        else if (state.view === 'library' && state.subview === 'explore') ensureObjectClaims(id);
+      }
+      return;
+    }
     const item = record(id);
     if (!item) {
+      if (pageSection() === 'structure' || state.data?.slim || state.data?.graphSlim) {
+        const from = { hash: location.hash, scrollY: window.scrollY, historyState: history.state };
+        api('/api/record?id=' + encodeURIComponent(id))
+          .then(detail => {
+            const fetched = detail?.record;
+            if (!fetched) {
+              error('该对象或知识不存在，或不在当前本体');
+              return;
+            }
+            const view =
+              fetched.kind === 'ontology'
+                ? 'guide'
+                : fetched.kind === 'type'
+                  ? 'structure'
+                  : fetched.kind === 'project'
+                    ? 'projects'
+                    : 'library';
+            go(view, id, {
+              subview:
+                fetched.kind === 'claim'
+                  ? 'list'
+                  : fetched.kind === 'type'
+                    ? 'objects'
+                    : fetched.kind === 'ontology'
+                      ? 'guide'
+                      : 'explore',
+            });
+            history.replaceState({ ...history.state, returnTo: from }, '', location.hash);
+            window.scrollTo(0, 0);
+          })
+          .catch(() => error('该对象或知识不存在，或不在当前本体'));
+        return;
+      }
       error('该对象或知识不存在，或不在当前本体');
       return;
     }
@@ -1333,6 +1661,9 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
       target?.focus({ preventScroll: true });
       return;
     }
+    if (action === 'edit' && state.data?.slim && data.id) {
+      await ensureFullRecord(data.id);
+    }
     if (await workspace.handle(action, data, node)) return;
     if (await editor.handle(action, data)) return;
     if (action === 'review-candidate' || action === 'review-home') {
@@ -1357,7 +1688,11 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
       if (state.view === 'library') state.id = '';
       state.page = Math.max(0, state.page + Number(data.step));
       url();
-      render();
+      if (state.data?.slim && state.view === 'library' && state.subview === 'list') {
+        await load();
+      } else {
+        render();
+      }
       return;
     }
     if (action === 'ontology-menu') {
@@ -1489,7 +1824,9 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
       return;
     }
     if (action === 'agent-review' || action === 'agent-proposal') {
-      go('review', data.id || '');
+      historyFilter(state.ontology).status = 'decision';
+      pendingAutoOpenDecision = true;
+      go('agents', '', { agentTab: 'runs' });
       return;
     }
     if (action === 'agent-stop' || action === 'agent-continue') {
@@ -1578,12 +1915,21 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
       document.querySelector('#search-results')?.setAttribute('hidden', '');
     }
   });
+  let slimSearchTimer;
   onSearchInput(app, '#list-filter', input => {
     if (!isActive() || state.filter === input.value) return;
     state.filter = input.value;
     state.page = 0;
     if (state.view === 'library') state.id = '';
     url(true);
+    if (state.data?.slim && state.view === 'library' && state.subview === 'list') {
+      clearTimeout(slimSearchTimer);
+      slimSearchTimer = setTimeout(() => {
+        if (isActive() && state.view === 'library' && state.subview === 'list')
+          load().catch(err => error(err.message));
+      }, 220);
+      return;
+    }
     render({ filterResultsOnly: true });
   });
   document.addEventListener('change', event => {
@@ -1596,6 +1942,10 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     state.page = 0;
     state.id = '';
     url();
+    if (state.data?.slim && state.view === 'library' && state.subview === 'list') {
+      load().catch(err => error(err.message));
+      return;
+    }
     render();
     if (menuId) {
       const menu = document.getElementById(menuId);
@@ -1619,7 +1969,8 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     }
   });
   document.addEventListener('change', event => {
-    if (!isActive() || event.target.id !== 'agent-run-ontology') return;
+    if (!isActive() || !['agent-run-ontology', 'agent-policy-ontology'].includes(event.target.id))
+      return;
     state.ontology = event.target.value;
     state.id = '';
     state.agentDetail = null;
@@ -1718,12 +2069,15 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     async activate() {
       active = true;
       document.addEventListener('visibilitychange', onVisibilityChange);
+      runHistory.close();
       agentConfig.close({ returnBack: false });
       agentTasks.close();
-      agentModels.close();
+      agentModels.close({ restore: false });
       if (modal.open) editor.close();
       workspace.graph?.suspend();
+      const rawHashView = new URLSearchParams(location.hash.slice(1)).get('view');
       readUrl();
+      if (rawHashView === 'review') url(true);
       if (
         onRunHistory() &&
         state.id &&
@@ -1781,17 +2135,39 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
       }
     },
     href(view) {
+      if (view === 'review') {
+        return (
+          '#' +
+          new URLSearchParams({
+            module: 'agents',
+            ontology: state.ontology,
+            view: 'agents',
+            agentTab: 'runs',
+            status: 'decision',
+          })
+        );
+      }
       const saved = viewMemory.restore(state.ontology, view);
       if (view === 'agents') saved.agentPage = '';
+      const targetView = saved.view || view;
       const params = new URLSearchParams({
-        module: ['projects', 'agents'].includes(view) ? view : 'ontology',
+        module: ['projects', 'agents'].includes(targetView) ? targetView : 'ontology',
         ontology: state.ontology,
-        view: saved.view || view,
+        view: targetView,
       });
-      for (const key of urlFields)
-        if (key !== 'ontology' && saved[key] !== undefined && saved[key] !== '')
-          params.set(key, Array.isArray(saved[key]) ? saved[key].join(',') : saved[key]);
+      for (const key of activeUrlFieldsForView(targetView, saved.subview)) {
+        const val = saved[key];
+        if (isDefaultFieldValue(key, val)) continue;
+        params.set(key, Array.isArray(val) ? val.join(',') : val);
+      }
       return '#' + params;
+    },
+    hasWarmCache() {
+      const section = pageSection();
+      if (dataKey === pageKey(section) && state.data) return true;
+      const cacheKey =
+        section === 'agents' ? `agents:${state.ontology}:workspace` : pageKey(section);
+      return Boolean(workspaceCache.hasWarmCache?.(cacheKey));
     },
     scroll() {
       return viewMemory.restore(state.ontology, state.view, state.subview).scroll || 0;

@@ -1,3 +1,4 @@
+import * as coreUi from '../core/ui.mjs';
 import {
   escape as e,
   button as b,
@@ -27,14 +28,98 @@ import {
   renderDecisionEvidenceList,
 } from './review-readability.mjs';
 
-import {
-  agentDirectory,
-  agentIdentity,
-  activeRunStatus,
-  runStatus,
-} from '../materials/material-sync-ui.mjs';
+import { agentDirectory, agentIdentity, activeRunStatus } from '../materials/material-sync-ui.mjs';
 import { utilityButton, listActions } from '../core/list-controls.mjs';
 import { routeHash } from '../core/workbench-route.mjs';
+
+const FALLBACK_STATUS_MAP = {
+  pending: ['待触发', 'neutral', 'badge'],
+  待触发: ['待触发', 'neutral', 'badge'],
+  queued: ['排队中', 'info', 'badge is-info'],
+  waiting: ['排队中', 'info', 'badge is-info'],
+  排队中: ['排队中', 'info', 'badge is-info'],
+  等待跟进: ['排队中', 'info', 'badge is-info'],
+  reading: ['进行中', 'info', 'badge is-info'],
+  running: ['进行中', 'info', 'badge is-info'],
+  triggered: ['进行中', 'info', 'badge is-info'],
+  进行中: ['进行中', 'info', 'badge is-info'],
+  执行中: ['进行中', 'info', 'badge is-info'],
+  读取资料: ['进行中', 'info', 'badge is-info'],
+  采集中: ['进行中', 'info', 'badge is-info'],
+  正在核对: ['进行中', 'info', 'badge is-info'],
+  正在核对原文: ['进行中', 'info', 'badge is-info'],
+  reviewing: ['审查中', 'warning', 'badge is-warning'],
+  blocked: ['审查中', 'warning', 'badge is-warning'],
+  审查中: ['审查中', 'warning', 'badge is-warning'],
+  独立审查中: ['审查中', 'warning', 'badge is-warning'],
+  待核对: ['审查中', 'warning', 'badge is-warning'],
+  待确认: ['审查中', 'warning', 'badge is-warning'],
+  completed: ['已完成', 'success', 'badge is-success'],
+  passed: ['已完成', 'success', 'badge is-success'],
+  已完成: ['已完成', 'success', 'badge is-success'],
+  已发布: ['已完成', 'success', 'badge is-success'],
+  已处理: ['已完成', 'success', 'badge is-success'],
+  已核验: ['已完成', 'success', 'badge is-success'],
+  partial: ['部分完成', 'warning', 'badge is-warning'],
+  部分完成: ['部分完成', 'warning', 'badge is-warning'],
+  三轮审查结束: ['部分完成', 'warning', 'badge is-warning'],
+  已暂停: ['部分完成', 'warning', 'badge is-warning'],
+  cancelled: ['已取消', 'neutral', 'badge'],
+  canceled: ['已取消', 'neutral', 'badge'],
+  已取消: ['已取消', 'neutral', 'badge'],
+  stopped: ['已停止', 'error', 'badge is-error'],
+  interrupted: ['已停止', 'error', 'badge is-error'],
+  已停止: ['已停止', 'error', 'badge is-error'],
+  已中断: ['已停止', 'error', 'badge is-error'],
+  执行中断: ['已停止', 'error', 'badge is-error'],
+  连接中断: ['已停止', 'error', 'badge is-error'],
+  已停止跟进: ['已停止', 'error', 'badge is-error'],
+  failed: ['失败', 'error', 'badge is-error'],
+  error: ['失败', 'error', 'badge is-error'],
+  失败: ['失败', 'error', 'badge is-error'],
+  执行失败: ['失败', 'error', 'badge is-error'],
+  获取失败: ['失败', 'error', 'badge is-error'],
+};
+
+function normalizeAgentStatus(raw) {
+  if (typeof coreUi.normalizeStatus === 'function') {
+    return coreUi.normalizeStatus(raw);
+  }
+  const key = String(raw || '').trim();
+  const hit = FALLBACK_STATUS_MAP[key];
+  if (hit) return { key, label: hit[0], tone: hit[1], badgeClass: hit[2] };
+  return { key, label: key || '待触发', tone: 'neutral', badgeClass: 'badge' };
+}
+
+export function canonicalStatusBadge(status, labelOverride = '') {
+  const norm = normalizeAgentStatus(status);
+  const text = labelOverride || norm.label;
+  return `<span class="${e(norm.badgeClass)}">${e(text)}</span>`;
+}
+
+function isInternalReasoningText(text) {
+  const value = String(text || '').trim();
+  if (!value) return false;
+  const cjkCount = (value.match(/[\u4e00-\u9fff]/g) || []).length;
+  const latinWords = (value.match(/[A-Za-z]{2,}/g) || []).length;
+  if (
+    cjkCount === 0 &&
+    latinWords >= 6 &&
+    /\b(let me|i will|i'll|i need to|checking|the change set|before touching|first,|next,)\b/i.test(
+      value
+    )
+  )
+    return true;
+  return cjkCount < 4 && latinWords >= 14;
+}
+
+const drawerCloseButton = (label = '关闭抽屉') =>
+  b(
+    icon('close'),
+    'history-close',
+    `aria-label="${e(label)}" title="关闭"`,
+    'icon-only dialog-close'
+  );
 
 const newOperationId = () => {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -343,37 +428,38 @@ function list(state, tools, extra) {
       <td class="rh-source-col">${e(row.triggerLabel || (row.replay ? '隔离回放' : '单次运行'))}</td>
       <td class="rh-agents-col">${renderRunAgentCell(state, participants, live, Boolean(row.batch))}</td>
       <td class="rh-number">${e(row.concurrency ?? (row.batch ? '—' : 1))}</td>
-      <td>${runStatus(row.status, progress)}</td><td>${formatStampCell(row.createdAt)}</td>
+      <td>${canonicalStatusBadge(row.status, progress)}</td><td>${formatStampCell(row.createdAt)}</td>
       <td class="rh-number"${durationTitle}>${compactDuration(rawDuration)}</td><td class="rh-number"${tokenTitle}>${compactWan(rawTokens)}</td>
       <td class="rh-actions"><div class="rh-actions-group">${
-        row.firstDecisionId
-          ? b(
-              '去确认',
-              'history-issue',
-              dat('id', row.firstDecisionId) + ' data-type="decision"',
-              'inline-action is-warning'
-            )
-          : ''
-      }${
-        row.firstPublishId
-          ? b(
-              '去发布',
-              'history-issue',
-              dat('id', row.firstPublishId) + ' data-type="publish"',
-              'inline-action is-success'
-            )
-          : ''
-      }${
-        row.firstSystemId
-          ? b(
-              '异常详情',
-              'history-issue',
-              dat('id', row.firstSystemId) + ' data-type="system"',
-              'inline-action danger'
-            )
-          : ''
-      }${b('详情', action, attrs, 'inline-action')}${
-        row.batch && live ? b('停止', 'history-stop-batch', attrs, 'inline-action danger') : ''
+        [
+          row.firstDecisionId
+            ? b(
+                '去确认',
+                'history-issue',
+                dat('id', row.firstDecisionId) + ' data-type="decision"',
+                'inline-action is-warning'
+              )
+            : '',
+          row.firstPublishId
+            ? b(
+                '去发布',
+                'history-issue',
+                dat('id', row.firstPublishId) + ' data-type="publish"',
+                'inline-action is-success'
+              )
+            : '',
+          row.firstSystemId
+            ? b(
+                '异常详情',
+                'history-issue',
+                dat('id', row.firstSystemId) + ' data-type="system"',
+                'inline-action danger'
+              )
+            : '',
+          row.batch && live ? b('停止', 'history-stop-batch', attrs, 'inline-action danger') : '',
+        ]
+          .filter(Boolean)
+          .join('') || '<span class="small muted">—</span>'
       }</div></td></tr>`;
     })
     .join('');
@@ -443,7 +529,7 @@ function list(state, tools, extra) {
       body ||
         '<tr><td colspan="9" class="empty">' +
           (query || f.source !== 'all' || f.status !== 'all'
-            ? '没有匹配的执行记录'
+            ? `<p>没有匹配的执行记录</p>${b('清除筛选', 'history-clear-filter', '', 'inline-action')}`
             : '还没有执行记录') +
           '</td></tr>'
     )}
@@ -463,45 +549,51 @@ function formatSystemIssueForAi(issue) {
   return lines.join('\n');
 }
 
+function renderIssueLine(issue) {
+  const isSys = issue.type === 'system';
+  const isPub = issue.type === 'publish';
+  const label = isSys ? '系统异常' : isPub ? '待发布 · 审查已通过' : '需业务确认';
+  const rawText = isSys
+    ? issue.summary || issue.title
+    : isPub
+      ? `${issue.title || '待发布候选'}（已通过审查 ${issue.recordIds?.length || 0} 项，等待确认发布）`
+      : issue.description;
+  const cleaned = humanizeDecisionText(rawText || '');
+  const text = cleaned.text || rawText || '';
+  const diag =
+    isSys && issue.runId
+      ? `<details class="rh-issue-diag"><summary>诊断 ID</summary><code class="rh-issue-id" title="完整任务 ID：${e(issue.runId)}">${e(issue.runId)}</code></details>`
+      : '';
+  const btn = isSys
+    ? `<div class="rh-issue-actions">${b(
+        '复制 ID 给 AI',
+        'history-issue-copy',
+        dat('id', issue.id),
+        'secondary'
+      )}${b(
+        '详情',
+        'history-issue',
+        dat('id', issue.id) + ' data-type="system"',
+        'inline-action'
+      )}</div>`
+    : isPub
+      ? `<div class="rh-issue-actions">${b('去发布', 'history-issue', dat('id', issue.id) + ' data-type="publish"', 'primary')}</div>`
+      : `<div class="rh-issue-actions">${b('去确认', 'history-issue', dat('id', issue.id) + ' data-type="decision"', 'primary')}</div>`;
+  const tone = isSys ? 'is-error' : isPub ? 'is-success' : 'is-warning';
+  return `<div class="rh-issue-line ${tone}"><div class="rh-issue-text"><span class="badge ${tone}">${label}</span><span class="rh-issue-summary">${e(text)}</span>${diag}</div>${btn}</div>`;
+}
+
 function issueStrip(issues = []) {
   if (!issues?.length) return '';
-  return `<div class="rh-issue-strip">${issues
-    .map(issue => {
-      const isSys = issue.type === 'system';
-      const isPub = issue.type === 'publish';
-      const label = isSys
-        ? '系统异常 · 交给 AI 排查'
-        : isPub
-          ? '待发布 · 审查已通过'
-          : '需业务确认';
-      const text = isSys
-        ? issue.summary || issue.title
-        : isPub
-          ? `${issue.title || '待发布候选'}（已通过审查 ${issue.recordIds?.length || 0} 项，等待确认发布）`
-          : issue.description;
-      const idChip =
-        isSys && issue.runId
-          ? `<code class="rh-issue-id" title="完整任务 ID：${e(issue.runId)}">ID ${e(issue.runId)}</code>`
-          : '';
-      const btn = isSys
-        ? `<div class="rh-issue-actions">${b(
-            '复制 ID 给 AI',
-            'history-issue-copy',
-            dat('id', issue.id),
-            'secondary'
-          )}${b(
-            '详情',
-            'history-issue',
-            dat('id', issue.id) + ' data-type="system"',
-            'inline-action'
-          )}</div>`
-        : isPub
-          ? b('去发布', 'history-issue', dat('id', issue.id) + ' data-type="publish"', 'primary')
-          : b('去确认', 'history-issue', dat('id', issue.id) + ' data-type="decision"', 'primary');
-      const tone = isSys ? 'is-error' : isPub ? 'is-success' : 'is-warning';
-      return `<div class="rh-issue-line ${tone}"><div class="rh-issue-text"><span class="badge ${tone}">${label}</span><span>${e(text)}</span>${idChip}</div>${btn}</div>`;
-    })
-    .join('')}</div>`;
+  const nonSys = issues.filter(i => i.type !== 'system');
+  const sys = issues.filter(i => i.type === 'system');
+  const visibleSys = sys.slice(0, 2);
+  const foldedSys = sys.slice(2);
+  return `<div class="rh-issue-strip">${nonSys.map(renderIssueLine).join('')}${visibleSys.map(renderIssueLine).join('')}${
+    foldedSys.length
+      ? `<details class="rh-issue-more"><summary>展开其余 ${foldedSys.length} 条系统异常（共 ${sys.length} 条）</summary><div class="rh-issue-more-list">${foldedSys.map(renderIssueLine).join('')}</div></details>`
+      : ''
+  }</div>`;
 }
 
 function unarchivedNotesView(notes = []) {
@@ -570,7 +662,7 @@ function taskActions(raw, ontology) {
   const hasIssues = Boolean(raw.issues?.length);
   const questions =
     raw.hasOpenQuestions && !hasIssues
-      ? `<a class="content-link" href="${e(routeHash({ module: 'ontology', view: 'review', ontology }))}">去待确认填写答复</a>`
+      ? `<a class="content-link" href="${e(routeHash({ module: 'agents', view: 'agents', agentTab: 'runs', ontology, status: 'decision' }))}">查看待确认事项</a>`
       : '';
   if (raw.reviewProgress?.checkpoint || raw.reviewCheckpoint)
     return questions + b('指定修订条目', 'agent-directed', id);
@@ -660,18 +752,38 @@ function detail(state, raw) {
       ?.name ||
     state.ontology ||
     '当前本体';
+  const participantsHtml = [
+    agentIdentity(
+      resolveAgentIdentity(
+        state,
+        { id: 'ontology-manager', name: r.agent || '本体管理 Agent' },
+        isRunningTask(raw.status)
+      )
+    ),
+    ...(r.reviewer
+      ? [
+          agentIdentity(
+            resolveAgentIdentity(
+              state,
+              {
+                id: 'independent-reviewer',
+                name: typeof r.reviewer === 'string' ? r.reviewer : '独立审查员',
+              },
+              isRunningTask(raw.status)
+            )
+          ),
+        ]
+      : []),
+  ].join('');
   const overview = [
-    ['目标本体', ontologyName],
-    [
-      '参与 Agent',
-      [r.agent || '本体管理 Agent', r.reviewer ? '独立审查员' : ''].filter(Boolean).join('、'),
-    ],
-    ['轮次与调用', `${r.roundCount} 轮 · ${r.calls.length} 次调用`],
-    ['发起时间', stamp(r.createdAt)],
-    ['模型用时', gauge(r.calls, 'duration', duration)],
+    ['目标本体', e(ontologyName)],
+    ['参与 Agent', `<div class="rh-agents-inline">${participantsHtml}</div>`],
+    ['轮次与调用', e(`${r.roundCount} 轮 · ${r.calls.length} 次调用`)],
+    ['发起时间', e(stamp(r.createdAt))],
+    ['模型用时', e(gauge(r.calls, 'duration', duration))],
     [
       '总 Token（万）',
-      `${r.partial && r.totals.tokens != null ? '已记录 ' : ''}${wan(r.totals.tokens)}`,
+      e(`${r.partial && r.totals.tokens != null ? '已记录 ' : ''}${wan(r.totals.tokens)}`),
     ],
   ];
   const unarchived = (
@@ -682,8 +794,8 @@ function detail(state, raw) {
   const actions = taskActions(raw, state.ontology);
   return `<div class="workspace-body rh-batch-detail">${detailToolbar(parentLink)}
     <section class="rh-paper rh-batch-panel" aria-label="任务概览"><div class="rh-heading rh-panel-head">
-      <h2>${e(view.title)}</h2><div class="head-actions">${runStatus(raw.status || r.status, r.replay ? '隔离回放 · 只读' : r.status)}${actions}</div></div>
-      <dl class="rh-meta-strip">${overview.map(([label, value]) => `<div>${field(label, e(value ?? '未记录'))}</div>`).join('')}</dl>
+      <h2>${e(view.title)}</h2><div class="head-actions">${canonicalStatusBadge(raw.status || r.status, r.replay ? '隔离回放 · 只读' : '')}${actions}</div></div>
+      <dl class="rh-meta-strip">${overview.map(([label, value]) => `<div>${field(label, value ?? '未记录')}</div>`).join('')}</dl>
       ${r.sources.length ? `<details class="rh-sources"><summary>来源资料（${r.sources.length}） · ${e(r.sources[0].title)}</summary>${r.sources.map(s => '<p>' + sourceButton(s) + '</p>').join('')}</details>` : ''}
       ${raw.knowledgeTargets?.length ? '<details class="rh-sources"><summary>本次核对知识（' + raw.knowledgeTargets.length + '）</summary>' + raw.knowledgeTargets.map(k => '<p>' + b(e(k.name), 'open-record', dat('id', k.id), 'content-link') + '</p>').join('') + '</details>' : ''}
       ${issueStrip(raw.issues)}
@@ -736,7 +848,7 @@ function partialOutcome(batch) {
     const link = task.runId
       ? `<a class="content-link" href="${historyHref(batch.ontologyId, task.runId)}">${task.taskType === 'extract' ? '打开这次提炼任务' : '打开任务详情'}</a>`
       : '';
-    return `<div><strong>${e(task.title)}</strong> · ${task.phase ? e(task.phase) : runStatus(task.status)}
+    return `<div><strong>${e(task.title)}</strong> · ${task.phase ? e(task.phase) : canonicalStatusBadge(task.status)}
       ${task.summary ? `<p>${e(task.summary)}</p>` : ''}
       ${gaps.length ? `<details><summary>资料缺口（${gaps.length} 项）</summary><ul>${gaps.map(gap => '<li>' + e(gap) + '</li>').join('')}</ul></details>` : ''}${link}</div>`;
   });
@@ -797,7 +909,7 @@ function batchDetail(state, batch) {
       <span class="badge ${run.kind === 'review' ? 'is-success' : run.kind === 'execute' ? 'is-primary' : ''}">${e(run.badge || '执行')}</span>
       ${title}</div></td>
       <td>${agentIdentity(batchAgent(state, batch, run), { usage: model, configure: !sub && !!agentDirectory(state.data).find(agent => agent.id === run.agentId) })}</td>
-      <td>${runStatus(run.kind === 'review' && run.status === 'running' ? 'reviewing' : run.status)}</td><td>${clip(asText(run.summary))}</td>
+      <td>${canonicalStatusBadge(run.kind === 'review' && run.status === 'running' ? 'reviewing' : run.status)}</td><td>${clip(asText(run.summary))}</td>
       <td class="rh-number">${duration(run.durationMs)}</td><td class="rh-number">${wan(run.tokens)}</td>
       <td class="rh-actions">${canOpen ? b('详情', 'history-batch-call', data + ' data-tab="info"', 'inline-action') : ''}
         ${run.call ? b('会话记录', 'history-batch-call', data + ' data-tab="codex"', 'inline-action') : ''}
@@ -805,7 +917,7 @@ function batchDetail(state, batch) {
   };
   const step = `<tr class="is-step-parent"><td><div class="rh-step-title"><span class="badge">步骤 ${prep ? 2 : 1}</span>
     ${b(`${count > 1 ? '并发执行与核验' : '知识提炼与审查'} <span aria-hidden="true">${options.expanded ? '▾' : '▸'}</span>`, 'history-steps-toggle', `aria-expanded="${options.expanded}"`, 'inline-action rh-step-toggle')}</div></td>
-    <td class="small muted">${step2Runs.length} 次 Agent 执行</td><td>${runStatus(step2Status, step2Progress)}</td>
+    <td class="small muted">${step2Runs.length} 次 Agent 执行</td><td>${canonicalStatusBadge(step2Status, step2Progress || '')}</td>
     <td>Agent 并发数：${e(count)}</td><td class="rh-number">${duration(step2Duration)}</td>
     <td class="rh-number">${wan(stepsTokens.value)}</td><td class="rh-actions">${
       step2Status === 'running'
@@ -835,7 +947,7 @@ function batchDetail(state, batch) {
     : '';
   return `<div class="workspace-body rh-batch-detail">${detailToolbar(syncLink, stop)}
     <section class="rh-paper rh-batch-panel" aria-label="批次概览"><div class="rh-heading rh-panel-head">
-      <h2>${e(batch.title || '任务批次')}</h2>${runStatus(batch.status)}</div>
+      <h2>${e(batch.title || '任务批次')}</h2>${canonicalStatusBadge(batch.status)}</div>
       <dl class="rh-meta-strip">${overview.map(([label, value]) => `<div>${field(label, e(value ?? '未记录'))}</div>`).join('')}</dl>
       ${batchSources.length ? `<details class="rh-sources"><summary>来源资料（${batchSources.length}） · ${e(batchSources[0].title)}</summary>${batchSources.map(s => '<p>' + sourceButton(s) + '</p>').join('')}</details>` : ''}
       ${issueStrip(batch.issues)}${batch.issues?.length ? '' : partialOutcome(batch)}</section>
@@ -882,11 +994,16 @@ function drawer(run, call, dialog, tab = 'summary') {
   const q = call.review,
     review = call.stage === 'review';
   const field = (key, value) => '<dt>' + key + '</dt><dd>' + e(value ?? '未记录') + '</dd>';
+  const safeCallResult =
+    call.result && isInternalReasoningText(call.result)
+      ? '已完成本轮调用（原始输出请查看「会话记录」页签）'
+      : call.result;
   dialog.dataset.key = call.key;
-  dialog.innerHTML = `<div class="rh-drawer-head"><div>${role(call.actor, review)}<h2 id="rh-drawer-title">${roundLabel(call.round)} · ${review ? '审查记录' : '执行记录'}</h2></div>${b('关闭', 'history-close')}</div>
+  dialog.classList.add('rh-batch-drawer');
+  dialog.innerHTML = `<div class="rh-drawer-head"><div>${role(call.actor, review)}<h2 id="rh-drawer-title">${roundLabel(call.round)} · ${review ? '审查记录' : '执行记录'}</h2></div>${drawerCloseButton('关闭调用详情')}</div>
     ${
       targets.length > 1
-        ? selector(
+        ? `<div class="rh-drawer-subbar">${selector(
             'history-call-select',
             targets.map((c, i) => [
               c.key,
@@ -894,7 +1011,7 @@ function drawer(run, call, dialog, tab = 'summary') {
             ]),
             call.key,
             '本轮调用'
-          )
+          )}</div>`
         : ''
     }
     <div class="view-segments" role="tablist" aria-label="记录详情">${[
@@ -921,7 +1038,7 @@ function drawer(run, call, dialog, tab = 'summary') {
       tab === 'messages'
         ? messages(call.messages || [], call.actor)
         : `
-    <dl class="rh-fields">${field('结果', review ? verdicts[q?.verdict] || '审查结论未记录' : outcomes[call.outcome] || '执行结果未单独记录')}${q?.summary ? field('审查意见', q.summary) : call.result ? field('执行结果', call.result) : ''}
+    <dl class="rh-fields">${field('结果', review ? verdicts[q?.verdict] || '审查结论未记录' : outcomes[call.outcome] || '执行结果未单独记录')}${q?.summary ? field('审查意见', q.summary) : safeCallResult ? field('执行结果', safeCallResult) : ''}
     ${(q?.findings || []).map(f => field('审查问题', f.description)).join('')}${field('执行模型', call.model)}${field('会话 ID', call.thread)}${call.thread ? '<dt></dt><dd>' + b('复制会话 ID', 'agent-copy-session', dat('id', call.thread), 'inline-action') + '</dd>' : ''}${field('开始时间', stamp(call.start))}${field('结束时间', stamp(call.end))}${field('模型用时', duration(call.duration))}${field('Token（万）', wan(call.tokens))}${field('输入（万）', wan(call.input))}${field('其中缓存命中（万）', wan(call.cached))}${field('输出（万）', wan(call.output))}</dl>`
     }</div>`;
 }
@@ -934,14 +1051,30 @@ function batchArtifacts(row) {
       : asText(item);
   const section = (title, content) =>
     `<section class="rh-drawer-section"><h3>${title}</h3>${content}</section>`;
-  const listed = (title, items) =>
-    items?.length
-      ? section(title, `<ul>${items.map(item => `<li>${e(listText(item))}</li>`).join('')}</ul>`)
-      : '';
+  const listed = (title, items, { aggregate = false } = {}) => {
+    if (!items?.length) return '';
+    if (!aggregate) {
+      return section(
+        title,
+        `<ul>${items.map(item => `<li>${e(listText(item))}</li>`).join('')}</ul>`
+      );
+    }
+    const grouped = new Map();
+    for (const item of items) {
+      const text = listText(item) || '未命名来源';
+      grouped.set(text, (grouped.get(text) || 0) + 1);
+    }
+    return section(
+      title,
+      `<ul>${[...grouped.entries()]
+        .map(([text, count]) => `<li>${e(count > 1 ? `${text}（${count} 条）` : text)}</li>`)
+        .join('')}</ul>`
+    );
+  };
   const diff = row.diffPreview;
   return [
     row.summary ? section('本步产物', `<p class="prose">${e(asText(row.summary))}</p>`) : '',
-    listed('未派发（跳过与暂缓）明细', row.decisions),
+    listed('未派发（跳过与暂缓）明细', row.decisions, { aggregate: true }),
     listed('汇总收口结果', row.summaryItems),
     listed('上下文输入', row.contextItems),
     diff
@@ -1052,9 +1185,9 @@ export function batchRunDrawerView(
         : '未记录',
     ],
     ['Token 细项（万）', e(tokenBreakdown(call || {}, row.tokens))],
-    ['调用结论', runStatus(call?.outcome || row.status)],
+    ['调用结论', canonicalStatusBadge(call?.outcome || row.status)],
   ];
-  return `<div class="rh-drawer-head"><h2 id="rh-drawer-title">${e(row.title || '执行详情')}</h2>${b('关闭', 'history-close')}</div>
+  return `<div class="rh-drawer-head"><h2 id="rh-drawer-title">${e(row.title || '执行详情')}</h2>${drawerCloseButton('关闭执行详情')}</div>
     <div class="view-segments" role="tablist" aria-label="执行详情">${tabs}</div>
     <div id="history-pane" role="tabpanel" aria-labelledby="history-tab-${tab}">
       ${
@@ -1065,7 +1198,7 @@ export function batchRunDrawerView(
             : '<p class="scope">该步骤尚未发起 Codex 会话。</p>'
           : `<dl class="rh-fields">${facts.map(([key, value]) => field(key, value)).join('')}</dl>${batchArtifacts(row)}`
       }
-    </div><footer class="rh-drawer-footer"><span class="small muted">单次 Agent 执行记录</span><div class="head-actions">${recovery}${b('关闭', 'history-close', '', 'primary')}</div></footer>`;
+    </div><footer class="rh-drawer-footer"><span class="small muted">单次 Agent 执行记录</span><div class="head-actions">${recovery}</div></footer>`;
 }
 
 function callForSegment(row, key) {
@@ -1077,9 +1210,9 @@ function callForSegment(row, key) {
 }
 
 const publishGroupHint = {
-  human_edited: '人工编辑过的内容，默认不勾选，建议展开看清变动后再勾',
-  evidence_reduced: '精简了失效或重复的旧依据，展开可直接核对移除了哪条',
-  protected_structural: '涉及结构或核心口径变动，建议展开确认后再发布',
+  human_edited: '人工编辑过的内容，默认不勾选，请展开核对变动后再勾选',
+  evidence_reduced: '精简了失效或重复的旧依据，请展开核对移除项',
+  protected_structural: '涉及结构或核心口径变动，请展开核对后再发布',
 };
 
 function defaultPubSelectedIds(queue = []) {
@@ -1204,7 +1337,7 @@ export function batchPublishDrawerView(queue = [], policy = null, uiState = {}) 
                   dat('id', item.id),
                   'inline-action rh-nowrap-btn'
                 )}
-                ${b('单独看', 'history-issue', dat('id', item.id) + ' data-type="publish"', 'inline-action muted rh-nowrap-btn')}
+                ${b('查看详情', 'history-issue', dat('id', item.id) + ' data-type="publish"', 'inline-action muted rh-nowrap-btn')}
               </div>
             </div>
             ${expandedHtml}
@@ -1223,7 +1356,7 @@ export function batchPublishDrawerView(queue = [], policy = null, uiState = {}) 
     })
     .join('');
 
-  return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">待发布知识（${queue.length}）</h2><p class="small muted">以下条目均已通过独立审查员核验，可直接在列表里展开看红绿对照与依据增删，再勾选发布</p></div>${b('关闭', 'history-close')}</div>
+  return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">待发布知识（${queue.length}）</h2><p class="small muted">以下条目均已通过独立审查员核验，可展开核对正文改动与依据变化后勾选发布</p></div>${drawerCloseButton('关闭待发布抽屉')}</div>
     <div class="rh-issue-drawer-body">
       ${policyNotice}
       ${groupHtml || '<p class="muted">当前没有待发布知识。</p>'}
@@ -1297,7 +1430,7 @@ export function issueDrawerView(issue, queue = [], policy = null, uiState = {}) 
     const bizPill = issue.businessObject
       ? `<span class="rh-biz-pill">${e(issue.businessObject)}</span>`
       : '';
-    return `<div class="rh-drawer-head"><div class="rh-drawer-head-main"><div class="rh-drawer-kicker">${backBtn}${catPill}${bizPill}</div><h2 id="rh-drawer-title">${e(issue.title || '待发布候选')}</h2><p class="small muted">${e(subtitle)}</p></div>${b('关闭', 'history-close')}</div>
+    return `<div class="rh-drawer-head"><div class="rh-drawer-head-main"><div class="rh-drawer-kicker">${backBtn}${catPill}${bizPill}</div><h2 id="rh-drawer-title">${e(issue.title || '待发布候选')}</h2><p class="small muted">${e(subtitle)}</p></div>${drawerCloseButton('关闭待发布详情')}</div>
       <div class="rh-issue-drawer-body">
         ${policyBanner}
         ${issue.summary ? `<p class="rh-pub-summary">${e(issue.summary)}</p>` : ''}
@@ -1331,7 +1464,7 @@ export function issueDrawerView(issue, queue = [], policy = null, uiState = {}) 
       )}</div></footer>`;
   }
   if (isSys) {
-    return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">${e(issue.title || '系统异常')}</h2><p class="small muted">系统异常无需手动重试，复制下方任务 ID 发给 AI 排查即可</p></div>${b('关闭', 'history-close')}</div>
+    return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">${e(issue.title || '系统异常')}</h2><p class="small muted">系统异常无需手动重试，复制下方任务 ID 发给 AI 排查即可</p></div>${drawerCloseButton('关闭系统异常详情')}</div>
       <div class="rh-issue-drawer-body">
         <dl class="rh-fields">
           <div><dt>任务 ID</dt><dd><code class="rh-issue-id">${e(issue.runId || '—')}</code></dd></div>
@@ -1361,13 +1494,13 @@ export function issueDrawerView(issue, queue = [], policy = null, uiState = {}) 
     .join('');
   const stepBadge =
     queue.length > 0 && pos >= 0
-      ? `<span class="rh-status-pill is-warning">待你拍板 · 第 ${pos + 1} / ${queue.length} 项</span>`
-      : '<span class="rh-status-pill is-warning">待你拍板</span>';
+      ? `<span class="rh-status-pill is-warning">待业务确认 · 第 ${pos + 1} / ${queue.length} 项</span>`
+      : '<span class="rh-status-pill is-warning">待业务确认</span>';
   const bizTag = issue.businessObject
     ? `<span class="rh-biz-pill">${e(issue.businessObject)}</span>`
     : '';
   const heading = issue.knowledgeTitle || '需业务确认';
-  return `<div class="rh-drawer-head"><div class="rh-drawer-head-main"><div class="rh-drawer-kicker">${stepBadge}${bizTag}</div><h2 id="rh-drawer-title">${e(heading)}</h2><p class="small muted">提交确认后将自动修订、复审并发布</p></div>${b('关闭', 'history-close')}</div>
+  return `<div class="rh-drawer-head"><div class="rh-drawer-head-main"><div class="rh-drawer-kicker">${stepBadge}${bizTag}</div><h2 id="rh-drawer-title">${e(heading)}</h2><p class="small muted">提交确认后将自动修订、复审并发布</p></div>${drawerCloseButton('关闭待确认抽屉')}</div>
     <div class="rh-issue-drawer-body">
       ${renderDecisionBackgroundHtml(issue, { bgExpanded: Boolean(uiState.bgExpanded) })}
       <section class="rh-drawer-section rh-decision-panel">
@@ -1411,12 +1544,48 @@ export function createHistoryController({ state, go, render, reload, control, ro
       dialog.className = 'rh-drawer';
       dialog.setAttribute('aria-labelledby', 'rh-drawer-title');
       document.body.append(dialog);
+      dialog.addEventListener('keydown', event => {
+        const tab = event.target.closest('[role="tab"]');
+        if (tab && ['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) {
+          event.preventDefault();
+          const tabs = [...dialog.querySelectorAll('[role="tab"]')];
+          const target =
+            event.key === 'Home'
+              ? tabs[0]
+              : event.key === 'End'
+                ? tabs.at(-1)
+                : tabs[
+                    (tabs.indexOf(tab) + (event.key === 'ArrowRight' ? 1 : tabs.length - 1)) %
+                      tabs.length
+                  ];
+          target?.click();
+        }
+        trapDialogFocus(dialog, event);
+      });
       dialog.addEventListener(
         'close',
         () => opener?.isConnected && opener.focus({ preventScroll: true })
       );
     }
     return dialog;
+  }
+  function openIssueDrawer(id, type = 'decision', triggerEl = null) {
+    const pool = issuePool();
+    const byId = new Map(pool.map(item => [item.id, item]));
+    const issue = id ? byId.get(id) : pool.find(item => item.type === type);
+    if (!issue) return false;
+    opener = triggerEl || document.activeElement;
+    ensureDrawerDialog();
+    batchPane = null;
+    issueUi.mode = 'issue';
+    issueUi.issueId = issue.id;
+    issueUi.issueType = issue.type;
+    issueUi.refsExpanded = false;
+    issueUi.bgExpanded = false;
+    renderCurrentIssueDrawer();
+    if (!dialog.open) dialog.showModal();
+    dialog.querySelector('[data-action="history-close"]')?.focus({ preventScroll: true });
+    return true;
   }
   function issuePool() {
     return [
@@ -1743,6 +1912,16 @@ export function createHistoryController({ state, go, render, reload, control, ro
     if (action === 'history-page') {
       historyFilter(state.ontology).page += Number(d.step);
       localRender();
+    }
+    if (action === 'history-clear-filter') {
+      const f = historyFilter(state.ontology);
+      f.text = '';
+      f.source = 'all';
+      f.status = 'all';
+      f.page = 0;
+      clearTimeout(searchTimer);
+      reload();
+      return true;
     }
     if (action === 'history-back') {
       const y = historyFilter(state.ontology).scroll;
@@ -2168,34 +2347,7 @@ export function createHistoryController({ state, go, render, reload, control, ro
       if (!row) return true;
       hideSegment();
       opener = node;
-      if (!dialog) {
-        dialog = document.createElement('dialog');
-        dialog.className = 'rh-drawer';
-        dialog.setAttribute('aria-labelledby', 'rh-drawer-title');
-        document.body.append(dialog);
-        dialog.addEventListener('keydown', event => {
-          const tab = event.target.closest('[role="tab"]');
-          if (tab && ['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) {
-            event.preventDefault();
-            const tabs = [...dialog.querySelectorAll('[role="tab"]')];
-            const target =
-              event.key === 'Home'
-                ? tabs[0]
-                : event.key === 'End'
-                  ? tabs.at(-1)
-                  : tabs[
-                      (tabs.indexOf(tab) + (event.key === 'ArrowRight' ? 1 : tabs.length - 1)) %
-                        tabs.length
-                    ];
-            target?.click();
-          }
-          trapDialogFocus(dialog, event);
-        });
-        dialog.addEventListener(
-          'close',
-          () => opener?.isConnected && opener.focus({ preventScroll: true })
-        );
-      }
+      ensureDrawerDialog();
       dialog.classList.remove('rh-issue-drawer');
       issueUi.mode = null;
       if (isBatch) {
@@ -2211,11 +2363,11 @@ export function createHistoryController({ state, go, render, reload, control, ro
         );
       } else {
         batchPane = null;
-        dialog.classList.remove('rh-batch-drawer');
+        dialog.classList.add('rh-batch-drawer');
         drawer(r, row, dialog);
       }
       if (!dialog.open) dialog.showModal();
-      dialog.querySelector('[data-action="history-close"]').focus();
+      dialog.querySelector('[data-action="history-close"]')?.focus();
     }
     if (action === 'history-close') close();
     if (action === 'history-drawer-tab' && dialog?.open) {
@@ -2238,5 +2390,10 @@ export function createHistoryController({ state, go, render, reload, control, ro
     }
     return true;
   }
-  return { handle, close };
+  return {
+    handle,
+    close,
+    openIssue: openIssueDrawer,
+    openFirstDecision: () => openIssueDrawer('', 'decision'),
+  };
 }

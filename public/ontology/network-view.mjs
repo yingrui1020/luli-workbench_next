@@ -103,6 +103,86 @@ export function separateNetworkBoxes(
   return placed;
 }
 
+// Fast spatial-grid cleanup when a dense graph (>100 nodes) still has residual overlap after bounded passes.
+function spreadResidualOverlaps(boxes, gap = 22) {
+  const placed = boxes.map(box => ({ ...box }));
+  if (placed.length < 2) return placed;
+  for (let pass = 0; pass < 40; pass++) {
+    let moved = 0;
+    const cellW = 240,
+      cellH = 120;
+    const grid = new Map();
+    for (let i = 0; i < placed.length; i++) {
+      const b = placed[i];
+      const minX = Math.floor((b.x - b.width / 2 - gap) / cellW);
+      const maxX = Math.floor((b.x + b.width / 2 + gap) / cellW);
+      const minY = Math.floor((b.y - b.height / 2 - gap) / cellH);
+      const maxY = Math.floor((b.y + b.height / 2 + gap) / cellH);
+      for (let gx = minX; gx <= maxX; gx++) {
+        for (let gy = minY; gy <= maxY; gy++) {
+          const key = gx + ',' + gy;
+          let bucket = grid.get(key);
+          if (!bucket) {
+            bucket = [];
+            grid.set(key, bucket);
+          }
+          bucket.push(i);
+        }
+      }
+    }
+    const checked = new Set();
+    for (const bucket of grid.values()) {
+      for (let aIdx = 0; aIdx < bucket.length; aIdx++) {
+        for (let bIdx = aIdx + 1; bIdx < bucket.length; bIdx++) {
+          const i = bucket[aIdx],
+            j = bucket[bIdx];
+          const pairKey = i < j ? i * 65536 + j : j * 65536 + i;
+          if (checked.has(pairKey)) continue;
+          checked.add(pairKey);
+          const a = placed[i],
+            b = placed[j];
+          const dx = b.x - a.x,
+            dy = b.y - a.y;
+          const overlapX = (a.width + b.width) / 2 + gap - Math.abs(dx),
+            overlapY = (a.height + b.height) / 2 + gap - Math.abs(dy);
+          if (overlapX <= 0.1 || overlapY <= 0.1) continue;
+          moved++;
+          if (overlapX < overlapY) {
+            const shift = ((overlapX + 1) / 2) * (dx < 0 ? -1 : 1);
+            a.x -= shift;
+            b.x += shift;
+          } else {
+            const shift = ((overlapY + 1) / 2) * (dy < 0 ? -1 : 1);
+            a.y -= shift;
+            b.y += shift;
+          }
+        }
+      }
+    }
+    if (!moved) break;
+  }
+  return placed;
+}
+
+function sanitizeCytoscapeFontFamily(raw) {
+  const cleaned = String(raw || '')
+    .replace(/'/g, '"')
+    .replace(/[^a-zA-Z0-9_\- ,"]/g, '')
+    .trim();
+  return cleaned || 'sans-serif';
+}
+
+function ensureCytoscapeCspGuard() {
+  if (typeof document === 'undefined' || !document.head) return;
+  if (!document.getElementById('__________cytoscape_stylesheet')) {
+    const marker = document.createElement('meta');
+    marker.id = '__________cytoscape_stylesheet';
+    marker.name = 'cytoscape-stylesheet-external';
+    marker.content = 'relation-canvas.css';
+    document.head.appendChild(marker);
+  }
+}
+
 // View positions are disposable; only published relationships define the network.
 const views = new Map();
 export function mountNetwork(
@@ -122,6 +202,7 @@ export function mountNetwork(
     onChange = () => {},
   }
 ) {
+  ensureCytoscapeCspGuard();
   const css = getComputedStyle(container),
     token = name => css.getPropertyValue(name).trim(),
     size = name => parseFloat(token(`--network-${name}`));
@@ -129,7 +210,8 @@ export function mountNetwork(
     ink = token('--text'),
     muted = token('--text-muted'),
     surface = token('--surface'),
-    family = token('--font');
+    family = token('--font'),
+    cyFamily = sanitizeCytoscapeFontFamily(family);
   const fontSize = size('font'),
     lineHeight = size('line'),
     paddingX = size('padding-x'),
@@ -258,7 +340,7 @@ export function mountNetwork(
           'outline-width': 0,
           'outline-offset': 0,
           color: ink,
-          'font-family': family,
+          'font-family': cyFamily,
           'font-size': fontSize,
           'line-height': lineHeight / fontSize,
           'font-weight': 500,
@@ -299,7 +381,7 @@ export function mountNetwork(
           'curve-style': 'bezier',
           opacity: 0.45,
           label: '',
-          'font-family': family,
+          'font-family': cyFamily,
           'font-size': edgeFont,
           'line-height': lineHeight / edgeFont,
           color: muted,
@@ -312,7 +394,14 @@ export function mountNetwork(
           'text-max-width': 'data(labelWidth)',
         },
       },
-      { selector: 'edge.self-loop', style: { 'control-point-step-size': 'data(loopDistance)' } },
+      {
+        selector: 'edge.self-loop',
+        style: {
+          'control-point-step-size': 'data(loopDistance)',
+          'loop-direction': '-45deg',
+          'loop-sweep': '-70deg',
+        },
+      },
       { selector: '.dimmed', style: { opacity: 0.12 } },
       {
         selector: 'node.emphasized',
@@ -440,6 +529,8 @@ export function mountNetwork(
         .filter(id => cy.getElementById(id).length)
         .map(id => [id, { ...cy.getElementById(id).position() }])
     );
+    const isRules = String(key || '').startsWith('rules-');
+    const isDense = graph.nodes.length > 80;
     const budget = networkLayoutBudget(graph.nodes.length);
     cy.elements().removeClass('dimmed connected focused');
     cy.layout(
@@ -460,10 +551,10 @@ export function mountNetwork(
             randomize: true,
             nodeDimensionsIncludeLabels: true,
             packComponents: false,
-            nodeRepulsion: () => 4500,
-            idealEdgeLength: () => 64,
-            tilingPaddingVertical: 24,
-            tilingPaddingHorizontal: 28,
+            nodeRepulsion: () => (isRules ? 12000 : isDense ? 9500 : 4500),
+            idealEdgeLength: () => (isRules ? 140 : isDense ? 115 : 64),
+            tilingPaddingVertical: isDense ? 36 : 24,
+            tilingPaddingHorizontal: isDense ? 40 : 28,
             tile: true,
             numIter: budget.numIter,
             fit: false,
@@ -482,8 +573,12 @@ export function mountNetwork(
         offsetY: (box.y1 + box.y2) / 2 - node.position('y'),
       };
     });
+    const gap = isDense ? 24 : 16;
+    const separated = isDense
+      ? spreadResidualOverlaps(separateNetworkBoxes(boxes, gap), gap)
+      : separateNetworkBoxes(boxes, gap);
     cy.batch(() =>
-      separateNetworkBoxes(boxes).forEach(box =>
+      separated.forEach(box =>
         cy.getElementById(box.id).position({ x: box.x - box.offsetX, y: box.y - box.offsetY })
       )
     );
@@ -665,7 +760,12 @@ export function mountNetwork(
     fit,
     focus(id) {
       const node = cy.getElementById(id);
-      if (node.length) fit(node.closedNeighborhood());
+      if (!node.length) return;
+      fit(node.closedNeighborhood());
+      if (cy.zoom() < 0.85) {
+        cy.zoom(0.85);
+        cy.center(node);
+      }
     },
     layout,
     destroy() {
