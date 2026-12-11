@@ -1,5 +1,5 @@
 """Independent, immutable image/comment captures. Text recognition never implies diagram understanding."""
-import concurrent.futures, datetime, hashlib, json, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.parse
+import concurrent.futures, datetime, hashlib, json, pathlib, re, select, shutil, subprocess, sys, tempfile, time, urllib.parse
 from capture_source import run, ReadError
 from parse_sources import normalize
 from lark_identity import is_lark_host
@@ -158,6 +158,80 @@ def _apply_ocr_result(item, ocr, error_message='文字识别失败，可查看�
         item.pop('decorative', None)
 
 OCR_BATCH_CHUNK_SIZE = 16
+OCR_STREAM_FIRST_TIMEOUT = 150
+OCR_STREAM_ITEM_TIMEOUT = 90
+
+
+def _supports_stdin_stream(ocr_bin):
+    return ocr_bin.name == 'ocr_linux.py' or (ocr_bin.name == 'image-ocr' and sys.platform != 'darwin')
+
+
+def _stop_proc(proc):
+    if proc is None:
+        return
+    try:
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+    except Exception:
+        pass
+
+
+def _run_ocr_streaming(ocr_bin, unique_paths, results_by_path, item_timeout=OCR_STREAM_ITEM_TIMEOUT):
+    """Run one persistent streaming OCR worker so ONNX models load once per document."""
+    cmd = [sys.executable, str(ocr_bin), '--stdin'] if ocr_bin.suffix == '.py' else [str(ocr_bin), '--stdin']
+    proc = None
+    first_after_start = True
+    try:
+        for path_str in unique_paths:
+            if proc is None or proc.poll() is not None:
+                _stop_proc(proc)
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                first_after_start = True
+            try:
+                proc.stdin.write(path_str + '\n')
+                proc.stdin.flush()
+            except Exception:
+                _stop_proc(proc)
+                proc = None
+                continue
+            wait = max(item_timeout, OCR_STREAM_FIRST_TIMEOUT) if first_after_start else item_timeout
+            first_after_start = False
+            ready, _, _ = select.select([proc.stdout], [], [], wait)
+            if not ready:
+                _stop_proc(proc)
+                proc = None
+                continue
+            line = proc.stdout.readline()
+            if not line:
+                _stop_proc(proc)
+                proc = None
+                continue
+            try:
+                parsed = json.loads(line.strip())
+                if isinstance(parsed, dict):
+                    results_by_path[parsed.get('path') or path_str] = parsed
+            except Exception:
+                pass
+    finally:
+        _stop_proc(proc)
+
 
 def _parse_ocr_lines(stdout_text, chunk_paths, results_by_path):
     if isinstance(stdout_text, bytes):
@@ -178,8 +252,8 @@ def _parse_ocr_lines(stdout_text, chunk_paths, results_by_path):
         elif len(parsed_lines) == len(chunk_paths) and idx < len(chunk_paths):
             results_by_path[chunk_paths[idx]] = parsed
 
-def run_ocr_batch(entries, binary=None, chunk_size=OCR_BATCH_CHUNK_SIZE):
-    """Run image-ocr in bounded chunks for a batch of (media_dict, asset_path, error_message) tuples."""
+def run_ocr_batch(entries, binary=None, chunk_size=OCR_BATCH_CHUNK_SIZE, stream=None):
+    """Run image-ocr in a persistent stream (Linux) or bounded chunks for (media_dict, asset_path, error_message) tuples."""
     if not entries:
         return
     ocr_bin = pathlib.Path(binary) if binary is not None else pathlib.Path(__file__).with_name('image-ocr')
@@ -199,36 +273,63 @@ def run_ocr_batch(entries, binary=None, chunk_size=OCR_BATCH_CHUNK_SIZE):
     unique_paths = list(dict.fromkeys(str(path) for _, path, _ in entries))
     step = max(1, int(chunk_size or OCR_BATCH_CHUNK_SIZE))
     results_by_path = {}
-    for start in range(0, len(unique_paths), step):
-        chunk = unique_paths[start : start + step]
+    use_stream = _supports_stdin_stream(ocr_bin) if stream is None else bool(stream)
+    if use_stream:
         try:
-            timeout = max(120, min(720, 45 * len(chunk)))
-            completed = subprocess.run([str(ocr_bin), *chunk], capture_output=True, text=True, timeout=timeout)
-            _parse_ocr_lines(completed.stdout, chunk, results_by_path)
-        except subprocess.TimeoutExpired as exc:
-            _parse_ocr_lines(exc.stdout, chunk, results_by_path)
+            _run_ocr_streaming(ocr_bin, unique_paths, results_by_path)
         except Exception:
             pass
-    # Fall back per-file only for paths still missing after chunked batch output.
+    else:
+        for start in range(0, len(unique_paths), step):
+            chunk = unique_paths[start : start + step]
+            try:
+                timeout = max(120, min(720, 45 * len(chunk)))
+                completed = subprocess.run([str(ocr_bin), *chunk], capture_output=True, text=True, timeout=timeout)
+                _parse_ocr_lines(completed.stdout, chunk, results_by_path)
+            except subprocess.TimeoutExpired as exc:
+                _parse_ocr_lines(exc.stdout, chunk, results_by_path)
+            except Exception:
+                pass
+    # Fall back per-file only for paths still missing after stream/chunked batch output.
+    single_cmd = [sys.executable, str(ocr_bin)] if ocr_bin.suffix == '.py' else [str(ocr_bin)]
     for path_str in unique_paths:
         if path_str in results_by_path:
             continue
         try:
-            single = subprocess.run([str(ocr_bin), path_str], capture_output=True, text=True, timeout=120)
+            single = subprocess.run([*single_cmd, path_str], capture_output=True, text=True, timeout=120)
             results_by_path[path_str] = json.loads((single.stdout or '').strip().splitlines()[0])
         except Exception:
             results_by_path[path_str] = None
     for item, path, err_msg in entries:
         _apply_ocr_result(item, results_by_path.get(str(path)), error_message=err_msg)
 
-def media_one(c,assets,*,run_ocr=True):
+
+def _is_rate_limit_media_error(error):
+    failure = getattr(error, 'safe_error', None) or {}
+    code = str(failure.get('code') or '')
+    subtype = str(failure.get('subtype') or '')
+    message = str(failure.get('message') or '')
+    return (
+        code in ('429', '99991400')
+        or subtype == 'rate_limit'
+        or bool(re.search(r'rate[_ -]?limit|too many requests|限流|频率', message, re.I))
+    )
+
+
+def media_one(c,assets,*,run_ocr=True,retry_waits=(1.5, 4, 10)):
     m={**c,'capturedAt':now()};token=c.get('token') or c.get('src')
     if not token or not re.fullmatch(r'[A-Za-z0-9_-]+',token):return {**m,'error':'图片缺少可读取标识'}
     try:
         with tempfile.TemporaryDirectory(prefix='luli-media-') as tmp:
             from collect_archive import CliReadError,cli_result,image_dimensions,resource_path
             def fetch(action,filename,extra=()):
-                return cli_result(['docs',action,'--token',token,'--output',filename,*extra],tmp,timeout=90)['data']
+                for wait in (*retry_waits, None):
+                    try:
+                        return cli_result(['docs',action,'--token',token,'--output',filename,*extra],tmp,timeout=90)['data']
+                    except CliReadError as error:
+                        if wait is None or not _is_rate_limit_media_error(error):
+                            raise
+                        time.sleep(wait)
             if c['type']=='whiteboard':
                 response=fetch('+media-download','asset',['--type','whiteboard'])
             else:
@@ -381,11 +482,25 @@ def enrich(source,normalized,data_root,parts=None,reuse_comments=False,*,defer_a
             for i,token in enumerate((reply.get('extra') or {}).get('image_list') or []):
                 if isinstance(token,str):comps.append({'type':'img','id':f"comment-image-{reply['reply_id']}-{i}",'token':token,'heading':'评论图片','commentId':t['comment_id'],'replyId':reply['reply_id']})
     old={m.get('id'):m for m in normalized.get('media',[]) if m.get('asset') and (assets/m['asset']).exists()}
+    old_ocr_by_version={}
+    for m in normalized.get('media',[]):
+        ver=m.get('version') or (m.get('asset') or '').split('.')[0]
+        ocr_val=m.get('ocr')
+        if ver and isinstance(ocr_val,dict) and '\ufffd' not in json.dumps(ocr_val,ensure_ascii=False):
+            old_ocr_by_version[ver]=ocr_val
     def reuse_or_capture(component):
         previous=old.get(component.get('id'))
         if not previous or (previous.get('token') or previous.get('src'))!=(component.get('token') or component.get('src')):
             captured=media_one(component,assets,run_ocr=False)
-            return captured, ('文字识别失败，可查看原图' if captured.get('asset') and not captured.get('error') else None)
+            if captured.get('asset') and not captured.get('error'):
+                ver=captured.get('version') or captured['asset'].split('.')[0]
+                cached_ocr=old_ocr_by_version.get(ver)
+                if cached_ocr is not None:
+                    captured['ocr']=cached_ocr
+                    captured.pop('ocrError',None)
+                    return captured, None
+                return captured, '文字识别失败，可查看原图'
+            return captured, None
         result={**previous,**component}
         if '\ufffd' in json.dumps(result.get('ocr',{}),ensure_ascii=False):
             result.pop('ocr',None)

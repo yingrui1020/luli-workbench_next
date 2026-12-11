@@ -1,4 +1,4 @@
-import copy,datetime,hashlib,json,os,re,shutil,subprocess,sys,urllib.parse,xml.etree.ElementTree as ET
+import copy,datetime,hashlib,json,os,re,shutil,subprocess,sys,time,urllib.parse,xml.etree.ElementTree as ET
 from parse_sources import expand_sheet_merges,normalize,sheet_blocks
 from html_source import archive_html,attach_html
 
@@ -27,26 +27,47 @@ class ReadError(RuntimeError):
         message=re.sub(r'https?://[^\s"<>]+',lambda match:match.group(0).split('?')[0]+'?[QUERY OMITTED]' if '?' in match.group(0) else match.group(0),message)
         self.safe_error['message']=message
         super().__init__('飞书读取失败：'+json.dumps(self.safe_error,ensure_ascii=False))
-def run(args):
-    argv=[LARK_BIN,'--as','user',*args];record={'argv':argv,'kind':'read'};COMMANDS.append(record)
-    p=subprocess.run(argv,capture_output=True,text=True,env=ENV,timeout=120);record['exit']=p.returncode
-    raw=p.stdout if p.returncode==0 else p.stderr
-    try: result=json.loads(raw[raw.index('{'):])
-    except Exception:raise RuntimeError('飞书读取未返回有效数据')
-    if not isinstance(result,dict):raise RuntimeError('飞书读取未返回有效数据对象')
-    native=tuple(args[:3]) in (('drive','file.comments','list'),('drive','file.comment.replys','list'))
-    if 'ok' not in result and native:
-        if not p.returncode and type(result.get('code')) is int and result['code']==0 and isinstance(result.get('data'),dict):
-            return {'ok':True,'identity':'user','data':result['data'],'original':result}
-        error={'type':'api_error','code':result.get('code'),'message':result.get('msg','原生评论接口结果无效')}
-        for key in ('request_id','log_id','missing_scopes'):
-            if key in result:error[key]=result[key]
-        failure=ReadError(error,p.returncode);record['safeError']=failure.safe_error;raise failure
-    if p.returncode or result.get('ok') is not True:
-        failure=ReadError(result.get('error',{}),p.returncode);record['safeError']=failure.safe_error;raise failure
-    if result.get('identity') not in (None,'user'):raise RuntimeError('飞书返回身份与绑定用户身份不一致')
-    if not isinstance(result.get('data'),dict):raise RuntimeError('飞书命令未返回有效数据对象')
-    return result
+MAX_WHOLE_WORKBOOK_CELLS = 1_000_000
+
+def _is_rate_limit(safe):
+    code = str(safe.get('code') or '')
+    subtype = str(safe.get('subtype') or '')
+    msg = str(safe.get('message') or '')
+    return code in ('429', '99991400') or subtype == 'rate_limit' or bool(re.search(r'rate[_ -]?limit|too many requests|限流|频率', msg, re.I))
+
+def run(args, retry_waits=(2, 5, 12)):
+    argv=[LARK_BIN,'--as','user',*args]
+    for wait in (*retry_waits, None):
+        record={'argv':argv,'kind':'read'};COMMANDS.append(record)
+        p=subprocess.run(argv,capture_output=True,text=True,env=ENV,timeout=120);record['exit']=p.returncode
+        raw=p.stdout if p.returncode==0 else p.stderr
+        try: result=json.loads(raw[raw.index('{'):])
+        except Exception:
+            if p.returncode!=0 and p.stdout and '{' in p.stdout:
+                try: result=json.loads(p.stdout[p.stdout.index('{'):])
+                except Exception: raise RuntimeError('飞书读取未返回有效数据')
+            else:
+                raise RuntimeError('飞书读取未返回有效数据')
+        if not isinstance(result,dict):raise RuntimeError('飞书读取未返回有效数据对象')
+        native=tuple(args[:3]) in (('drive','file.comments','list'),('drive','file.comment.replys','list'))
+        if 'ok' not in result and native:
+            if not p.returncode and type(result.get('code')) is int and result['code']==0 and isinstance(result.get('data'),dict):
+                return {'ok':True,'identity':'user','data':result['data'],'original':result}
+            error={'type':'api_error','code':result.get('code'),'message':result.get('msg','原生评论接口结果无效')}
+            for key in ('request_id','log_id','missing_scopes'):
+                if key in result:error[key]=result[key]
+            failure=ReadError(error,p.returncode);record['safeError']=failure.safe_error
+            if wait is not None and _is_rate_limit(failure.safe_error):
+                time.sleep(wait);continue
+            raise failure
+        if p.returncode or result.get('ok') is not True:
+            failure=ReadError(result.get('error',{}),p.returncode);record['safeError']=failure.safe_error
+            if wait is not None and _is_rate_limit(failure.safe_error):
+                time.sleep(wait);continue
+            raise failure
+        if result.get('identity') not in (None,'user'):raise RuntimeError('飞书返回身份与绑定用户身份不一致')
+        if not isinstance(result.get('data'),dict):raise RuntimeError('飞书命令未返回有效数据对象')
+        return result
 def col(n):
     v=''
     while n:n,r=divmod(n-1,26);v=chr(65+r)+v
@@ -181,7 +202,14 @@ def capture(source, *, defer_attachments=False):
     if kind in ('sheet','sheets'):
         book=run(['sheets','+workbook-info','--spreadsheet-token',token])['data'];revision=book.get('revision');title=book.get('title',source.get('title',token))
         registered_sheet=scope.get('sheet') or source.get('rosterSheet') or (urllib.parse.parse_qs(url.query).get('sheet') or [None])[0]
-        wanted=[(token,s['sheet_id']) for s in book['sheets'] if not registered_sheet or s['sheet_id']==registered_sheet]
+        all_sheets=book.get('sheets') or []
+        if not registered_sheet and len(all_sheets) > 1:
+            total_cells=sum(int(s.get('row_count') or 0) * int(s.get('column_count') or 0) for s in all_sheets)
+            if total_cells > MAX_WHOLE_WORKBOOK_CELLS:
+                visible=[s for s in all_sheets if not s.get('is_hidden')]
+                preview='、'.join(f"{s.get('sheet_name') or s.get('sheet_id')}(?sheet={s.get('sheet_id')})" for s in (visible or all_sheets)[:5])
+                raise RuntimeError(f"整本表格规模过大（共 {len(all_sheets)} 个工作表、约 {round(total_cells/10000)} 万单元格），超出单次整本采集上限；请改用带 ?sheet=工作表ID 的链接单独登记需要的页签（如：{preview}）")
+        wanted=[(token,s['sheet_id']) for s in all_sheets if not registered_sheet or s['sheet_id']==registered_sheet]
         if registered_sheet and not wanted:raise RuntimeError('登记的工作表不可读或已变更')
         normalized={'blocks':[],'components':[],'people':[]};books={token:book}
     elif kind=='slides':

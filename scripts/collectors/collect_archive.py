@@ -3,7 +3,7 @@
 Only configured sources are read. Raw content is data, never shell instructions.
 Each published bundle is immutable; index publication happens last.
 """
-import argparse,base64,datetime,fcntl,hashlib,json,mimetypes,os,pathlib,re,shutil,struct,subprocess,sys,tempfile,urllib.parse
+import argparse,base64,datetime,fcntl,hashlib,json,mimetypes,os,pathlib,re,shutil,struct,subprocess,sys,tempfile,time,urllib.parse
 from capture_source import capture,ENV,LARK_BIN,ReadError,COMMANDS
 
 TZ=datetime.timezone(datetime.timedelta(hours=8))
@@ -43,36 +43,46 @@ def json_objects(raw):
         consumed=offset+end
         if isinstance(value,dict):objects.append(value)
     return objects
-def cli_result(args,cwd,projected=False,timeout=240,input_data=None):
+def _is_rate_limit_safe_error(safe):
+    if not isinstance(safe,dict):return False
+    code=str(safe.get('code') or '')
+    subtype=str(safe.get('subtype') or '')
+    msg=str(safe.get('message') or '')
+    return code in ('429','99991400') or subtype=='rate_limit' or bool(re.search(r'rate[_ -]?limit|too many requests|限流|频率',msg,re.I))
+
+def cli_result(args,cwd,projected=False,timeout=240,input_data=None,retry_waits=(2,5,12)):
     argv=[LARK_BIN,'--as','user',*args,'--format','json']
-    record={'argv':argv,'kind':'read'};COMMANDS.append(record)
-    result=subprocess.run(argv,cwd=cwd,env={**ENV,'TZ':'Asia/Shanghai'},capture_output=True,text=True,timeout=timeout,
-                          **({'input':input_data} if input_data is not None else {}))
-    record['exit']=result.returncode
-    stdout=json_objects(result.stdout);stderr=json_objects(result.stderr)
-    def native_envelope(value):return 'ok' not in value and type(value.get('code')) is int and ('data' in value or 'msg' in value)
-    envelopes=[value for value in stdout+stderr if 'ok' in value or native_envelope(value)]
-    failures=[value for value in envelopes if ('ok' in value and (value.get('ok') is not True or value.get('error'))) or (native_envelope(value) and value['code']!=0)]
-    envelope=next((value for value in stdout if value.get('ok') is True),None)
-    if envelope is None:envelope=next((value for value in stdout if native_envelope(value) and value['code']==0),None)
-    data=envelope.get('data') if envelope else None
-    item_errors=[]
-    if isinstance(data,dict):
-        if data.get('error'):item_errors.append(data['error'])
-        for key in ('notes','minutes','meetings'):
-            for item in data.get(key,[]) if isinstance(data.get(key),list) else []:
-                if isinstance(item,dict) and item.get('error'):item_errors.append(item['error'])
-    if result.returncode or failures or item_errors:
-        error=(failures[0].get('error') or {**failures[0],'message':failures[0].get('msg','飞书原生接口读取失败')}) if failures else item_errors[0] if item_errors else {}
-        safe=safe_cli_error(error,result.returncode);record['safeError']=safe
-        if item_errors:record['itemErrors']=[safe_cli_error(item,result.returncode) for item in item_errors]
-        raise CliReadError(safe)
-    if len([value for value in stdout if 'ok' in value or native_envelope(value)])>1:raise RuntimeError('飞书返回多个 JSON 信封，无法确认唯一原始结果')
-    if envelope and envelope.get('identity') not in (None,'user'):raise RuntimeError('飞书返回身份与绑定用户身份不一致')
-    if projected and not envelope and len(stdout)==1:
-        data=stdout[0];envelope=stdout[0]
-    if not isinstance(data,dict):raise RuntimeError('飞书命令未返回有效 JSON 数据对象')
-    return {'data':data,'response':envelope,'request':dict(record)}
+    for wait in (*retry_waits,None):
+        record={'argv':argv,'kind':'read'};COMMANDS.append(record)
+        result=subprocess.run(argv,cwd=cwd,env={**ENV,'TZ':'Asia/Shanghai'},capture_output=True,text=True,timeout=timeout,
+                              **({'input':input_data} if input_data is not None else {}))
+        record['exit']=result.returncode
+        stdout=json_objects(result.stdout);stderr=json_objects(result.stderr)
+        def native_envelope(value):return 'ok' not in value and type(value.get('code')) is int and ('data' in value or 'msg' in value)
+        envelopes=[value for value in stdout+stderr if 'ok' in value or native_envelope(value)]
+        failures=[value for value in envelopes if ('ok' in value and (value.get('ok') is not True or value.get('error'))) or (native_envelope(value) and value['code']!=0)]
+        envelope=next((value for value in stdout if value.get('ok') is True),None)
+        if envelope is None:envelope=next((value for value in stdout if native_envelope(value) and value['code']==0),None)
+        data=envelope.get('data') if envelope else None
+        item_errors=[]
+        if isinstance(data,dict):
+            if data.get('error'):item_errors.append(data['error'])
+            for key in ('notes','minutes','meetings'):
+                for item in data.get(key,[]) if isinstance(data.get(key),list) else []:
+                    if isinstance(item,dict) and item.get('error'):item_errors.append(item['error'])
+        if result.returncode or failures or item_errors:
+            error=(failures[0].get('error') or {**failures[0],'message':failures[0].get('msg','飞书原生接口读取失败')}) if failures else item_errors[0] if item_errors else {}
+            safe=safe_cli_error(error,result.returncode);record['safeError']=safe
+            if item_errors:record['itemErrors']=[safe_cli_error(item,result.returncode) for item in item_errors]
+            if wait is not None and _is_rate_limit_safe_error(safe):
+                time.sleep(wait);continue
+            raise CliReadError(safe)
+        if len([value for value in stdout if 'ok' in value or native_envelope(value)])>1:raise RuntimeError('飞书返回多个 JSON 信封，无法确认唯一原始结果')
+        if envelope and envelope.get('identity') not in (None,'user'):raise RuntimeError('飞书返回身份与绑定用户身份不一致')
+        if projected and not envelope and len(stdout)==1:
+            data=stdout[0];envelope=stdout[0]
+        if not isinstance(data,dict):raise RuntimeError('飞书命令未返回有效 JSON 数据对象')
+        return {'data':data,'response':envelope,'request':dict(record)}
 def call(args,cwd):return cli_result(args,cwd)['data']
 def command_flags(command,cwd):
     key=tuple(command)

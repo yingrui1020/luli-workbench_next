@@ -43,6 +43,10 @@ function isDecorativeImage(item) {
   return false;
 }
 
+const WORKBENCH_SYNC_MANIFEST_KEY =
+  /^workbench-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_WORKBENCH_SYNC_MANIFESTS = 5;
+
 /** Freeze accepted original versions for independent consumers, without resetting acquisition. */
 export class MaterialConsumer {
   constructor(store, { registry, catalog, people, orgDirectory }) {
@@ -55,6 +59,21 @@ export class MaterialConsumer {
     this.db.exec(
       'CREATE TABLE IF NOT EXISTS material_consumer_manifests(id TEXT PRIMARY KEY,request_key TEXT UNIQUE NOT NULL,input_hash TEXT NOT NULL,payload TEXT NOT NULL)'
     );
+    this.pruneWorkbenchSyncManifests();
+  }
+  pruneWorkbenchSyncManifests(keep = MAX_WORKBENCH_SYNC_MANIFESTS) {
+    const limit = Math.max(1, Number(keep) || MAX_WORKBENCH_SYNC_MANIFESTS);
+    const rows = this.db
+      .prepare(
+        "SELECT rowid, request_key FROM material_consumer_manifests WHERE request_key LIKE 'workbench-%' ORDER BY rowid DESC"
+      )
+      .all()
+      .filter(row => WORKBENCH_SYNC_MANIFEST_KEY.test(row.request_key));
+    if (rows.length <= limit) return 0;
+    const stale = rows.slice(limit);
+    const remove = this.db.prepare('DELETE FROM material_consumer_manifests WHERE rowid=?');
+    for (const row of stale) remove.run(row.rowid);
+    return stale.length;
   }
   freeze({ requestId, sourceIds, ranges = {}, records } = {}) {
     if (
@@ -289,6 +308,13 @@ export class MaterialConsumer {
     this.db
       .prepare('INSERT INTO material_consumer_manifests VALUES(?,?,?,?)')
       .run(value.id, requestId, inputHash, JSON.stringify(value));
+    if (
+      !ids &&
+      !records &&
+      !Object.keys(ranges).length &&
+      WORKBENCH_SYNC_MANIFEST_KEY.test(requestId)
+    )
+      this.pruneWorkbenchSyncManifests();
     return value;
   }
   chatVersions(origins, records, ranges) {

@@ -10,6 +10,10 @@ import { SourceRegistry } from '../../src/materials/store/source-registry.mjs';
 import { PeopleStore } from '../../src/people/people-store.mjs';
 import { OrganizationDirectory } from '../../src/people/organization-directory.mjs';
 import { CollectionPipeline } from '../../src/materials/sync/collection-pipeline.mjs';
+import { MaterialConsumer } from '../../src/materials/store/material-consumer.mjs';
+import { MaterialCatalog } from '../../src/materials/catalog/material-catalog.mjs';
+import { MaterialLibrary } from '../../src/materials/store/material-library.mjs';
+import { runMetadata } from '../../src/materials/store/source-preview.mjs';
 import { startDataService } from '../../src/materials/store/data-service.mjs';
 import { KnowledgeStore } from '../../src/workbench/knowledge/knowledge-store.mjs';
 import { AgentRepository } from '../../src/workbench/agents/agent-store.mjs';
@@ -408,4 +412,79 @@ test('CollectionPipeline schedule/hasPhase/tasksMentioningSource avoid full-tabl
   } finally {
     pipeline.all = originalAll;
   }
+});
+
+test('runMetadata retries retryable rate-limit/timeout failures and does not retry permission failures', async () => {
+  let retryCalls = 0;
+  const ok = await runMetadata(['drive', 'metas', 'batch_query'], {
+    timeout: 5000,
+    label: '文档元数据',
+    retryDelays: [1, 1],
+    execOnce: async () => {
+      retryCalls += 1;
+      if (retryCalls < 3) {
+        const err = new AppError('飞书接口限流，文档元数据暂时无法读取，请稍后重试', 502);
+        err.retryable = true;
+        throw err;
+      }
+      return { metas: [{ doc_token: 'ok' }] };
+    },
+  });
+  assert.equal(retryCalls, 3);
+  assert.equal(ok.metas[0].doc_token, 'ok');
+
+  let permCalls = 0;
+  await assert.rejects(
+    runMetadata(['drive', 'metas', 'batch_query'], {
+      timeout: 5000,
+      label: '文档元数据',
+      retryDelays: [1, 1],
+      execOnce: async () => {
+        permCalls += 1;
+        const err = new AppError('当前飞书账号无法读取文档元数据，请检查访问权限', 502);
+        err.retryable = false;
+        throw err;
+      },
+    }),
+    /访问权限/
+  );
+  assert.equal(permCalls, 1);
+});
+
+test('MaterialConsumer prunes stale full-catalog workbench sync manifests while preserving task manifests', t => {
+  const root = mkdtempSync(join(tmpdir(), 'luli-manifest-prune-'));
+  const store = new DataStore(root);
+  const registry = new SourceRegistry(store);
+  const people = new PeopleStore(store);
+  const catalog = new MaterialCatalog(store, {
+    registry,
+    people,
+    library: new MaterialLibrary(store),
+  });
+  const consumer = new MaterialConsumer(store, { registry, catalog, people });
+  t.after(() => {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // Preserve non-workbench task manifests
+  consumer.freeze({ requestId: 'batch-keep-001' });
+  consumer.freeze({ requestId: 'task-keep-002' });
+
+  // Create 8 ephemeral full-catalog workbench UUID manifests; only latest 5 should remain
+  const uuidKeys = [];
+  for (let i = 0; i < 8; i++) {
+    const key = `workbench-00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`;
+    uuidKeys.push(key);
+    consumer.freeze({ requestId: key });
+  }
+
+  const remaining = store.db
+    .prepare('SELECT request_key FROM material_consumer_manifests ORDER BY rowid ASC')
+    .all()
+    .map(row => row.request_key);
+  assert.ok(remaining.includes('batch-keep-001'));
+  assert.ok(remaining.includes('task-keep-002'));
+  const remainingWorkbench = remaining.filter(k => k.startsWith('workbench-'));
+  assert.deepEqual(remainingWorkbench, uuidKeys.slice(-5));
 });

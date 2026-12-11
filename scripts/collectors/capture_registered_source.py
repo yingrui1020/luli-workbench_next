@@ -2,7 +2,7 @@
 
 No ontology or shared-identity writes. The caller validates and commits the result.
 """
-import base64,datetime,json,pathlib,re,sys,tempfile,os,contextlib,hashlib,shutil
+import base64,datetime,json,pathlib,re,signal,sys,tempfile,os,contextlib,hashlib,shutil
 from meeting_participants import attendance, directory, meeting_for_minutes, meeting_timing, read_attendance
 from capture_source import capture
 from collect_archive import chat,cli_result,parse_time,resource,resource_path,sha,coverage_complete
@@ -276,7 +276,9 @@ def collect(item):
         elif kind=='document':
             reused_assets=set()
             previous=item.get('previousSnapshot') or item.get('repairSnapshot') or {}
-            if item.get('requireFreshParts') and not item.get('repairSnapshot'):previous={}
+            if item.get('requireFreshParts') and not item.get('repairSnapshot'):
+                if previous.get('source', {}).get('id') != source.get('id'):
+                    previous={}
             if previous:
                 from synced_native import stage_existing
                 reused_assets=stage_existing(previous,str(cwd),item.get('assetSourceRoot'))
@@ -393,5 +395,7 @@ def collect(item):
         return result
 
 if __name__=='__main__':
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:print(json.dumps({'ok':True,'result':collect(json.load(sys.stdin))},ensure_ascii=False))
+    except SystemExit:raise
     except Exception as error:print(json.dumps({'ok':False,'error':str(error)[:1000]},ensure_ascii=False));sys.exit(1)

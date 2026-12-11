@@ -9,14 +9,87 @@ const labelFor = kind =>
   ({ chat: '群名称', document: '文档标题', meeting: '会议标题' })[kind] || '资料标题';
 const unavailable = label => `${label}读取失败，请检查飞书登录状态和访问权限后重试`;
 const timedOut = label => `${label}查询超时，可重试获取`;
+const rateLimited = label => `飞书接口限流，${label}暂时无法读取，请稍后重试`;
+const DEFAULT_METADATA_RETRY_DELAYS = [1500, 4000];
 
-// Only fixed metadata commands use this runner; source content never becomes a command.
-function runMetadata(args, { timeout, label }) {
+function parseCliJson(primary, fallback) {
+  for (const raw of [primary, fallback]) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      const start = raw.indexOf('{');
+      if (start >= 0) {
+        try {
+          return JSON.parse(raw.slice(start));
+        } catch {}
+      }
+    }
+  }
+  return null;
+}
+
+function classifyMetadataFailure(error, value, label) {
+  const code = String(value?.error?.code ?? value?.code ?? '');
+  const clue = [
+    value?.error?.type,
+    value?.error?.subtype,
+    value?.error?.message,
+    value?.msg,
+    error?.code,
+    error?.message,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const isRateLimit =
+    code === '429' ||
+    code === '99991400' ||
+    /rate[_ -]?limit|too many requests|frequency|限流|频率/i.test(clue);
+  const isPermission = /permission|forbidden|scope|denied|权限|not.*member/i.test(clue);
+  const isAuth = /auth|login|token|登录/i.test(clue);
+  const isServerOrNetwork =
+    /^(?:500|502|503|504)$/.test(code) ||
+    /server_error|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|socket hang up|network|temporarily unavailable/i.test(
+      clue
+    );
+  const reason = error?.killed
+    ? timedOut(label)
+    : isRateLimit
+      ? rateLimited(label)
+      : isPermission
+        ? `当前飞书账号无法读取${label}，请检查访问权限`
+        : isAuth
+          ? '飞书登录已失效，请重新登录后重试'
+          : unavailable(label);
+  const retryable = Boolean(
+    !isPermission && !isAuth && (error?.killed || isRateLimit || isServerOrNetwork || !value)
+  );
+  return { reason, retryable };
+}
+
+function sleepAbortable(ms, signal) {
+  if (signal?.aborted) return Promise.reject(new AppError('采集已取消', 409));
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new AppError('采集已取消', 409));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function execMetadataOnce(args, { timeout, label, signal }) {
   const binary =
     process.env.LULI_LARK_BIN ||
     (existsSync('/opt/homebrew/bin/lark-cli') ? '/opt/homebrew/bin/lark-cli' : 'lark-cli');
   return new Promise((resolve, reject) => {
-    execFile(
+    if (signal?.aborted) return reject(new AppError('采集已取消', 409));
+    const child = execFile(
       binary,
       ['--as', 'user', ...args, '--format', 'json'],
       {
@@ -29,10 +102,9 @@ function runMetadata(args, { timeout, label }) {
         },
       },
       (error, stdout, stderr) => {
-        let value;
-        try {
-          value = JSON.parse(error ? stderr : stdout);
-        } catch {}
+        signal?.removeEventListener('abort', onAbort);
+        if (signal?.aborted) return reject(new AppError('采集已取消', 409));
+        const value = parseCliJson(error ? stderr : stdout, error ? stdout : stderr);
         if (
           error ||
           !(
@@ -40,29 +112,53 @@ function runMetadata(args, { timeout, label }) {
             (value?.code === 0 && value?.data)
           )
         ) {
-          const clue = [value?.error?.type, value?.error?.subtype, value?.error?.message].join(' ');
-          const reason = error?.killed
-            ? timedOut(label)
-            : /permission|forbidden|scope|denied|权限|not.*member/i.test(clue)
-              ? `当前飞书账号无法读取${label}，请检查访问权限`
-              : /auth|login|token|登录/i.test(clue)
-                ? '飞书登录已失效，请重新登录后重试'
-                : unavailable(label);
-          return reject(new AppError(reason, 502));
+          const { reason, retryable } = classifyMetadataFailure(error, value, label);
+          const failure = new AppError(reason, 502);
+          failure.retryable = retryable;
+          return reject(failure);
         }
         resolve(value.data);
       }
     );
+    const onAbort = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+// Only fixed metadata commands use this runner; source content never becomes a command.
+export async function runMetadata(
+  args,
+  {
+    timeout,
+    label,
+    signal,
+    retryDelays = DEFAULT_METADATA_RETRY_DELAYS,
+    execOnce = execMetadataOnce,
+  }
+) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await execOnce(args, { timeout, label, signal });
+    } catch (error) {
+      if (signal?.aborted || !error?.retryable || attempt >= retryDelays.length) throw error;
+      await sleepAbortable(retryDelays[attempt], signal);
+      attempt += 1;
+    }
+  }
 }
 
 export async function readDocumentBinding(
   source,
-  { timeout = 8000, run = runMetadata, includeRevision = false } = {}
+  { timeout = 20000, run = runMetadata, includeRevision = false, signal } = {}
 ) {
   const entry = nativeEntry(source);
   if (!entry || entry.scope.kind === 'unresolved') throw new AppError('范围待核实', 422);
-  const options = { timeout, label: '文档元数据' };
+  const options = { timeout, label: '文档元数据', ...(signal && { signal }) };
   let nativeToken = entry.token,
     nativeKind = entry.kind,
     node;

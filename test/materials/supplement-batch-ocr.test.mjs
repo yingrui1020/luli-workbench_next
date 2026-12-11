@@ -107,3 +107,91 @@ print(json.dumps(items, ensure_ascii=False))
     true
   );
 });
+
+test('supplement_source.run_ocr_batch streams through one persistent --stdin worker and recovers from single-image failure', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luli-stream-ocr-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const counterFile = join(dir, 'starts.log');
+  const mockBin = join(dir, 'ocr_linux.py');
+  writeFileSync(
+    mockBin,
+    `#!/usr/bin/env python3
+import json, pathlib, sys
+with open(${JSON.stringify(counterFile)}, 'a', encoding='utf-8') as f:
+    f.write(' '.join(sys.argv[1:]) + '\\n')
+if sys.argv[1:] == ['--stdin']:
+    for raw in sys.stdin:
+        p = raw.strip()
+        if not p:
+            continue
+        name = pathlib.Path(p).name
+        if 'crash' in name:
+            sys.exit(1)
+        print(json.dumps({'path': p, 'ok': True, 'method': 'StreamOCR', 'lines': [{'text': 's-' + name, 'confidence': 0.98, 'box': [0, 0, 1, 1]}]}), flush=True)
+else:
+    for p in sys.argv[1:]:
+        name = pathlib.Path(p).name
+        print(json.dumps({'path': p, 'ok': True, 'method': 'SingleOCR', 'lines': [{'text': 'f-' + name, 'confidence': 0.95, 'box': [0, 0, 1, 1]}]}), flush=True)
+`
+  );
+  chmodSync(mockBin, 0o755);
+
+  const paths = ['a.png', 'crash.png', 'b.png'].map(name => {
+    const p = join(dir, name);
+    writeFileSync(p, 'fake');
+    return p;
+  });
+  const script = `
+import json, pathlib, sys
+sys.path.insert(0, ${JSON.stringify(join(process.cwd(), 'scripts', 'collectors'))})
+import supplement_source as s
+paths = ${JSON.stringify(paths)}
+items = [{'id': str(i), 'type': 'img', 'asset': pathlib.Path(p).name, 'version': f'v{i}', 'width': 300, 'height': 200} for i, p in enumerate(paths)]
+entries = [(items[i], pathlib.Path(paths[i]), 'err') for i in range(len(paths))]
+s.run_ocr_batch(entries, binary=${JSON.stringify(mockBin)}, stream=True)
+print(json.dumps(items, ensure_ascii=False))
+`;
+  const output = execFileSync('python3', ['-c', script], { encoding: 'utf8' });
+  const parsed = JSON.parse(output);
+  const starts = readFileSync(counterFile, 'utf8').trim().split('\n');
+
+  assert.equal(parsed[0].ocr.method, 'StreamOCR');
+  assert.equal(parsed[0].ocr.lines[0].text, 's-a.png');
+  assert.equal(parsed[1].ocr.method, 'SingleOCR');
+  assert.equal(parsed[1].ocr.lines[0].text, 'f-crash.png');
+  assert.equal(parsed[2].ocr.method, 'StreamOCR');
+  assert.equal(parsed[2].ocr.lines[0].text, 's-b.png');
+  // 2 --stdin starts (initial + restart after crash) + 1 single-file fallback for crash.png
+  assert.equal(starts.filter(line => line === '--stdin').length, 2);
+});
+
+test('capture_source fails fast on oversized multi-sheet workbooks without explicit ?sheet=', () => {
+  const script = `
+import json, sys
+from unittest.mock import patch
+sys.path.insert(0, ${JSON.stringify(join(process.cwd(), 'scripts', 'collectors'))})
+import capture_source as c
+
+fake_book = {
+    'data': {
+        'title': 'Huge Workbook',
+        'revision': 99,
+        'sheets': [
+            {'sheet_id': 'hid1', 'sheet_name': 'Archive', 'row_count': 60000, 'column_count': 30, 'is_hidden': True},
+            {'sheet_id': 'vis1', 'sheet_name': 'Summary', 'row_count': 120, 'column_count': 10, 'is_hidden': False},
+        ],
+    }
+}
+with patch.object(c, 'run', return_value=fake_book):
+    try:
+        c.capture({'url': 'https://example.feishu.cn/sheets/SheetTok123', 'title': 'Huge Workbook'})
+    except RuntimeError as exc:
+        print(str(exc))
+    else:
+        raise AssertionError('expected oversized workbook guard to trigger')
+`;
+  const output = execFileSync('python3', ['-c', script], { encoding: 'utf8' }).trim();
+  assert.match(output, /整本表格规模过大/);
+  assert.match(output, /\?sheet=vis1/);
+});
