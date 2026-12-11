@@ -16,10 +16,19 @@
   margin: 0;
 }
 .rh-paper h3,
-.rh-paper h4 {
+.rh-paper h4,
+.rh-section h3,
+.rh-section h4 {
   font-size: var(--section-font);
   line-height: var(--section-line);
+  font-weight: 600;
   margin: 0 0 8px;
+}
+.rh-paper strong,
+.rh-paper b,
+.rh-drawer strong,
+.rh-drawer b {
+  font-weight: 600;
 }
 .rh-toolbar,
 .rh-toolbar label,
@@ -43,12 +52,14 @@
   gap: 4px;
   color: var(--text-secondary);
   font-size: var(--control-font);
+  line-height: var(--control-line);
 }
 .rh-toolbar.workspace-filter select {
   width: auto;
   min-width: 0;
-  max-width: 10.5em;
-  padding: 4px 4px;
+  max-width: 11em;
+  field-sizing: content;
+  padding: 4px 6px;
   color: var(--text);
 }
 .rh-toolbar.workspace-filter .search-field {
@@ -155,6 +166,7 @@
 .rh-source-col {
   color: var(--text-secondary);
   font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
 }
 .rh-agents-col {
   min-width: 132px;
@@ -291,16 +303,30 @@
   background: var(--table-heading);
   color: var(--text-secondary);
   font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   font-weight: 500;
   white-space: nowrap;
 }
 .rh-table .rh-number {
   font-variant-numeric: tabular-nums;
   font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   white-space: nowrap;
+}
+.rh-table th.rh-number {
+  text-align: right;
+  font-variant-east-asian: proportional-width;
 }
 .rh-list .rh-number {
   text-align: right;
+  padding-left: var(--space-4);
+  padding-right: var(--space-4);
+}
+.rh-list th:nth-child(5),
+.rh-list td:nth-child(5),
+.rh-list th:nth-child(9),
+.rh-list td:nth-child(9) {
+  padding-left: var(--space-4);
 }
 .rh-table tr[data-action] {
   cursor: pointer;
@@ -477,6 +503,8 @@
 .rh-policy-strip {
   padding: var(--space-3) var(--space-4);
   margin-bottom: var(--section-gap);
+  font-size: var(--control-font);
+  line-height: var(--control-line);
 }
 .rh-policy-row {
   display: flex;
@@ -486,24 +514,69 @@
   gap: var(--space-2) var(--space-4);
 }
 .rh-policy-title {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
+}
+.rh-policy-title strong {
+  font-size: var(--control-font);
+  line-height: var(--control-line);
+  font-weight: 600;
+  color: var(--text);
 }
 .rh-policy-ontology {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
+  font-size: var(--control-font);
+  line-height: var(--control-line);
 }
 .rh-policy-ontology select {
   width: auto;
   min-width: 120px;
 }
 .rh-policy-actions {
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2) var(--space-3);
+}
+.rh-policy-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--control-font);
+  line-height: var(--control-line);
+}
+.rh-policy-item + .rh-policy-item {
+  border-left: 1px solid var(--border);
+  padding-left: var(--space-3);
+}
+.rh-policy-label {
+  color: var(--text-secondary);
+  font-size: var(--control-font);
+  line-height: var(--control-line);
+  white-space: nowrap;
+}
+.rh-policy-strip .badge {
+  font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
+}
+.rh-policy-strip .inline-action {
+  font-size: var(--control-font);
+  line-height: var(--control-line);
+  min-height: 24px;
+  padding: 2px 4px;
+  color: var(--primary);
+  font-weight: 500;
+}
+.rh-policy-strip .inline-action:hover {
+  color: var(--primary-hover);
+}
+.agent-directory-table th {
+  font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
 }
 .agent-directory-table tbody tr {
   min-height: 52px;
@@ -514,6 +587,29 @@
 .agent-directory-table .agent-identity button.content-link {
   text-align: left;
   justify-content: flex-start;
+}
+.agent-model-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+}
+.agent-model-name {
+  font-size: var(--list-font);
+  line-height: var(--list-line);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.agent-row-actions .inline-action {
+  color: var(--primary);
+  font-weight: 500;
+  padding-left: 0;
+}
+.agent-row-actions .inline-action:hover:not(:disabled) {
+  color: var(--primary-hover);
+}
+.agent-row-actions .inline-action:disabled {
+  color: var(--text-disabled);
 }
 .agent-model-table .inline-action {
   padding-left: 0;
@@ -683,25 +779,56 @@
   min-width: 970px;
 }
 .rh-steps-table th:nth-child(1) {
-  width: 26%;
+  width: 23%;
 }
 .rh-steps-table th:nth-child(2) {
-  width: 15%;
+  width: 14%;
 }
 .rh-steps-table th:nth-child(3) {
   width: 9%;
 }
 .rh-steps-table th:nth-child(4) {
-  width: 15%;
+  width: 13%;
 }
 .rh-steps-table th:nth-child(5) {
-  width: 8%;
+  width: 12%;
 }
 .rh-steps-table th:nth-child(6) {
-  width: 9%;
+  width: 10%;
 }
 .rh-steps-table th:nth-child(7) {
-  width: 18%;
+  width: 19%;
+}
+.rh-steps-table th:nth-child(5),
+.rh-steps-table td:nth-child(5),
+.rh-steps-table th:nth-child(6),
+.rh-steps-table td:nth-child(6) {
+  padding-left: var(--space-4);
+  padding-right: var(--space-4);
+}
+.rh-steps-table th:nth-child(7),
+.rh-steps-table td:nth-child(7) {
+  padding-left: var(--space-4);
+}
+.rh-paper details.notice-row,
+.rh-section details.notice-row,
+.rh-paper article.notice-row,
+.rh-drawer article.notice-row {
+  display: block;
+}
+.rh-paper details.notice-row > summary,
+.rh-section details.notice-row > summary {
+  cursor: pointer;
+  font-size: var(--list-font);
+  line-height: var(--list-line);
+}
+.rh-paper details.notice-row > p,
+.rh-section details.notice-row > p,
+.rh-paper article.notice-row > p,
+.rh-drawer article.notice-row > p {
+  margin: var(--space-2) 0 0;
+  font-size: var(--list-font);
+  line-height: var(--list-line);
 }
 .rh-steps-table .is-step-parent td {
   font-weight: 500;
@@ -986,11 +1113,13 @@
   flex-wrap: wrap;
   gap: var(--space-2);
   font-size: var(--control-font);
+  line-height: var(--control-line);
   min-width: 0;
   flex: 1;
 }
 .rh-issue-summary {
   min-width: 0;
+  line-height: var(--control-line);
   overflow-wrap: anywhere;
 }
 .rh-issue-diag {
@@ -998,11 +1127,13 @@
   align-items: center;
   gap: 6px;
   font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   color: var(--text-muted);
 }
 .rh-issue-diag summary {
   cursor: pointer;
   white-space: nowrap;
+  line-height: var(--list-support-line);
 }
 .rh-issue-more {
   border-top: 1px dashed var(--border);
@@ -1011,6 +1142,7 @@
 .rh-issue-more > summary {
   cursor: pointer;
   font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   color: var(--text-secondary);
 }
 .rh-issue-more-list {
@@ -1022,6 +1154,7 @@
 .rh-issue-id {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   padding: 2px 6px;
   border-radius: var(--radius-control);
   background: var(--surface);

@@ -71,8 +71,7 @@ export function agentView(state) {
       return `<tr><td>${agentIdentity(agent, { configure: true })}</td><td>${e(agent.role || agent.goal || '—')}</td>
       <td><span class="badge">${(agent.skills || []).filter(skill => skill.enabled).length} 项手册</span>
       <span class="badge">${(agent.contextReads || []).filter(item => item.required || item.enabled).length} 项上下文</span></td>
-      <td>${e(model.model || '未指定')} · ${e(model.effort || '未指定')}
-        ${agent.modelMode ? `<span class="badge">${e(modelModes[agent.modelMode])}</span>` : ''}</td>
+      <td><div class="agent-model-cell"><span class="agent-model-name">${e(model.model || '未指定')} · ${e(model.effort || '未指定')}</span>${agent.modelMode ? `<span class="badge">${e(modelModes[agent.modelMode])}</span>` : ''}</div></td>
       <td><span class="badge ${agent.enabled ? 'is-success' : ''}">${agent.enabled ? '已启用' : '已停用'}</span></td>
       <td><div class="agent-row-actions">${launch || '<span class="small muted">流程自动触发</span>'}</div></td></tr>`;
     })
@@ -105,7 +104,7 @@ export function agentView(state) {
       : currentOntology
         ? `<span class="badge">${e(currentOntology.name)}</span>`
         : '';
-  const policyStrip = `<section class="rh-paper rh-policy-strip" aria-label="当前本体发布策略"><div class="rh-policy-row"><div class="rh-policy-title"><strong>本体发布策略</strong>${ontologyContext}</div><div class="head-actions rh-policy-actions"><span>审查通过后自动发布：<span class="badge ${autoPublishOn ? 'is-success' : ''}">${autoPublishOn ? '已开启' : '已关闭'}</span></span>${b(autoPublishOn ? '关闭自动发布' : '开启自动发布', 'agent-toggle-autopublish', '', 'inline-action')}<span>自动更新业务综述：<span class="badge ${autoOverviewOn ? 'is-success' : ''}">${autoOverviewOn ? '已开启' : '已关闭'}</span></span>${b(autoOverviewOn ? '关闭综述自动更新' : '开启综述自动更新', 'agent-toggle-overview', '', 'inline-action')}${b('发布规则配置', 'agent-detail', 'data-id="independent-reviewer"', 'inline-action')}</div></div></section>`;
+  const policyStrip = `<section class="rh-paper rh-policy-strip" aria-label="当前本体发布策略"><div class="rh-policy-row"><div class="rh-policy-title"><strong>本体发布策略</strong>${ontologyContext}</div><div class="head-actions rh-policy-actions"><span class="rh-policy-item"><span class="rh-policy-label">审查通过后自动发布</span><span class="badge ${autoPublishOn ? 'is-success' : ''}">${autoPublishOn ? '已开启' : '已关闭'}</span>${b(autoPublishOn ? '关闭自动发布' : '开启自动发布', 'agent-toggle-autopublish', '', 'inline-action')}</span><span class="rh-policy-item"><span class="rh-policy-label">自动更新业务综述</span><span class="badge ${autoOverviewOn ? 'is-success' : ''}">${autoOverviewOn ? '已开启' : '已关闭'}</span>${b(autoOverviewOn ? '关闭综述自动更新' : '开启综述自动更新', 'agent-toggle-overview', '', 'inline-action')}</span><span class="rh-policy-item">${b('发布规则配置', 'agent-detail', 'data-id="independent-reviewer"', 'inline-action')}</span></div></div></section>`;
   return (
     header +
     `<div id="agent-panel-list" class="workspace-body" role="tabpanel" aria-labelledby="agent-tab-list">

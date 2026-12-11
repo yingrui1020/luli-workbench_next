@@ -701,7 +701,8 @@ function taskActions(raw, ontology) {
 function detail(state, raw) {
   const idx = state.runIndex || [],
     r = raw.history;
-  if (!r) return '<p class="scope">正在读取执行记录…</p>';
+  if (!r)
+    return '<div class="workspace-body"><p class="scope" role="status">正在读取执行记录…</p></div>';
   const meta = idx.find(i => i.id === r.id);
   const view = { ...r, title: meta?.title || r.title, group: meta?.group || r.group };
   const p = panel(r.id),
@@ -967,7 +968,7 @@ function batchDetail(state, batch) {
 export function historyView(state, tools, extra) {
   if (!state.id)
     return state.runIndex === null && !state.batchIndex
-      ? '<p class="scope" role="status">正在读取执行记录…</p>'
+      ? '<div class="workspace-body"><p class="scope" role="status">正在读取执行记录…</p></div>'
       : list(state, tools, extra);
   if (state.batchDetail?.id === state.id) return batchDetail(state, state.batchDetail);
   if (state.agentDetail?.id === state.id) return detail(state, state.agentDetail);

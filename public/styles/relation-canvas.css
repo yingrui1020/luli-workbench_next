@@ -134,7 +134,8 @@
   color: var(--selection-text);
   background: var(--primary-soft);
   border: 2px solid var(--primary);
-  font-size: 15px;
+  font-size: var(--body-font);
+  line-height: var(--body-line);
   font-weight: 600;
 }
 .relation-stage .node.active,
@@ -207,7 +208,7 @@
   border: 1px solid currentColor;
   color: var(--primary);
   background: var(--surface);
-  font: 600 14px/1 var(--font);
+  font: 600 var(--body-font) / 1 var(--font);
   cursor: pointer;
 }
 .relation-stage [aria-expanded='true'] .toggle {
@@ -267,6 +268,7 @@
 .relation-stage .tip span {
   margin-top: 3px;
   font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   color: var(--text-muted);
 }
 .relation-stage .world[data-compact='yes'] .node {
@@ -344,6 +346,7 @@
 }
 [data-graph-zoom] {
   font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   color: var(--text-muted);
   min-width: 32px;
   text-align: center;
@@ -351,6 +354,102 @@
 }
 [data-graph-zoom]:empty {
   display: none;
+}
+.workspace-filter.rules-toolbar {
+  justify-content: space-between;
+  padding-inline: 0;
+}
+.workspace-filter.rules-toolbar .filter-group {
+  flex: 0 1 auto;
+}
+.workspace-filter.rules-toolbar .filter-group > label:not(.checkbox) {
+  line-height: var(--control-line);
+}
+.workspace-filter.rules-toolbar select {
+  width: auto;
+  min-width: 0;
+  max-width: min(440px, 100%);
+  field-sizing: content;
+  padding: 5px 8px;
+}
+.rule-examples {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-2) var(--space-4);
+  margin: 0 0 var(--space-4);
+}
+.rule-examples .inline-action {
+  padding-left: 0;
+}
+.schema-ref-item,
+.schema-required {
+  white-space: nowrap;
+}
+.guide-reader .work-heading .head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.guide-policy-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--control-font);
+  line-height: var(--control-line);
+  padding-inline: var(--space-2);
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+}
+.guide-policy-status .badge {
+  font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
+}
+.guide-policy-status .inline-action {
+  font-size: var(--control-font);
+  line-height: var(--control-line);
+  min-height: 24px;
+  padding: 2px 4px;
+  color: var(--primary);
+  font-weight: 500;
+}
+.guide-policy-status .inline-action:hover {
+  color: var(--primary-hover);
+}
+.guide-reader .reading-document h2,
+.summary-section .reading-document h2 {
+  font-size: var(--title-font);
+  line-height: var(--title-line);
+  font-weight: 600;
+  margin: 28px 0 var(--space-4);
+}
+.guide-reader .reading-document > h2:first-child,
+.summary-section .reading-document > h2:first-child {
+  margin-top: 0;
+}
+.guide-reader .reading-document h3,
+.summary-section .reading-document h3 {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 600;
+}
+.object-workspace .object-options {
+  padding: var(--space-1) var(--space-2) var(--space-4);
+}
+.object-workspace .object-option > .checkbox {
+  align-self: center;
+  padding-top: 0;
+}
+.knowledge-preview .preview-content {
+  padding: var(--space-5) var(--space-5) var(--space-8);
+}
+.knowledge-toolbar .knowledge-order select {
+  width: auto;
+  min-width: 0;
+  max-width: 11em;
+  field-sizing: content;
+  padding: 5px 6px;
 }
 .graph-controls .head-actions {
   flex-wrap: wrap;
