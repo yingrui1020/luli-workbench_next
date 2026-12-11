@@ -7,14 +7,18 @@ const publicDir = join(root, 'public', 'styles');
 const failures = [];
 
 // 1. Every page/component CSS file under public/styles/ (except tokens.css) must use design tokens, not raw hex/rgba.
-// Also collect all declared CSS custom properties (--*:) across tokens.css and public/styles/*.css,
-// and verify every var(--xxx) reference in public/styles/*.css is declared.
+// Also check for CSS @import waterfalls, sub-12px font sizes, and undeclared CSS variables.
 const allCssFiles = readdirSync(publicDir)
   .filter(name => name.endsWith('.css'))
   .sort();
 const cssFiles = allCssFiles.filter(name => name !== 'tokens.css');
 const stripCssComments = text => text.replace(/\/\*[\s\S]*?\*\//g, '');
 const declaredCssVars = new Set();
+
+// Home page UI overhaul is intentionally deferred; keep home-workspace.css temporarily allowlisted for <12px font sizes.
+const SUB_12PX_DEFERRED_ALLOWLIST = new Set(['home-workspace.css']);
+// Temporary pre-merge budget for sibling branch relation-canvas.css (2 legacy sites: lines 183 & 265).
+const SUB_12PX_LEGACY_BUDGET = new Map([['relation-canvas.css', 2]]);
 
 for (const name of allCssFiles) {
   const source = stripCssComments(readFileSync(join(publicDir, name), 'utf8'));
@@ -26,6 +30,9 @@ for (const name of allCssFiles) {
 for (const name of allCssFiles) {
   const raw = readFileSync(join(publicDir, name), 'utf8');
   const source = stripCssComments(raw);
+  if (/@import\s+(?:url\(|['"])/i.test(source)) {
+    failures.push(`public/styles/${name} 含 CSS @import 串行加载，请改为 HTML <link> 并行引入`);
+  }
   if (name !== 'tokens.css') {
     const hexMatch = source.match(/#[0-9a-f]{3,8}\b/i);
     if (hexMatch) {
@@ -38,6 +45,25 @@ for (const name of allCssFiles) {
       );
     }
   }
+  if (!SUB_12PX_DEFERRED_ALLOWLIST.has(name)) {
+    const sub12Hits = [];
+    for (const match of source.matchAll(/font-size\s*:\s*([0-9]+(?:\.[0-9]+)?)px\b/gi)) {
+      const size = Number(match[1]);
+      if (size > 0 && size < 12) sub12Hits.push(`${size}px`);
+    }
+    for (const match of source.matchAll(
+      /\bfont\s*:[^;]*?\b([0-9]+(?:\.[0-9]+)?)px(?:\s*\/|\s)/gi
+    )) {
+      const size = Number(match[1]);
+      if (size > 0 && size < 12) sub12Hits.push(`${size}px`);
+    }
+    const budget = SUB_12PX_LEGACY_BUDGET.get(name) || 0;
+    if (sub12Hits.length > budget) {
+      failures.push(
+        `public/styles/${name} 含低于 12px 下限的字号（${sub12Hits.join(', ')}），请改用 var(--list-support-font) 或 >= 12px`
+      );
+    }
+  }
   const missingVars = new Set();
   for (const match of source.matchAll(/\bvar\(\s*(--[A-Za-z0-9_-]+)\b/g)) {
     if (!declaredCssVars.has(match[1])) missingVars.add(match[1]);
@@ -47,7 +73,25 @@ for (const name of allCssFiles) {
   }
 }
 
-// 2. Check that no single non-vendor .mjs file has minified-style extreme lines (> 4000 chars).
+// 2. Prevent eager static imports of heavy vendor modules (markdown-editor / cytoscape) or all 6 business modules in entry points.
+for (const entryRel of ['public/core/app.mjs', 'public/home/home-workspace.mjs']) {
+  const entrySource = readFileSync(join(root, entryRel), 'utf8');
+  if (
+    /^\s*import\s+[^;]*from\s+['"][^'"]*(?:markdown-editor|cytoscape)[^'"]*['"]/m.test(entrySource)
+  ) {
+    failures.push(`${entryRel} 静态导入了重型编辑器或图形库，请改为按需动态 import()`);
+  }
+}
+const appSource = readFileSync(join(root, 'public/core/app.mjs'), 'utf8');
+if (
+  /^\s*import\s+[^;]*from\s+['"]\.\.\/(?:home|ontology|projects|materials|people|agents)\//m.test(
+    appSource
+  )
+) {
+  failures.push('public/core/app.mjs 静态导入了业务模块，请保持按路由动态 import() 懒加载');
+}
+
+// 3. Check that no single non-vendor .mjs file has minified-style extreme lines (> 4000 chars).
 const IGNORE_DIRS = new Set(['node_modules', '.git', '.private', 'vendor', 'docs']);
 const SKIP_FILES = new Set(['public/ontology/network-view.mjs']);
 function walkMjs(dir, out = []) {

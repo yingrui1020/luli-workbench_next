@@ -1,8 +1,8 @@
 // Workbench Home module: daily (by-hour) & summary (by-day) operations dashboard + Markdown report.
-import { escape as e, icon } from '../core/ui.mjs';
+import { escape as e, icon, showToast, trapDialogFocus } from '../core/ui.mjs';
 import { routeHash } from '../core/workbench-route.mjs';
 import { renderReadingMarkdown } from '../core/reading-markdown.mjs';
-import { mountMarkdownEditor } from '../core/markdown-editor.mjs';
+import { getMemoryCache, setMemoryCache } from '../core/workspace-cache.mjs';
 import {
   formatTokensCompact,
   renderUpdatesChart,
@@ -30,12 +30,7 @@ function defaultSelectedIndex() {
 }
 
 function toast(text) {
-  const node = document.getElementById('toast');
-  if (!node) return;
-  node.textContent = text;
-  node.classList.add('show');
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => node.classList.remove('show'), 2600);
+  showToast(text);
 }
 
 export function createHome({ app, shell, navigate, isActive }) {
@@ -110,10 +105,19 @@ export function createHome({ app, shell, navigate, isActive }) {
       state.mode === 'day'
         ? new URLSearchParams({ mode: 'day', date: state.date })
         : new URLSearchParams({ mode: 'summary', start: state.start, end: state.end });
+    const cacheKey = 'home:overview:' + qs.toString();
+    const cached = getMemoryCache(cacheKey);
+    if (cached?.data && !overview) {
+      overview = cached.data;
+      session = overview.session || session;
+      state.reportDraft = overview.report?.markdown || '';
+      render();
+    }
     try {
       const data = await apiGet('/api/home/overview?' + qs, signal);
       if (token !== epoch || !isActive()) return;
       overview = data;
+      setMemoryCache(cacheKey, { data });
       session = data.session || session;
       if (data.range.mode === 'day') {
         state.date = data.range.date;
@@ -226,7 +230,7 @@ export function createHome({ app, shell, navigate, isActive }) {
         <div class="home-kpi-value-row"><span class="home-kpi-value">${t.runs}</span><span class="home-kpi-unit">次</span><span class="home-kpi-tag ${t.peakConcurrencyPct >= 85 ? 'is-warn' : 'is-info'}">峰值并发 ${t.peakConcurrency || 0}/${t.concurrencyLimit || auto.concurrencyLimit || 8}</span></div>
         <div class="home-kpi-sub">动用 ${t.agentInstances || 0} 个 Agent 实例 · ${t.activeAgents}/${t.totalAgents} 类角色活跃</div>
       </a>
-      <a class="home-kpi-card" href="#module=agents&view=agents">
+      <a class="home-kpi-card" href="#module=agents&view=agents&agentTab=runs">
         <div class="home-kpi-top"><span class="home-kpi-label">Token 消耗</span><span class="home-kpi-arrow">执行记录 →</span></div>
         <div class="home-kpi-value-row"><span class="home-kpi-value">${e(formatTokensCompact(t.totalTokens))}</span><span class="home-kpi-tag is-info">缓存命中 ${t.cachePct}%</span></div>
         <div class="home-kpi-sub">非缓存输入+输出 ${e(formatTokensCompact(t.freshTokens))}</div>
@@ -301,7 +305,7 @@ export function createHome({ app, shell, navigate, isActive }) {
             <h2 class="home-chart-title">任务数 &amp; 峰值并发（上限 ${concLimit}）</h2>
             <p class="home-chart-sub">${e(axisHint)} · 柱：任务数 / 线：同时在跑 Agent 峰值</p>
           </div>
-          <a class="home-link-btn" href="#module=agents&view=agents">执行记录 →</a>
+          <a class="home-link-btn" href="#module=agents&view=agents&agentTab=runs">执行记录 →</a>
         </div>
         <div class="home-chart-legend">
           <span class="home-legend-item"><span class="home-swatch c-steel"></span>执行任务数</span>
@@ -316,7 +320,7 @@ export function createHome({ app, shell, navigate, isActive }) {
             <h2 class="home-chart-title">Token 消耗 · 按 Agent 走势</h2>
             <p class="home-chart-sub">${e(axisHint)} · 看是谁在花 Token</p>
           </div>
-          <a class="home-link-btn" href="#module=agents&view=agents">执行记录 →</a>
+          <a class="home-link-btn" href="#module=agents&view=agents&agentTab=runs">执行记录 →</a>
         </div>
         <div class="home-chart-legend">
           <span class="home-legend-item"><span class="home-swatch c-ink"></span>本体管理 Agent</span>
@@ -332,7 +336,7 @@ export function createHome({ app, shell, navigate, isActive }) {
             <h2 class="home-chart-title">非缓存真实消耗 vs 含缓存总量</h2>
             <p class="home-chart-sub">${e(axisHint)} · 剥离缓存看真实增量成本</p>
           </div>
-          <a class="home-link-btn" href="#module=agents&view=agents">模型配置 →</a>
+          <a class="home-link-btn" href="#module=agents&view=agents&models=1">模型配置 →</a>
         </div>
         <div class="home-chart-legend">
           <span class="home-legend-item"><span class="home-swatch c-ink"></span>柱：非缓存输入+输出</span>
@@ -382,7 +386,7 @@ export function createHome({ app, shell, navigate, isActive }) {
     const todoHtml = `<section class="home-todo-panel" id="home-todos" aria-label="核心待确认事项">
       <div class="home-todo-head">
         <h2>核心待确认 To-Do <span class="home-kpi-tag ${todos.counts.total > 0 ? 'is-warn' : 'is-ok'}">${todos.counts.total} 项</span></h2>
-        <a class="home-link-btn" href="#module=agents&view=agents">全部待办 →</a>
+        <a class="home-link-btn" href="#module=agents&view=agents&agentTab=runs&status=decision">全部待办 →</a>
       </div>
       ${todoRows}
     </section>`;
@@ -455,13 +459,22 @@ export function createHome({ app, shell, navigate, isActive }) {
     } else if (overview && state.tab === 'report' && state.editingReport) {
       const host = pageHost.querySelector('[data-home-md-editor]');
       if (host) {
-        activeEditor = mountMarkdownEditor(host, {
-          value: state.reportDraft,
-          label: state.mode === 'day' ? '工作日报正文' : '周期汇总正文',
-          onChange: next => {
-            state.reportDraft = next;
-          },
-        });
+        const renderEpoch = epoch;
+        import('../core/markdown-editor.mjs')
+          .then(({ mountMarkdownEditor }) => {
+            if (renderEpoch !== epoch || !isActive() || !state.editingReport || !host.isConnected)
+              return;
+            activeEditor = mountMarkdownEditor(host, {
+              value: state.reportDraft,
+              label: state.mode === 'day' ? '工作日报正文' : '周期汇总正文',
+              onChange: next => {
+                state.reportDraft = next;
+              },
+            });
+          })
+          .catch(() => {
+            if (host.isConnected) toast('编辑器加载失败，请重试');
+          });
       }
     }
   }
@@ -484,6 +497,7 @@ export function createHome({ app, shell, navigate, isActive }) {
         <button type="button" class="secondary" data-home-dialog="close">关闭</button>
         <button type="button" class="primary" data-home-dialog="copy-export">复制 Markdown</button>
       </div>`;
+    trapDialogFocus(dialogEl, document.activeElement);
     dialogEl.showModal();
   }
 
@@ -633,6 +647,9 @@ export function createHome({ app, shell, navigate, isActive }) {
   });
 
   return {
+    hasWarmData() {
+      return Boolean(overview);
+    },
     href() {
       return routeHash({ module: 'home', view: 'home' });
     },

@@ -1,4 +1,4 @@
-import { icon } from './ui.mjs';
+import { icon, trapDialogFocus } from './ui.mjs';
 
 const installed = new WeakMap();
 export function imagePreviewSource(image, trigger, base) {
@@ -54,6 +54,7 @@ export function installImageViewer(doc = document) {
   function close() {
     if (dialog.open) dialog.close();
   }
+  dialog.addEventListener('keydown', event => trapDialogFocus(dialog, event));
   dialog.addEventListener('click', event => {
     if (event.target === dialog || event.target.closest('[data-image-close]')) close();
     else if (event.target.closest('[data-image-retry]')) load();

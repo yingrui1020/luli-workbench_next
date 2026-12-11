@@ -1,12 +1,7 @@
 import { createWorkbenchShell } from './workbench-shell.mjs';
-import { resolveWorkbenchRoute, canonicalWorkbenchHash } from './workbench-route.mjs';
-import { createHome } from '../home/home-workspace.mjs';
-import { createWorkbench } from '../ontology/workbench.mjs';
-import { createProjects } from '../projects/project-workspace.mjs';
-import { createCatalog } from '../materials/catalog-ui.mjs';
-import { createMaterials } from '../materials/materials-ui.mjs';
-import { createPeople } from '../people/people-ui.mjs';
-import { createAgents } from '../agents/agents-ui.mjs';
+import { resolveWorkbenchRoute, canonicalWorkbenchHash, routeHash } from './workbench-route.mjs';
+import { closeTransientOverlays } from './ui.mjs';
+import { hasWarmCache } from './workspace-cache.mjs';
 
 let owner = '',
   currentHash = '',
@@ -14,55 +9,172 @@ let owner = '',
   epoch = 0,
   activeController = null;
 const controllers = {};
+const pendingControllers = new Map();
+let workbenchHostPromise = null;
+let catalogHostPromise = null;
+
 const sectionOwner = module => module;
+function defaultHref(module, section) {
+  if (module === 'home') return routeHash({ module: 'home', view: 'home' });
+  if (module === 'agents') return routeHash({ module: 'agents', view: 'agents' });
+  if (module === 'projects')
+    return section === 'projects'
+      ? routeHash({ module: 'projects', view: 'projects' })
+      : routeHash({ module: 'projects', view: 'projects', id: section });
+  return routeHash({ module, view: section || module });
+}
+
 const shell = createWorkbenchShell(document.getElementById('app'), {
   hrefFor(module, section) {
-    return controllers[sectionOwner(module)]?.href(section) || '#';
+    return controllers[sectionOwner(module)]?.href(section) || defaultHref(module, section);
   },
   onNavigate(module, section) {
-    navigate(controllers[sectionOwner(module)].href(section), { focus: true });
+    const target = controllers[sectionOwner(module)]?.href(section) || defaultHref(module, section);
+    navigate(target, { focus: true });
+  },
+  onExpandModule(moduleId) {
+    if (moduleId === 'projects') {
+      ensureController('projects')
+        .then(controller => controller.refreshMenu?.())
+        .catch(() => {});
+    }
   },
 });
+
 const noteRoute = () => {
   currentHash = location.hash;
   currentHistory = history.state;
 };
-const workbenchHost = createWorkbench({
-  app: shell.ontology,
-  modal: document.getElementById('modal'),
-  shell,
-  navigate,
-  isActive: () => owner === 'ontology' || owner === 'agents',
-  onRoute: noteRoute,
-});
-const catalogHost = createCatalog({
-  app: shell.catalog,
-  shell,
-  isActive: () => owner === 'materials' || owner === 'people',
-  onRoute: noteRoute,
-  integrated: true,
-  navigate,
-  onExtract: options => workbenchHost.openExtraction(options),
-});
-controllers.home = createHome({
-  app: shell.home,
-  shell,
-  navigate,
-  isActive: () => owner === 'home',
-});
-controllers.ontology = workbenchHost;
-controllers.agents = createAgents({ workbench: workbenchHost });
-controllers.materials = createMaterials({ catalog: catalogHost });
-controllers.people = createPeople({ catalog: catalogHost });
 
-controllers.projects = createProjects({
-  app: shell.projects,
-  shell,
-  navigate,
-  isActive: () => owner === 'projects',
-});
-if (resolveWorkbenchRoute(location.hash).owner !== 'projects')
-  requestAnimationFrame(() => controllers.projects.refreshMenu().catch(() => {}));
+function ensureWorkbenchHost() {
+  if (!workbenchHostPromise) {
+    workbenchHostPromise = import('../ontology/workbench.mjs')
+      .then(({ createWorkbench }) => {
+        const host = createWorkbench({
+          app: shell.ontology,
+          modal: document.getElementById('modal'),
+          shell,
+          navigate,
+          isActive: () => owner === 'ontology' || owner === 'agents',
+          onRoute: noteRoute,
+        });
+        controllers.ontology = host;
+        return host;
+      })
+      .catch(error => {
+        workbenchHostPromise = null;
+        throw error;
+      });
+  }
+  return workbenchHostPromise;
+}
+
+function ensureCatalogHost() {
+  if (!catalogHostPromise) {
+    catalogHostPromise = import('../materials/catalog-ui.mjs')
+      .then(({ createCatalog }) =>
+        createCatalog({
+          app: shell.catalog,
+          shell,
+          isActive: () => owner === 'materials' || owner === 'people',
+          onRoute: noteRoute,
+          integrated: true,
+          navigate,
+          onExtract: async options => (await ensureWorkbenchHost()).openExtraction(options),
+        })
+      )
+      .catch(error => {
+        catalogHostPromise = null;
+        throw error;
+      });
+  }
+  return catalogHostPromise;
+}
+
+function ensureController(targetOwner) {
+  if (controllers[targetOwner]) return Promise.resolve(controllers[targetOwner]);
+  if (pendingControllers.has(targetOwner)) return pendingControllers.get(targetOwner);
+  const promise = (async () => {
+    if (targetOwner === 'home') {
+      const { createHome } = await import('../home/home-workspace.mjs');
+      controllers.home = createHome({
+        app: shell.home,
+        shell,
+        navigate,
+        isActive: () => owner === 'home',
+      });
+      return controllers.home;
+    }
+    if (targetOwner === 'ontology') {
+      return ensureWorkbenchHost();
+    }
+    if (targetOwner === 'agents') {
+      const [workbenchHost, { createAgents }] = await Promise.all([
+        ensureWorkbenchHost(),
+        import('../agents/agents-ui.mjs'),
+      ]);
+      controllers.agents = createAgents({ workbench: workbenchHost });
+      return controllers.agents;
+    }
+    if (targetOwner === 'materials') {
+      const [catalogHost, { createMaterials }] = await Promise.all([
+        ensureCatalogHost(),
+        import('../materials/materials-ui.mjs'),
+      ]);
+      controllers.materials = createMaterials({ catalog: catalogHost });
+      return controllers.materials;
+    }
+    if (targetOwner === 'people') {
+      const [catalogHost, { createPeople }] = await Promise.all([
+        ensureCatalogHost(),
+        import('../people/people-ui.mjs'),
+      ]);
+      controllers.people = createPeople({ catalog: catalogHost });
+      return controllers.people;
+    }
+    if (targetOwner === 'projects') {
+      const { createProjects } = await import('../projects/project-workspace.mjs');
+      controllers.projects = createProjects({
+        app: shell.projects,
+        shell,
+        navigate,
+        isActive: () => owner === 'projects',
+      });
+      return controllers.projects;
+    }
+    throw new Error(`未知模块：${targetOwner}`);
+  })().finally(() => {
+    pendingControllers.delete(targetOwner);
+  });
+  pendingControllers.set(targetOwner, promise);
+  return promise;
+}
+
+function isRouteWarm(targetOwner, next, prevOwner) {
+  const existing = controllers[targetOwner];
+  if (!existing) return false;
+  if (existing.hasWarmData?.(next)) return true;
+  const slot = shell[targetOwner];
+  const page = slot?.querySelector('[data-project-page], [data-home-page]') || slot;
+  const hasRenderedDom = Boolean(
+    page && page.childElementCount > 0 && !page.querySelector('[aria-busy="true"]')
+  );
+  if (prevOwner === targetOwner && hasRenderedDom) return true;
+  if (hasWarmCache(`${next.module}:${next.view}`)) return true;
+  if (next.module === 'ontology') {
+    const ont = next.ontology || 'ops';
+    const section =
+      next.view === 'guide'
+        ? 'guide'
+        : next.view === 'graph'
+          ? 'graph'
+          : next.view === 'structure'
+            ? 'structure'
+            : 'knowledge';
+    if (hasWarmCache(`${ont}/${section}`)) return true;
+  }
+  return Boolean(hasRenderedDom && hasWarmCache(`${next.module}:`));
+}
 
 history.scrollRestoration = 'manual';
 function savePosition() {
@@ -82,7 +194,7 @@ function position(hash) {
 function navigate(hash, { focus = false, historyState = {}, scroll } = {}) {
   if (hash === location.hash) return;
   savePosition();
-  controllers[owner]?.capture();
+  controllers[owner]?.capture?.();
   history.pushState(historyState, '', hash);
   if (scroll !== undefined)
     try {
@@ -104,27 +216,32 @@ async function transition({ focus = false, force = false } = {}) {
     return;
   }
   savePosition();
-  controllers[owner]?.capture();
+  controllers[owner]?.capture?.();
   if (location.pathname !== '/' || location.hash !== hash)
     history.replaceState(history.state || {}, '', '/' + hash);
   const version = ++epoch;
-  if (owner && owner !== next.owner) {
+  const prevOwner = owner;
+  // Close all open modals, drawers, ontology menus, and popovers on every route transition.
+  closeTransientOverlays();
+  if (prevOwner === 'materials' || prevOwner === 'people') controllers[prevOwner]?.closeDialog?.();
+  if (prevOwner && prevOwner !== next.owner) {
     activeController?.abort();
     activeController = null;
-    controllers[owner].deactivate();
+    controllers[prevOwner]?.deactivate?.();
   }
-  if (owner === 'materials' || owner === 'people') controllers[owner].closeDialog();
-  if (!activeController || owner !== next.owner) activeController = new AbortController();
+  if (!activeController || prevOwner !== next.owner) activeController = new AbortController();
   owner = next.owner;
   noteRoute();
   shell.show(owner);
   shell.update({ ...next, section: next.navSection });
-  shell.loading(owner, next);
+  if (!isRouteWarm(owner, next, prevOwner)) shell.loading(owner, next);
   try {
-    await controllers[owner].activate({ signal: activeController.signal });
+    const controller = await ensureController(owner);
     if (version !== epoch) return;
-    if (!controllers[owner].hasLocation?.())
-      window.scrollTo(0, position(hash) ?? controllers[owner].scroll?.() ?? 0);
+    await controller.activate({ signal: activeController.signal });
+    if (version !== epoch) return;
+    if (!controller.hasLocation?.())
+      window.scrollTo(0, position(hash) ?? controller.scroll?.() ?? 0);
     if (focus) {
       const heading = shell[owner].querySelector('h1');
       if (heading) {

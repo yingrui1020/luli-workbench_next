@@ -127,6 +127,35 @@ export function checkDesignContract(root = projectRoot) {
   for (const script of ['check', 'build'])
     if (!pkg.scripts?.[script]?.includes('scripts/checks/check-design.mjs'))
       failures.push(`npm run ${script} 必须执行设计规范关联检查。`);
+
+  // Verify shared semantic badge classes and canonical 9-word status vocabulary contract.
+  const stylesCss = read('public/styles/styles.css');
+  for (const cls of [
+    '.badge.is-success',
+    '.badge.is-warning',
+    '.badge.is-error',
+    '.badge.is-info',
+  ]) {
+    if (!stylesCss.includes(cls))
+      failures.push(`public/styles/styles.css 缺少全局状态徽标类 ${cls}。`);
+  }
+  const canonicalStatuses = [
+    '待触发',
+    '排队中',
+    '进行中',
+    '审查中',
+    '已完成',
+    '部分完成',
+    '已取消',
+    '已停止',
+    '失败',
+  ];
+  const uiSource = read('public/core/ui.mjs');
+  for (const term of canonicalStatuses) {
+    if (!spec.includes(`\`${term}\``)) failures.push(`设计规范缺少统一状态词：${term}。`);
+    if (!uiSource.includes(`'${term}'`))
+      failures.push(`public/core/ui.mjs 缺少统一状态词映射：${term}。`);
+  }
   return failures;
 }
 

@@ -120,7 +120,7 @@ a:focus-visible,
   justify-content: flex-start;
   text-align: left;
   position: relative;
-  border-radius: 5px;
+  border-radius: var(--radius-control);
 }
 .nav-item svg {
   width: 18px;
@@ -202,6 +202,37 @@ a:is(.tab, .view-segment, .nav-item):is(:hover, :focus-visible) {
 }
 .inline-action {
   color: var(--primary);
+  text-decoration: none;
+}
+a.inline-action {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-height);
+  padding: 5px 8px;
+  border-radius: var(--radius-control);
+  font-size: var(--control-font);
+  line-height: var(--control-line);
+  white-space: nowrap;
+}
+a.inline-action:hover {
+  background: var(--surface-secondary);
+  color: var(--primary);
+  text-decoration: none;
+}
+.dialog-close {
+  width: var(--control-height);
+  min-height: var(--control-height);
+  padding: 0;
+  flex: none;
+  color: var(--text-secondary);
+}
+.dialog-close:hover {
+  background: var(--surface-secondary);
+  color: var(--text);
+}
+.dialog-close svg {
+  width: 16px;
+  height: 16px;
 }
 .text-title {
   font-size: var(--item-font);
@@ -293,7 +324,7 @@ a:is(.tab, .view-segment, .nav-item):is(:hover, :focus-visible) {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  width: 240px;
+  width: 256px;
   max-width: 100%;
   min-height: var(--control-compact-height);
   padding: 0 10px;
@@ -444,35 +475,41 @@ a:is(.tab, .view-segment, .nav-item):is(:hover, :focus-visible) {
   justify-content: center;
   gap: 8px;
   min-height: var(--control-height);
-  padding: 7px 12px;
+  padding: 5px 12px;
   font-size: var(--control-font);
   line-height: var(--control-line);
+  border: 1px solid var(--primary);
   border-radius: var(--radius-control);
   background: var(--primary);
   color: var(--surface);
   text-decoration: none;
+  white-space: nowrap;
 }
 .primary-link:hover {
   background: var(--primary-hover);
+  border-color: var(--primary-hover);
   color: var(--surface);
+  text-decoration: none;
 }
 .secondary-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  min-height: var(--toolbar-height);
-  padding: 3px 10px;
+  min-height: var(--control-height);
+  padding: 5px 10px;
   background: var(--surface);
   border: 1px solid var(--control-border);
   border-radius: var(--radius-control);
   color: var(--text);
-  font: var(--control-compact-font)/var(--control-line) var(--font);
+  font: var(--control-font)/var(--control-line) var(--font);
   text-decoration: none;
+  white-space: nowrap;
 }
 .secondary-link:hover {
   background: var(--surface-secondary);
   color: var(--text);
+  text-decoration: none;
 }
 .reading-more > summary {
   display: flex;
@@ -1109,18 +1146,17 @@ select[multiple] {
   }
 }
 
-/* Toolbar actions use the compact desktop action size; fields retain their own height. */
-.toolbar button,
-.head-actions button,
-.pagination button,
+/* Graph and reading helper toolbars use the compact 28px toolbar height; list/dialog/form controls stay 32px. */
 .reader-toolbar button,
-.selection-actions button {
+.graph-controls button,
+.canvas-tools button,
+.pagination button {
   min-height: var(--toolbar-height);
   padding: 3px 10px;
   font-size: var(--control-compact-font);
   line-height: var(--control-line);
 }
-.toolbar .icon-only {
+:is(.reader-toolbar, .graph-controls, .canvas-tools) .icon-only {
   width: var(--toolbar-height);
   padding: 0;
 }
@@ -1130,7 +1166,17 @@ select[multiple] {
 
 /* Content destinations stay distinguishable from controls and plain names. */
 :is(
-  a[href]:not(.primary-link, .secondary-link, .nav-item, .tab, .view-segment, .external-icon),
+  a[href]:not(
+      .primary-link,
+      .secondary-link,
+      .inline-action,
+      .nav-item,
+      .tab,
+      .view-segment,
+      .external-icon,
+      .overview-number,
+      .overview-roster-count
+    ),
   .content-link,
   .text-title,
   .person-link,
@@ -1146,7 +1192,17 @@ select[multiple] {
   text-decoration-skip-ink: auto;
 }
 :is(
-  a[href]:not(.primary-link, .secondary-link, .nav-item, .tab, .view-segment, .external-icon),
+  a[href]:not(
+      .primary-link,
+      .secondary-link,
+      .inline-action,
+      .nav-item,
+      .tab,
+      .view-segment,
+      .external-icon,
+      .overview-number,
+      .overview-roster-count
+    ),
   .content-link,
   .text-title,
   .person-link,
@@ -1159,7 +1215,17 @@ select[multiple] {
   text-decoration-thickness: 2px;
 }
 :is(
-  a[href]:not(.primary-link, .secondary-link, .nav-item, .tab, .view-segment, .external-icon),
+  a[href]:not(
+      .primary-link,
+      .secondary-link,
+      .inline-action,
+      .nav-item,
+      .tab,
+      .view-segment,
+      .external-icon,
+      .overview-number,
+      .overview-roster-count
+    ),
   .content-link,
   .text-title,
   .person-link,
@@ -1169,6 +1235,14 @@ select[multiple] {
   .reading-document a
 ):active {
   color: var(--link-pressed);
+}
+.overview-views a[href] {
+  color: var(--text-secondary);
+  text-decoration: none;
+}
+.overview-views a[href]:is(:hover, :focus-visible) {
+  color: var(--primary-hover);
+  text-decoration: none;
 }
 :is(.content-link, .text-title, .person-link, .assignment-name, .source-link):is(
   :disabled,
@@ -1262,8 +1336,8 @@ select[multiple] {
   cursor: pointer;
 }
 .record-list .checkbox input {
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   padding: 0;
   cursor: inherit;
 }
@@ -1318,6 +1392,8 @@ button.person-avatar {
 button.person-avatar:disabled {
   cursor: default;
   opacity: 1;
+  background: var(--primary-soft);
+  color: var(--primary);
 }
 img[data-image-viewable] {
   cursor: zoom-in;
@@ -1711,7 +1787,7 @@ button.fact-hint:focus-visible {
   height: 14px;
   border: 1px solid currentColor;
   border-radius: 50%;
-  font: 600 11px/1 var(--font);
+  font: 600 var(--list-support-font)/1 var(--font);
 }
 .wb-hint-tip {
   position: fixed;

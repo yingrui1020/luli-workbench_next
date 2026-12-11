@@ -100,6 +100,18 @@ export function resolveWorkbenchRoute(hash, { legacyCatalog = false } = {}) {
   )
     view = defaults[module];
   if (['projects', 'agents'].includes(module)) view = module;
+  if (module === 'ontology' && view === 'review') {
+    const { module: _m, view: _v, ...rest } = params;
+    return {
+      ...rest,
+      module: 'agents',
+      view: 'agents',
+      agentTab: 'runs',
+      status: params.status || 'decision',
+      navSection: 'agents',
+      owner: 'agents',
+    };
+  }
   if (module === 'ontology' && view === 'sources') view = 'library';
   if (module === 'materials') {
     if (view === 'sources') view = 'library';

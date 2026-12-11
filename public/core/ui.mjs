@@ -116,13 +116,298 @@ export function mountTooltips(root, tip, { signal } = {}) {
   return hide;
 }
 
-export function trapDialogFocus(dialog, event) {
+export const CANONICAL_STATUSES = Object.freeze([
+  '待触发',
+  '排队中',
+  '进行中',
+  '审查中',
+  '已完成',
+  '部分完成',
+  '已取消',
+  '已停止',
+  '失败',
+]);
+
+const STATUS_ENTRIES = [
+  {
+    key: 'pending',
+    label: '待触发',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: '',
+    aliases: ['pending', 'idle', 'untriggered', '待触发', '未触发', '未开始', '等待触发'],
+  },
+  {
+    key: 'queued',
+    label: '排队中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+    aliases: ['queued', 'waiting', '排队中', '等待中', '等待跟进', '待执行', '待运行'],
+  },
+  {
+    key: 'running',
+    label: '进行中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+    aliases: [
+      'running',
+      'reading',
+      'triggered',
+      'active',
+      'collecting',
+      'syncing',
+      'in_progress',
+      'processing',
+      '进行中',
+      '执行中',
+      '采集中',
+      '同步中',
+      '获取中',
+      '读取资料',
+      '正在核对',
+      '正在核对原文',
+      '正在运行',
+      '运行中',
+      '处理中',
+    ],
+  },
+  {
+    key: 'reviewing',
+    label: '审查中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+    aliases: [
+      'reviewing',
+      'review',
+      'blocked',
+      'needs_decision',
+      'decision',
+      '审查中',
+      '独立审查中',
+      '复核中',
+      '待确认',
+      '待核对',
+      '待审核',
+      '需确认',
+    ],
+  },
+  {
+    key: 'completed',
+    label: '已完成',
+    tone: 'success',
+    badgeClass: 'badge is-success',
+    runStatusClass: 'is-done',
+    aliases: [
+      'completed',
+      'done',
+      'success',
+      'succeeded',
+      'passed',
+      'published',
+      'saved',
+      'finished',
+      '已完成',
+      '已发布',
+      '已核验',
+      '已处理',
+      '已完结',
+      '成功',
+      '完成',
+      '通过',
+    ],
+  },
+  {
+    key: 'partial',
+    label: '部分完成',
+    tone: 'warning',
+    badgeClass: 'badge is-warning',
+    runStatusClass: 'is-partial',
+    aliases: [
+      'partial',
+      'partially_completed',
+      'paused',
+      'degraded',
+      'warning',
+      '部分完成',
+      '三轮审查结束',
+      '部分成功',
+      '已暂停',
+      '待补全',
+    ],
+  },
+  {
+    key: 'cancelled',
+    label: '已取消',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-failed',
+    aliases: ['cancelled', 'canceled', 'skipped', 'aborted', '已取消', '取消', '已跳过'],
+  },
+  {
+    key: 'stopped',
+    label: '已停止',
+    tone: 'warning',
+    badgeClass: 'badge is-warning',
+    runStatusClass: 'is-failed',
+    aliases: [
+      'stopped',
+      'interrupted',
+      'terminated',
+      'halted',
+      '已停止',
+      '已中断',
+      '执行中断',
+      '已停止跟进',
+      '中断',
+      '停止',
+    ],
+  },
+  {
+    key: 'failed',
+    label: '失败',
+    tone: 'error',
+    badgeClass: 'badge is-error',
+    runStatusClass: 'is-failed',
+    aliases: [
+      'failed',
+      'error',
+      'errored',
+      'timeout',
+      'timed_out',
+      '失败',
+      '执行失败',
+      '获取失败',
+      '采集失败',
+      '出错',
+      '错误',
+      '异常',
+    ],
+  },
+];
+
+const STATUS_LOOKUP = new Map();
+for (const entry of STATUS_ENTRIES) {
+  const result = Object.freeze({
+    key: entry.key,
+    label: entry.label,
+    tone: entry.tone,
+    badgeClass: entry.badgeClass,
+    runStatusClass: entry.runStatusClass,
+  });
+  for (const alias of entry.aliases) {
+    STATUS_LOOKUP.set(alias.toLowerCase(), result);
+  }
+}
+
+export function normalizeStatus(raw, fallbackLabel = '') {
+  const tryLookup = value => {
+    if (value == null) return null;
+    const text = String(value).trim();
+    if (!text) return null;
+    return STATUS_LOOKUP.get(text.toLowerCase()) || null;
+  };
+  const matched = tryLookup(raw) || tryLookup(fallbackLabel);
+  if (matched) return matched;
+  const rawText = raw == null ? '' : String(raw).trim();
+  const fallbackText = fallbackLabel == null ? '' : String(fallbackLabel).trim();
+  if (rawText === 'none' || rawText === '未启用' || fallbackText === '未启用') {
+    return {
+      key: 'none',
+      label: '未启用',
+      tone: 'neutral',
+      badgeClass: 'badge',
+      runStatusClass: '',
+    };
+  }
+  return {
+    key: rawText || 'unknown',
+    label: fallbackText || rawText || '未记录',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: '',
+  };
+}
+
+let toastTimer = null;
+export function showToast(message, { duration = 2600, tone = '' } = {}) {
+  if (typeof document === 'undefined') return;
+  let node = document.getElementById('toast');
+  if (!node && document.body) {
+    node = document.createElement('div');
+    node.id = 'toast';
+    node.setAttribute('role', 'status');
+    node.setAttribute('aria-live', 'polite');
+    document.body.appendChild(node);
+  }
+  if (!node) return;
+  node.textContent = String(message ?? '');
+  node.classList.remove('show');
+  if (tone) node.dataset.tone = tone;
+  else delete node.dataset.tone;
+  node.classList.add('visible');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    node.classList.remove('visible');
+    delete node.dataset.tone;
+  }, duration);
+}
+
+const overlayClosers = new Set();
+export function registerOverlayCloser(fn) {
+  if (typeof fn !== 'function') return () => {};
+  overlayClosers.add(fn);
+  return () => overlayClosers.delete(fn);
+}
+
+export function closeTransientOverlays(root = typeof document !== 'undefined' ? document : null) {
+  for (const closer of overlayClosers) {
+    try {
+      closer();
+    } catch {}
+  }
+  if (!root) return;
+  const dialogSelectors = '#modal, #catalog-modal, dialog.rh-drawer, dialog[open]';
+  for (const dialog of root.querySelectorAll(dialogSelectors)) {
+    if (dialog.open && typeof dialog.close === 'function') {
+      try {
+        dialog.close();
+      } catch {}
+    }
+  }
+  for (const menu of root.querySelectorAll('.ontology-menu')) {
+    menu.hidden = true;
+    menu.classList.remove('open');
+  }
+  for (const trigger of root.querySelectorAll('.ontology-trigger[aria-expanded="true"]')) {
+    trigger.setAttribute('aria-expanded', 'false');
+  }
+  for (const details of root.querySelectorAll(
+    'details.list-columns[open], details.list-action-menu[open], details.list-more-menu[open], details.toolbar-popover[open]'
+  )) {
+    details.open = false;
+  }
+  root.body?.classList?.remove('image-preview-open');
+}
+
+export const dialogCloseButton = (label = '关闭', extra = '') =>
+  `<button type="button" class="icon-only dialog-close" aria-label="${escape(label)}" ${extra}>${icon('close')}</button>`;
+
+const focusTrapRegistry = new WeakMap();
+function handleDialogFocusTab(dialog, event) {
   if (event.key !== 'Tab' || event.defaultPrevented || isComposingKey(event) || !dialog.open)
     return;
   const nodes = [
     ...dialog.querySelectorAll('button,input,select,textarea,a[href],summary,[tabindex]'),
   ].filter(node => !node.disabled && node.tabIndex >= 0 && node.getClientRects().length);
   if (!nodes.length) return;
+  if (!dialog.contains(document.activeElement)) {
+    event.preventDefault();
+    (event.shiftKey ? nodes.at(-1) : nodes[0]).focus();
+    return;
+  }
   if (event.shiftKey && document.activeElement === nodes[0]) {
     event.preventDefault();
     nodes.at(-1).focus();
@@ -130,6 +415,50 @@ export function trapDialogFocus(dialog, event) {
     event.preventDefault();
     nodes[0].focus();
   }
+}
+
+export function trapDialogFocus(dialog, eventOrTrigger) {
+  if (!dialog) return () => {};
+  if (eventOrTrigger && typeof eventOrTrigger === 'object' && 'key' in eventOrTrigger) {
+    handleDialogFocusTab(dialog, eventOrTrigger);
+    return;
+  }
+  const triggerEl =
+    eventOrTrigger && typeof eventOrTrigger === 'object' && 'focus' in eventOrTrigger
+      ? eventOrTrigger
+      : typeof document !== 'undefined'
+        ? document.activeElement
+        : null;
+  let state = focusTrapRegistry.get(dialog);
+  if (state) {
+    if (triggerEl && triggerEl !== dialog && !dialog.contains(triggerEl)) {
+      state.triggerEl = triggerEl;
+    }
+    return state.cleanup;
+  }
+  state = {
+    triggerEl: triggerEl && triggerEl !== dialog && !dialog.contains(triggerEl) ? triggerEl : null,
+    cleanup: () => {},
+  };
+  const onKeydown = event => handleDialogFocusTab(dialog, event);
+  const onClose = () => {
+    const target = state.triggerEl;
+    state.triggerEl = null;
+    if (target?.isConnected && typeof target.focus === 'function') {
+      try {
+        target.focus({ preventScroll: true });
+      } catch {}
+    }
+  };
+  dialog.addEventListener('keydown', onKeydown);
+  dialog.addEventListener('close', onClose);
+  state.cleanup = () => {
+    dialog.removeEventListener('keydown', onKeydown);
+    dialog.removeEventListener('close', onClose);
+    focusTrapRegistry.delete(dialog);
+  };
+  focusTrapRegistry.set(dialog, state);
+  return state.cleanup;
 }
 const paths = {
   home: 'M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z',
