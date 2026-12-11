@@ -63,15 +63,20 @@ function sourceRow(ref, links, withExcerpt = true) {
       (ref.removedBy ? '依据已移除' : '依据当前不可读') +
       '</li>'
     );
-  const label =
-    '<span>' +
-    e(source.name) +
-    '</span><small>' +
-    e([source.versionLabel || 'v' + source.version, source.position].filter(Boolean).join(' · ')) +
-    '</small>';
-  const title = source.href
-    ? '<a data-route href="' + e(source.href) + '" class="pp-origin-link">' + label + '</a>'
-    : label;
+  const meta = [source.versionLabel || 'v' + source.version, source.position]
+    .filter(Boolean)
+    .join(' · ');
+  const title =
+    '<div class="pp-origin-head">' +
+    (source.href
+      ? '<a data-route href="' +
+        e(source.href) +
+        '" class="pp-origin-link">' +
+        e(source.name) +
+        '</a>'
+      : '<span class="pp-origin-name">' + e(source.name) + '</span>') +
+    (meta ? '<small class="pp-origin-meta">' + e(meta) + '</small>' : '') +
+    '</div>';
   const excerpt =
     withExcerpt || !source.href
       ? '<p>' + e(source.excerpt || '这个位置暂时没有可读摘录。') + '</p>'

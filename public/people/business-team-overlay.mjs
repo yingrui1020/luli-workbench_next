@@ -4,6 +4,43 @@ import { mountRelationCanvas } from '../ontology/relation-canvas.mjs';
 import { teamPeople } from './team-graph-model.mjs';
 import { portrait } from './graph-portraits.mjs';
 
+const CORE_NEIGHBOR_LIMIT = 24;
+const MIN_READABLE_ZOOM = 60;
+const TARGET_READABLE_ZOOM = 68;
+
+function pickCoreHiddenNodes(root, index, cards, config) {
+  if (config.showAllNodes) return [];
+  const direct = [];
+  for (const line of index.lines) {
+    const other = line.from === root ? line.to : line.to === root ? line.from : '';
+    if (other && other !== root) direct.push(other);
+  }
+  const uniqueDirect = [...new Set(direct)];
+  if (uniqueDirect.length <= CORE_NEIGHBOR_LIMIT) return [];
+  const keep = new Set([
+    root,
+    ...(config.selected || []),
+    ...(config.openRosters || []),
+    ...(config.pinned || []),
+    ...(config.branchState?.added || []),
+  ]);
+  const ranked = uniqueDirect
+    .filter(id => !keep.has(id))
+    .map(id => {
+      const card = cards.get(id);
+      const node = index.nodes.get(id);
+      const degree = index.neighbourhood.get(id)?.lines.size || 0;
+      const score =
+        (card ? 1000 + card.people.length * 10 : 0) +
+        (node?.kind === 'orgUnit' ? 200 : 0) +
+        degree * 5;
+      return { id, score };
+    })
+    .sort((a, b) => b.score - a.score);
+  const remainingSlots = Math.max(8, CORE_NEIGHBOR_LIMIT - Math.max(0, keep.size - 1));
+  return ranked.slice(remainingSlots).map(item => item.id);
+}
+
 export function mountBusinessOverlay(host, graph, config, notify, business) {
   const cards = new Map(),
     show = config.showRoster;
@@ -116,7 +153,23 @@ export function mountBusinessOverlay(host, graph, config, notify, business) {
     });
   }
   const activeCards = show && config.kinds.includes('person') ? cards : new Map();
+  const autoHidden = pickCoreHiddenNodes(graph.root, index, activeCards, config);
+  const initialHidden = [...new Set([...(config.branchState?.hidden || []), ...autoHidden])];
+  const branchState = autoHidden.length
+    ? {
+        ...(config.branchState || {}),
+        expanded: config.branchState?.expanded || [graph.root],
+        added: config.branchState?.added || [],
+        hidden: initialHidden,
+      }
+    : config.branchState;
+  const totalDirectCount = new Set(
+    index.lines
+      .map(line => (line.from === graph.root ? line.to : line.to === graph.root ? line.from : ''))
+      .filter(Boolean)
+  ).size;
   Object.assign(config, {
+    ...(branchState ? { branchState } : {}),
     rosterCards: activeCards,
     renderRosterCard: renderCard,
     renderPersonMark: (mark, id) => {
@@ -128,6 +181,18 @@ export function mountBusinessOverlay(host, graph, config, notify, business) {
       }
     },
   });
+  let enforcingZoom = false;
+  function enforceReadableZoom() {
+    if (enforcingZoom || !canvas || !scene) return;
+    if (scene.zoom > 0 && scene.zoom < MIN_READABLE_ZOOM) {
+      enforcingZoom = true;
+      try {
+        canvas.zoom(TARGET_READABLE_ZOOM / scene.zoom);
+      } finally {
+        enforcingZoom = false;
+      }
+    }
+  }
   canvas = mountRelationCanvas(host, config, index, config.typeLabels, model => {
     scene = model;
     if (member && (model.selected !== member.team || model.edge)) member = null;
@@ -139,8 +204,14 @@ export function mountBusinessOverlay(host, graph, config, notify, business) {
       rosterOpen: openTeams(),
       selected: member?.id || model.selected,
       memberTeam: member?.team,
+      coreFocus: {
+        total: totalDirectCount + 1,
+        hiddenCount: autoHidden.length,
+        showingAll: Boolean(config.showAllNodes),
+      },
     });
   });
+  enforceReadableZoom();
   function openTeams() {
     return [...activeCards.values()].filter(card => card.open).map(card => card.id);
   }
@@ -149,9 +220,14 @@ export function mountBusinessOverlay(host, graph, config, notify, business) {
     for (const card of activeCards.values()) size(card, next.has(card.id));
     if (member && !next.has(member.team)) member = null;
     canvas.resizeRosters(focus);
+    enforceReadableZoom();
   }
   return {
     ...canvas,
+    fit() {
+      canvas.fit();
+      enforceReadableZoom();
+    },
     setRosters,
     restart() {
       member = null;

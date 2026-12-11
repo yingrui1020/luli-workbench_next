@@ -1,4 +1,4 @@
-import { button as b, escape as e } from '../core/ui.mjs';
+import { button as b, escape as e, icon } from '../core/ui.mjs';
 import { branchContents, indexExploration } from '../ontology/exploration-relations.mjs';
 import { mountRelationCanvas } from '../ontology/relation-canvas.mjs';
 import { buildExplorationGraph } from '../ontology/knowledge-graph.mjs';
@@ -103,6 +103,7 @@ export function createTeamExplorer(ctx) {
     activePanel,
     opener = '',
     starting = false,
+    showAllNodes = false,
     sharedView = null;
   const scopes = () => state.data?.teamScopes || [];
   const opened = () => state.view === 'graph' && !!state.teamScope;
@@ -317,6 +318,11 @@ export function createTeamExplorer(ctx) {
           ? '所选人员或团队未出现在这版名册中，已显示当前范围的概览。'
           : '');
     if (inWorkspace) {
+      const quickOptions = [...(graph?.nodes.values() || [])]
+        .filter(n => n.id !== graph.root && n.name)
+        .slice(0, 300)
+        .map(n => '<option value="' + e(n.name) + '"></option>')
+        .join('');
       return (
         '<div class="project-layer-tools"><label class="checkbox"><input type="checkbox" data-team-control="overlay"' +
         (showRoster() ? ' checked' : '') +
@@ -324,7 +330,15 @@ export function createTeamExplorer(ctx) {
         (showRoster() && rosterTeams().length
           ? b('全部展开', 'team-rosters', '', 'inline-action')
           : '') +
-        '<details class="project-layer-settings"><summary>分工设置</summary><div class="graph-settings-panel"><div class="filter-group"><label>范围<select id="team-scope" data-team-control="scope">' +
+        '<input type="search" class="team-search-input" data-team-search list="team-graph-nodes-list" placeholder="搜索定位团队/人员" aria-label="搜索定位团队或人员">' +
+        '<datalist id="team-graph-nodes-list">' +
+        quickOptions +
+        '</datalist>' +
+        '<span class="small muted team-core-status" data-team-core-status hidden></span>' +
+        b('显示全部', 'team-density', 'data-team-density hidden', 'inline-action') +
+        '<details class="project-layer-settings"><summary>' +
+        icon('settings') +
+        '<span>分工设置</span></summary><div class="graph-settings-panel"><div class="filter-group"><label>范围<select id="team-scope" data-team-control="scope">' +
         choices(list, state.teamScope) +
         '</select></label>' +
         versions +
@@ -381,6 +395,11 @@ export function createTeamExplorer(ctx) {
           type: company ? 'company' : 'project',
         }) +
         '</div>';
+    const quickNodes = [...(graph?.nodes.values() || [])]
+      .filter(n => n.id !== graph.root && n.name)
+      .slice(0, 300)
+      .map(n => '<option value="' + e(n.name) + '"></option>')
+      .join('');
     return (
       '<section class="network-panel graph-workspace team-graph' +
       (dense() ? ' business-team-graph' : '') +
@@ -396,6 +415,12 @@ export function createTeamExplorer(ctx) {
       '</select></label>' +
       versions +
       knowledge +
+      '<input type="search" class="team-search-input" data-team-search list="team-graph-nodes-list" placeholder="搜索定位团队/人员" aria-label="搜索定位团队或人员">' +
+      '<datalist id="team-graph-nodes-list">' +
+      quickNodes +
+      '</datalist>' +
+      '<span class="small muted team-core-status" data-team-core-status hidden></span>' +
+      b('显示全部', 'team-density', 'data-team-density hidden', 'inline-action') +
       '</div></div><div class="head-actions">' +
       buttons +
       '</div></div>' +
@@ -854,6 +879,7 @@ export function createTeamExplorer(ctx) {
       relation: 'all',
       openRosters,
       showRoster: showRoster(),
+      showAllNodes,
       typeLabels: new Map(
         records()
           .filter(r => r.kind === 'type')
@@ -878,6 +904,7 @@ export function createTeamExplorer(ctx) {
         typeLabels: workspace.labels,
         openRosters,
         showRoster: showRoster(),
+        showAllNodes,
       });
       if (
         stored?.scope === graph.root &&
@@ -980,6 +1007,26 @@ export function createTeamExplorer(ctx) {
             : t + ' 个团队或板块 · ' + n + ' 位可见人员';
       const zoom = panel.querySelector('[data-team-zoom]');
       if (zoom) zoom.textContent = model.zoom + '%';
+      const coreStatus = panel.querySelector('[data-team-core-status]');
+      const densityBtn = panel.querySelector('[data-team-density]');
+      if (model.coreFocus && model.coreFocus.total > 25) {
+        const shown = model.visible.length;
+        if (coreStatus) {
+          coreStatus.hidden = false;
+          coreStatus.textContent = model.coreFocus.showingAll
+            ? `已显示全部 ${shown} 节点`
+            : `核心 ${shown} / ${model.coreFocus.total} 节点`;
+        }
+        if (densityBtn) {
+          densityBtn.hidden = false;
+          densityBtn.textContent = model.coreFocus.showingAll
+            ? '仅看核心节点'
+            : `显示全部 (${model.coreFocus.total})`;
+        }
+      } else {
+        if (coreStatus) coreStatus.hidden = true;
+        if (densityBtn) densityBtn.hidden = true;
+      }
       const selection = panel.querySelector('[data-team-selection]');
       if (selection)
         selection.textContent = model.edge
@@ -1019,6 +1066,28 @@ export function createTeamExplorer(ctx) {
         ]),
         notify
       );
+      if (last?.zoom > 0 && last.zoom < 60) {
+        canvas.zoom(68 / last.zoom);
+      }
+    }
+    const searchBox = panel.querySelector('[data-team-search]');
+    if (searchBox && !searchBox.dataset.boundTeamSearch) {
+      searchBox.dataset.boundTeamSearch = '1';
+      const locateByQuery = () => {
+        const q = searchBox.value.trim().toLocaleLowerCase();
+        if (!q || !graph) return;
+        const candidates = [...graph.nodes.values()].filter(n => n.id !== graph.root && n.name);
+        const exact = candidates.find(n => n.name.toLocaleLowerCase() === q);
+        const partial = exact || candidates.find(n => n.name.toLocaleLowerCase().includes(q));
+        if (partial) pick(partial.id, true);
+      };
+      searchBox.addEventListener('change', locateByQuery);
+      searchBox.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          locateByQuery();
+        }
+      });
     }
     if (!workspace && !valid && requestedOpen.length) {
       canvas.select(graph.nodes.has(focus) ? focus : graph.root);
@@ -1302,6 +1371,16 @@ export function createTeamExplorer(ctx) {
           document.querySelector('[data-action="team-rosters"]')?.focus({ preventScroll: true });
         }
       }
+    }
+    if (action === 'team-density') {
+      showAllNodes = !showAllNodes;
+      capture();
+      try {
+        if (key) sessionStorage.removeItem(key);
+      } catch {}
+      render();
+      document.querySelector('[data-team-density]')?.focus({ preventScroll: true });
+      return true;
     }
     if (action === 'team-toggle') canvas?.toggle(data.id);
     if (action === 'team-fit') canvas?.fit();

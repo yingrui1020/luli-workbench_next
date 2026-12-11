@@ -165,7 +165,7 @@
   width: 20px;
   height: 20px;
   font-size: var(--list-support-font);
-  line-height: 1;
+  line-height: var(--list-support-line);
 }
 .team-graph .graph-portrait.large {
   width: 36px;
@@ -234,22 +234,73 @@
 .project-layer-tools {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
   max-width: 100%;
 }
 .project-layer-tools .checkbox {
   display: inline-flex;
   align-items: center;
+  min-height: var(--toolbar-height);
   gap: 6px;
+  font-size: var(--control-font);
+}
+.project-layer-tools .inline-action,
+.project-layer-tools button {
+  min-height: var(--toolbar-height);
+  height: var(--toolbar-height);
+  padding: 0 8px;
+  font-size: var(--control-font);
+  line-height: var(--control-line);
+}
+.team-search-input {
+  height: var(--toolbar-height);
+  min-height: var(--toolbar-height);
+  width: 168px;
+  padding: 0 8px;
+  font-size: var(--control-font);
+  line-height: var(--control-line);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+}
+.team-core-status {
+  white-space: nowrap;
 }
 .project-layer-settings {
   position: relative;
 }
 .project-layer-settings > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--toolbar-height);
+  min-height: var(--toolbar-height);
+  padding: 0 10px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--control-font);
+  line-height: var(--control-line);
   cursor: pointer;
-  color: var(--selection-text);
-  line-height: var(--item-line);
+  list-style: none;
+  white-space: nowrap;
+}
+.project-layer-settings > summary::-webkit-details-marker,
+.project-layer-settings > summary::marker {
+  display: none;
+  content: '';
+}
+.project-layer-settings > summary svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.project-layer-settings > summary:hover,
+.project-layer-settings[open] > summary {
+  background: var(--surface-secondary);
 }
 .project-layer-settings .graph-settings-panel {
   top: 100%;

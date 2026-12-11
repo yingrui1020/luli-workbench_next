@@ -162,6 +162,20 @@ export function mountGroupedTeams(host, graph, config, notify) {
     rosterCards: cards,
     renderRosterCard: renderCard,
   });
+  const MIN_READABLE_ZOOM = 60;
+  const TARGET_READABLE_ZOOM = 68;
+  let enforcingZoom = false;
+  function enforceReadableZoom() {
+    if (enforcingZoom || !canvas || !scene) return;
+    if (scene.zoom > 0 && scene.zoom < MIN_READABLE_ZOOM) {
+      enforcingZoom = true;
+      try {
+        canvas.zoom(TARGET_READABLE_ZOOM / scene.zoom);
+      } finally {
+        enforcingZoom = false;
+      }
+    }
+  }
   canvas = mountRelationCanvas(
     host,
     config,
@@ -173,8 +187,13 @@ export function mountGroupedTeams(host, graph, config, notify) {
     ]),
     publish
   );
+  enforceReadableZoom();
   return {
     ...canvas,
+    fit() {
+      canvas.fit();
+      enforceReadableZoom();
+    },
     reveal(id, expand = true) {
       member = null;
       if (graph.nodes.get(id)?.kind === 'person') {

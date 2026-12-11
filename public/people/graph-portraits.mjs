@@ -7,7 +7,7 @@ export function portrait(person, name, large = false) {
     '<span class="person-avatar graph-portrait' +
     (large ? ' large' : '') +
     '" aria-hidden="true"' +
-    (person?.id ? ' data-portrait-id="' + e(person.id) + '"' : '') +
+    (person?.id && person.hasAvatar === true ? ' data-portrait-id="' + e(person.id) + '"' : '') +
     '>' +
     e(initial) +
     '</span>'

@@ -1,6 +1,16 @@
-import { escape as e, icon, searchAttributes, searchInput, onSearchInput } from '../core/ui.mjs';
+import {
+  escape as e,
+  icon,
+  searchAttributes,
+  searchInput,
+  onSearchInput,
+  normalizeStatus,
+  trapDialogFocus,
+} from '../core/ui.mjs';
+import { listActions, utilityButton } from '../core/list-controls.mjs';
 import { routeHash } from '../core/workbench-route.mjs';
-import { renderReadingMarkdown } from '../core/reading-markdown.mjs';
+import { documentHeadings, renderReadingMarkdown } from '../core/reading-markdown.mjs';
+import { readSwrCache, writeSwrCache, invalidateSwrCache } from '../core/workspace-cache.mjs';
 import { makeBrief } from './project-brief.mjs';
 import {
   addTimelineRecords,
@@ -25,12 +35,9 @@ import {
 } from './project-progress.mjs';
 
 const tabs = { overview: '项目进展', notes: '项目说明', context: '项目资料' };
-const phases = {
-  queued: '等待跟进',
-  running: '正在核对',
-  failed: '执行失败',
-  completed: '已完成',
-  cancelled: '已停止跟进',
+const runStatusBadge = raw => {
+  const st = normalizeStatus(raw);
+  return `<span class="${e(st.badgeClass)}">${e(st.label)}</span>`;
 };
 const projectHash = (id, params = {}) =>
   routeHash({ module: 'projects', view: 'projects', ...(id ? { id } : {}), ...params });
@@ -40,9 +47,9 @@ const action = (act, label, cls = 'secondary', extra = '') =>
   `<button type="button" data-act="${act}" class="${cls}" ${extra}>${e(label)}</button>`;
 const panel = (title, content, tools = '') =>
   `<section class="pd-panel"><header class="pd-panel-heading"><h2>${e(title)}</h2>${tools}</header>${content}</section>`;
-const box = text => `<div class="pp-empty"><p>${e(text)}</p></div>`;
+const box = (text, extra = '') => `<div class="pp-empty"><p>${e(text)}</p>${extra}</div>`;
 const badge = status =>
-  `<span class="pd-badge ${status === '进行中' ? 'active' : 'neutral'}">${e(status)}</span>`;
+  `<span class="badge ${status === '进行中' ? 'is-info' : ''}">${e(status)}</span>`;
 const selection = (values, id) =>
   values
     .map(v => `<option value="${e(v.id)}" ${v.id === id ? 'selected' : ''}>${e(v.name)}</option>`)
@@ -150,9 +157,11 @@ export function createProjects({ app, shell, isActive, navigate }) {
   }
   const find = (kind, id) => options[kind].find(item => item.id === id);
   const personHref = id => routeHash({ module: 'people', view: 'person', id });
-  const personLink = id => {
+  const personLink = (id, fallbackName = '') => {
+    if (!id) return '未指定';
     const who = find('person', id);
-    return who ? link(personHref(id), who.name, 'pp-person-link') : '未指定';
+    const name = who?.name || fallbackName;
+    return name ? link(personHref(id), name, 'pp-person-link') : '未指定';
   };
   const markdown = (text, prefix) =>
     renderReadingMarkdown(text, {
@@ -227,23 +236,45 @@ export function createProjects({ app, shell, isActive, navigate }) {
     const items = list.filter(
       x =>
         (!filters.status || filters.status === x.status) &&
-        (x.name + ' ' + (x.goal || '')).toLocaleLowerCase().includes(query)
+        (x.name + ' ' + (x.goal || '') + ' ' + (x.ownerName || ''))
+          .toLocaleLowerCase()
+          .includes(query)
     );
+    const countLabel =
+      items.length === list.length
+        ? `共 ${items.length} 个项目`
+        : `显示 ${items.length} / ${list.length} 个项目`;
     if (!items.length)
-      return box(list.length ? '没有符合条件的项目' : '还没有项目。新建项目后，就可以记录进展。');
+      return (
+        box(
+          list.length ? '没有符合条件的项目' : '还没有项目。新建项目后，就可以记录进展。',
+          list.length
+            ? action('reset-filters', '清除筛选条件', 'inline-action')
+            : action('new-project', '新建项目', 'secondary')
+        ) + (list.length ? `<footer class="pd-count">${e(countLabel)}</footer>` : '')
+      );
     return (
       '<div class="table-wrap"><table class="pd-table"><thead><tr><th>项目名称</th><th>当前进展</th><th>负责人</th><th>状态</th></tr></thead><tbody>' +
       items
         .map(
           x =>
-            `<tr><td>${link(ownerRoute(x), x.name, 'pd-name')}${x.goal ? '<small>' + e(x.goal) + '</small>' : ''}</td><td>${e(x.latest || (x.legacy ? '查看历史项目记录' : '尚无进展'))}</td><td>${personLink(x.owner)}</td><td>${badge(x.status)}</td></tr>`
+            `<tr><td>${link(ownerRoute(x), x.name, 'pd-name')}${x.goal ? '<small>' + e(x.goal) + '</small>' : ''}</td><td>${e(x.latest || (x.legacy ? '查看历史项目记录' : '尚无进展'))}</td><td>${personLink(x.owner, x.ownerName)}</td><td>${badge(x.status)}</td></tr>`
         )
         .join('') +
-      '</tbody></table></div>'
+      `</tbody></table></div><footer class="pd-count">${e(countLabel)}</footer>`
     );
+  }
+  function updateListResults() {
+    const host = page.querySelector('[data-project-results]');
+    if (host) host.innerHTML = listTable();
+    const reset = page.querySelector('[data-act="reset-filters"]');
+    if (reset && reset.closest('.pd-filterbar')) {
+      reset.hidden = !filters.query.trim() && !filters.status;
+    }
   }
   function listPage() {
     const from = find('source', route.fromSource);
+    const hasFilter = Boolean(filters.query.trim() || filters.status);
     const sourceBox = route.fromSource
       ? panel(
           '用于项目',
@@ -260,7 +291,7 @@ export function createProjects({ app, shell, isActive, navigate }) {
         id: 'project-list-query',
         attributes: 'data-list-query',
         value: filters.query,
-        placeholder: '搜索项目名称或目标',
+        placeholder: '搜索项目名称、目标或负责人',
         label: '搜索项目',
       }) +
       '</label><label class="pd-filter-field">状态<select aria-label="项目状态" data-list-status><option value="">全部状态</option>' +
@@ -268,23 +299,40 @@ export function createProjects({ app, shell, isActive, navigate }) {
         lifecycleStates.map(id => ({ id, name: id })),
         filters.status
       ) +
-      '</select></label></div><div class="pp-list-actions">' +
-      (list.length > 1 ? action('sort', '调整排序') : '') +
-      action('new-project', '新建项目', 'primary') +
-      '</div></div><section class="pd-panel" aria-label="项目列表" data-project-results>' +
+      '</select></label>' +
+      action('reset-filters', '重置', 'inline-action', hasFilter ? '' : 'hidden') +
+      '</div>' +
+      listActions({
+        tools: utilityButton('刷新列表', 'refresh-list', 'refresh', 'data-act="refresh-list"'),
+        secondary: list.length > 1 ? action('sort', '调整排序') : '',
+        primary: action('new-project', '新建项目', 'primary'),
+      }) +
+      '</div><section class="pd-panel" aria-label="项目列表" data-project-results>' +
       listTable() +
       '</section></div>'
     );
   }
   function notes() {
-    const owner = p.owner ? '负责人 ' + personLink(p.owner) : '';
+    const owner = p.owner ? '负责人 ' + personLink(p.owner, p.ownerName) : '';
     const duty = p.dutyReference;
+    const headings = p.brief ? documentHeadings(p.brief) : [];
+    const outline = headings.length
+      ? '<nav class="pp-outline" aria-label="项目说明目录"><h3>目录</h3>' +
+        headings
+          .map(
+            h =>
+              `<a href="#brief-${e(h.id)}" data-target="brief-${e(h.id)}" class="pp-outline-level-${Math.min(4, h.depth)}">${e(h.title)}</a>`
+          )
+          .join('') +
+        '</nav>'
+      : '';
+    const docBody = p.brief
+      ? `<div class="pp-sheet-inner"><article class="pp-document reading-document">${markdown(p.brief, 'brief')}</article>${outline}</div>`
+      : box('可以写下目标、范围、验收条件和分工。');
     return (
       panel(
         '项目说明',
-        '<article class="pp-document reading-document">' +
-          (p.brief ? markdown(p.brief, 'brief') : box('可以写下目标、范围、验收条件和分工。')) +
-          '</article>',
+        docBody,
         '<span class="pp-doc-owner">' + owner + '</span>' + action('brief', '编辑说明')
       ) +
       panel(
@@ -304,7 +352,7 @@ export function createProjects({ app, shell, isActive, navigate }) {
   }
   function runs() {
     const row = run =>
-      `<div class="project-reading-row"><div>${link(projectHash(p.id, { tab: 'context', run: run.id }), run.name, 'pd-name')}<small>${run.startedAt ? '开始于 ' + e(recordTime(run.startedAt)) : '排队于 ' + e(recordTime(run.queuedAt))}</small></div><span>${e(phases[run.status] || run.status)}</span></div>`;
+      `<div class="project-reading-row"><div>${link(projectHash(p.id, { tab: 'context', run: run.id }), run.name, 'pd-name')}<small>${run.startedAt ? '开始于 ' + e(recordTime(run.startedAt)) : '排队于 ' + e(recordTime(run.queuedAt))}</small></div>${runStatusBadge(run.status)}</div>`;
     return panel(
       '执行记录',
       p.runs.length
@@ -347,7 +395,7 @@ export function createProjects({ app, shell, isActive, navigate }) {
       .map(id => p.history.find(item => item.id === id))
       .filter(Boolean);
     const fields = [
-      ['状态', phases[run.status]],
+      ['状态', runStatusBadge(run.status), true],
       ['进入队列', recordTime(run.queuedAt)],
       ...(run.startedAt ? [['开始时间', recordTime(run.startedAt)]] : []),
       ...(run.finishedAt ? [['结束时间', recordTime(run.finishedAt)]] : []),
@@ -359,7 +407,9 @@ export function createProjects({ app, shell, isActive, navigate }) {
         '<div class="pd-prose"><h3>' +
           e(run.name) +
           '</h3><dl class="pd-facts">' +
-          fields.map(([k, v]) => '<dt>' + k + '</dt><dd>' + e(v) + '</dd>').join('') +
+          fields
+            .map(([k, v, rawHtml]) => '<dt>' + k + '</dt><dd>' + (rawHtml ? v : e(v)) + '</dd>')
+            .join('') +
           '<dt>依据</dt><dd>' +
           (run.removedBy
             ? '依据已移除'
@@ -420,8 +470,8 @@ export function createProjects({ app, shell, isActive, navigate }) {
     );
   }
   function timeline() {
-    const hints =
-      p.status === '进行中' ? (p.items || []).filter(row => row.state !== '已完成') : [];
+    const allItems = p.items || [];
+    const hints = p.status === '进行中' ? allItems.filter(row => row.state !== '已完成') : [];
     const reminder = hints.length
       ? '<details class="pp-reminder"><summary><span>跟进提示</span><small>' +
         hints.length +
@@ -429,19 +479,15 @@ export function createProjects({ app, shell, isActive, navigate }) {
         hints
           .map(row => '<li>' + link(projectHash(p.id, { item: row.id }), row.text) + '</li>')
           .join('') +
-        '</ul></details>'
-      : '';
-    return (
-      '<div class="pp-overview">' +
-      progressSurface(p, prefs, links(p)) +
-      reminder +
-      ((p.items || []).length
+        '</ul>' +
+        link(projectHash(p.id, { items: 1 }), '查看全部跟进事项', 'pd-more') +
+        '</details>'
+      : allItems.length
         ? '<div class="pp-secondary-nav">' +
-          link(projectHash(p.id, { items: 1 }), '查看跟进事项') +
+          link(projectHash(p.id, { items: 1 }), '查看跟进事项（' + allItems.length + '）') +
           '</div>'
-        : '') +
-      '</div>'
-    );
+        : '';
+    return '<div class="pp-overview">' + progressSurface(p, prefs, links(p)) + reminder + '</div>';
   }
   function detailPage() {
     const tab = currentTab(),
@@ -472,6 +518,7 @@ export function createProjects({ app, shell, isActive, navigate }) {
   function render() {
     const section = p?.status === '进行中' ? p.id : 'projects';
     shell.update({ module: 'projects', section }, '项目<span>/</span>' + e(p?.name || '项目列表'));
+    document.title = (p?.name || '项目列表') + ' · 陆离工作台';
     page.innerHTML =
       '<p role="status" data-project-message hidden></p>' + (p ? detailPage() : listPage());
   }
@@ -485,9 +532,25 @@ export function createProjects({ app, shell, isActive, navigate }) {
     persist();
     return true;
   }
-  async function load({ locate = true } = {}) {
+  async function load({ locate = true, skipCache = false } = {}) {
     const seq = ++epoch;
     const params = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
+    const cacheKey = params.id
+      ? `projects:detail:${params.id}:${params.tab || 'overview'}`
+      : 'projects:list';
+    if (!skipCache && !params.fromSource) {
+      const swr = await readSwrCache(cacheKey, { maxAgeMs: 120000 }).catch(() => null);
+      if (swr?.data && isActive() && seq === epoch) {
+        if (swr.data.list) list = swr.data.list;
+        if (swr.data.options) Object.assign(options, swr.data.options);
+        route = params;
+        p = params.id ? swr.data.detail || null : null;
+        if (!params.id || p) {
+          if (locate && route.entry) reveal(route.entry);
+          render();
+        }
+      }
+    }
     const wanted = [
       ...(params.id ? ['person', 'knowledge'] : []),
       ...(params.fromSource ? ['source'] : []),
@@ -504,6 +567,12 @@ export function createProjects({ app, shell, isActive, navigate }) {
       refreshMenu(),
     ]);
     if (!isActive() || seq !== epoch) return;
+    wanted.forEach((k, n) => (options[k] = values[n].items));
+    if (!params.id && list.some(x => x.owner && !x.ownerName) && !options.person.length) {
+      const people = await api('/options?kind=person').catch(() => ({ items: [] }));
+      if (!isActive() || seq !== epoch) return;
+      options.person = people.items || [];
+    }
     const saved = history.state?.projectTimeline;
     if (saved && saved.id === params.id) {
       for (const [key, value] of Object.entries(saved.choices))
@@ -515,9 +584,13 @@ export function createProjects({ app, shell, isActive, navigate }) {
       history.replaceState(other, '', location.href);
       persist();
     }
-    wanted.forEach((k, n) => (options[k] = values[n].items));
     route = params;
     p = detail;
+    void writeSwrCache(cacheKey, {
+      data: params.id
+        ? { detail, list, options: { person: options.person, knowledge: options.knowledge } }
+        : { list, options: { person: options.person } },
+    });
     const found = locate && route.entry && reveal(route.entry);
     render();
     if (found)
@@ -539,6 +612,7 @@ export function createProjects({ app, shell, isActive, navigate }) {
     edited = true;
   };
   function openForm(type, title, body, submitLabel) {
+    const triggerEl = document.activeElement;
     closeDialog();
     dialogType = type;
     baseVersion = p?.version;
@@ -546,9 +620,10 @@ export function createProjects({ app, shell, isActive, navigate }) {
     pendingRequest = null;
     editing = null;
     edited = false;
-    dialog.innerHTML = `<form><header class="pd-dialog-head"><h2 id="project-dialog-title">${e(title)}</h2>${action('cancel', '关闭', 'icon-only', 'aria-label="关闭"')}</header><div class="pd-dialog-body">${body}<p class="form-error" role="alert" hidden></p></div><footer>${action('cancel', '取消')}<button type="submit" class="primary">${e(submitLabel)}</button></footer></form>`;
+    dialog.innerHTML = `<form><header class="pd-dialog-head"><h2 id="project-dialog-title">${e(title)}</h2>${action('cancel', '关闭', 'icon-only dialog-close', 'aria-label="关闭" title="关闭"')}</header><div class="pd-dialog-body">${body}<p class="form-error" role="alert" hidden></p></div><footer>${action('cancel', '取消')}<button type="submit" class="primary">${e(submitLabel)}</button></footer></form>`;
     dialog.querySelector('header [data-act=cancel]').innerHTML = icon('close');
     dialog.showModal();
+    trapDialogFocus(dialog, triggerEl);
   }
   async function mount(value, label, kinds = ['person', 'knowledge']) {
     const host = dialog.querySelector('[data-md-host]');
@@ -564,9 +639,9 @@ export function createProjects({ app, shell, isActive, navigate }) {
     });
   }
   const personSelect = id =>
-    '<label>负责人<select name="owner"><option value="">未指定</option>' +
+    '<div class="pd-form-field"><label for="project-owner-select">负责人</label><select id="project-owner-select" name="owner"><option value="">未指定</option>' +
     selection(options.person, id) +
-    '</select></label>';
+    '</select></div>';
   async function openProgress(id) {
     const entry = id ? p.history.find(e => e.id === id) : null,
       inputs = progressInputs(p, id);
@@ -626,20 +701,21 @@ export function createProjects({ app, shell, isActive, navigate }) {
       if (current !== epoch || !isActive()) return;
       options.person = result.items;
       const body =
-        '<label>项目名称<input name="name" required maxlength="150" autofocus></label>' +
+        '<div class="pd-form-field"><label for="project-name-input">项目名称</label><input id="project-name-input" name="name" required maxlength="150" autofocus></div>' +
         personSelect('') +
-        '<label>初始状态<select name="status"><option>进行中</option><option>待启动</option></select></label><label>项目说明</label><div data-md-host></div>';
+        '<div class="pd-form-field"><label for="project-status-select">初始状态</label><select id="project-status-select" name="status"><option>进行中</option><option>待启动</option></select></div>' +
+        '<div class="pd-form-field"><span id="project-brief-label" class="pd-field-label">项目说明</span><div data-md-host aria-labelledby="project-brief-label"></div></div>';
       openForm('create', '新建项目', body, '创建项目');
       await mount(makeBrief({}).brief, '项目说明正文');
     } else if (type === 'brief') {
       openForm(
         type,
         '编辑项目说明',
-        '<label>项目名称<input name="name" maxlength="150" required value="' +
+        '<div class="pd-form-field"><label for="project-name-input">项目名称</label><input id="project-name-input" name="name" maxlength="150" required value="' +
           e(p.name) +
-          '"></label>' +
+          '"></div>' +
           personSelect(p.owner) +
-          '<div data-md-host></div>',
+          '<div class="pd-form-field"><span id="project-brief-label" class="pd-field-label">项目说明</span><div data-md-host aria-labelledby="project-brief-label"></div></div>',
         '保存说明'
       );
       await mount(p.brief, '项目说明正文');
@@ -813,6 +889,7 @@ export function createProjects({ app, shell, isActive, navigate }) {
       if (pendingRequest?.signature !== signature)
         pendingRequest = { signature, id: crypto.randomUUID() };
       const result = await api('/' + cmd, { ...input, operationId: pendingRequest.id });
+      void invalidateSwrCache('projects:');
       closeDialog();
       if (type === 'create' || type === 'attach-existing') {
         await refreshMenu();
@@ -824,7 +901,7 @@ export function createProjects({ app, shell, isActive, navigate }) {
           (prefs.expanded[id] ??= {})[result.eventId] = true;
           persist();
         }
-        await load({ locate: false });
+        await load({ locate: false, skipCache: true });
         announce(type === 'suggestion' ? '建议已提交，等待本体核对。' : '已保存');
       }
     } catch (error) {
@@ -892,7 +969,8 @@ export function createProjects({ app, shell, isActive, navigate }) {
         expectedVersion: p.version,
         operationId: crypto.randomUUID(),
       });
-      await load({ locate: false });
+      void invalidateSwrCache('projects:');
+      await load({ locate: false, skipCache: true });
       if (focus) {
         const el = page.querySelector(focus) || page.querySelector('[data-progress-filter]');
         el?.focus({ preventScroll: true });
@@ -909,6 +987,23 @@ export function createProjects({ app, shell, isActive, navigate }) {
       id = node.dataset.id;
     if (name === 'cancel') {
       if (!busy) closeDialog();
+      return;
+    }
+    if (name === 'refresh-list') {
+      void invalidateSwrCache('projects:');
+      await load({ locate: false, skipCache: true });
+      announce('项目列表已刷新');
+      return;
+    }
+    if (name === 'reset-filters') {
+      filters.query = '';
+      filters.status = '';
+      const qInput = page.querySelector('#project-list-query');
+      if (qInput) qInput.value = '';
+      const statusSel = page.querySelector('[data-list-status]');
+      if (statusSel) statusSel.value = '';
+      updateListResults();
+      qInput?.focus();
       return;
     }
     if (name === 'sort') {
@@ -998,7 +1093,9 @@ export function createProjects({ app, shell, isActive, navigate }) {
       return;
     if (a.dataset.target) {
       event.preventDefault();
-      document.getElementById(a.dataset.target)?.focus();
+      const targetEl = document.getElementById(a.dataset.target);
+      targetEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      targetEl?.focus({ preventScroll: true });
       return;
     }
     const target = new URLSearchParams(a.hash.slice(1));
@@ -1026,7 +1123,7 @@ export function createProjects({ app, shell, isActive, navigate }) {
   });
   onSearchInput(page, '#project-list-query', input => {
     filters.query = input.value;
-    page.querySelector('[data-project-results]').innerHTML = listTable();
+    updateListResults();
   });
   onSearchInput(dialog, '[data-source-search]', input => {
     const q = input.value.trim().toLocaleLowerCase();
@@ -1039,7 +1136,7 @@ export function createProjects({ app, shell, isActive, navigate }) {
   app.addEventListener('change', event => {
     if (event.target.matches('[data-list-status]')) {
       filters.status = event.target.value;
-      page.querySelector('[data-project-results]').innerHTML = listTable();
+      updateListResults();
     }
     if (event.target.matches('[data-progress-filter]')) {
       prefs.keyOnly[p.id] = event.target.checked;

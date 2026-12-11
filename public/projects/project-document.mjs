@@ -115,7 +115,7 @@ export function createProjectDocument(context, preview) {
   function location() {
     return (
       '<nav class="org-location org-project-location" aria-label="当前项目">' +
-      link('项目列表', { type: 'project' }) +
+      link('项目分工', { type: 'project' }) +
       '<span aria-hidden="true">/</span><strong>' +
       e(book.name) +
       '</strong></nav>'
@@ -123,7 +123,7 @@ export function createProjectDocument(context, preview) {
   }
   function tabs() {
     return (
-      '<nav class="view-segments org-doc-tabs" aria-label="分工详情">' +
+      '<nav class="overview-views org-doc-tabs" aria-label="分工详情">' +
       [
         ['分工信息', false],
         ['属性', true],
@@ -132,10 +132,7 @@ export function createProjectDocument(context, preview) {
           link(
             name,
             { ...target, tab: isProperties ? 'properties' : null },
-            'class="view-segment' +
-              (properties === isProperties ? ' active' : '') +
-              '"' +
-              (properties === isProperties ? ' aria-current="page"' : '')
+            properties === isProperties ? 'aria-current="page"' : ''
           )
         )
         .join('') +

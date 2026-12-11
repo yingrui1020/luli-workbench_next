@@ -1,19 +1,40 @@
-import { escape as e, field, select, icon, searchInput } from '../core/ui.mjs';
+import {
+  escape as e,
+  field,
+  select,
+  icon,
+  searchInput,
+  normalizeStatus,
+  trapDialogFocus,
+} from '../core/ui.mjs';
 import { plainMarkdown, renderReadingMarkdown } from '../core/reading-markdown.mjs';
 import { createProjectDocument } from '../projects/project-document.mjs';
 import { projectMarkdown, sourceLine } from '../projects/project-document-model.mjs';
-import { listActions } from '../core/list-controls.mjs';
+import { actionMenu, listActions, mountListControls } from '../core/list-controls.mjs';
+import { readSwrCache, writeSwrCache, invalidateSwrCache } from '../core/workspace-cache.mjs';
 import { personAvatar, mountPersonAvatars } from './person-avatar.mjs';
 
 const title = { project: '项目分工', company: '公司组织', pending: '待核对' };
-const status = {
-  review: '待核对',
-  saved: '已处理',
+const orgRunSummaryNote = {
   empty: '未找到明确分工',
   unchanged: '所选原文无变化',
-  running: '正在核对原文',
-  failed: '执行中断',
 };
+const orgRunStatusBadge = raw => {
+  const mapped =
+    raw === 'empty' || raw === 'unchanged'
+      ? normalizeStatus('completed')
+      : normalizeStatus(raw, '已完成');
+  const note = orgRunSummaryNote[raw] || '';
+  return (
+    '<span class="' +
+    e(mapped.badgeClass) +
+    '">' +
+    e(mapped.label) +
+    '</span>' +
+    (note ? ' <span class="small muted">' + e(note) + '</span>' : '')
+  );
+};
+const recentOrgRevalidations = new Map();
 const kindTitle = {
   node: '目录',
   duty: '项目角色',
@@ -610,15 +631,24 @@ function companyPersonnel({
       ),
     ];
   });
-  const bulk = upper
-    ? '<span role="status" class="muted" data-org-selected></span>' +
-      btn('clear-members', '清空', '', 'inline-action') +
-      btn(
-        'group-members',
-        '批量分组',
-        'data-org-has-targets="' + Boolean(targets.length) + '" disabled'
-      )
-    : '';
+  const bulkActions = listActions({
+    leading: upper
+      ? '<span role="status" class="muted" data-org-selected hidden>已选 0 人</span>' +
+        btn('clear-members', '清空', 'hidden', 'inline-action')
+      : '',
+    secondary: upper
+      ? btn(
+          'group-members',
+          '批量分组',
+          'data-org-has-targets="' +
+            Boolean(targets.length) +
+            '" title="' +
+            (targets.length ? '先勾选下方成员后再分组' : '请先在左侧新增目标组织') +
+            '" disabled'
+        )
+      : '',
+    primary: btn('add-membership', '添加成员'),
+  });
   const heading = upper ? '部门成员' : '成员';
   const filters =
     '<div class="org-member-filters">' +
@@ -653,7 +683,7 @@ function companyPersonnel({
     ) +
     section(
       heading,
-      actions(bulk, btn('add-membership', '添加成员')),
+      bulkActions,
       filters +
         organizationTable(
           heading,
@@ -1050,25 +1080,47 @@ export async function organizationWorkspace({
   const requestedDay = /^\d{4}-\d{2}-\d{2}$/.test(route.on || '') ? route.on : '';
   if (requestedDay && requestedType !== 'project') params.set('leadersOn', requestedDay);
   if (!classic) params.set('pending', requestedType === 'pending' ? 'details' : 'count');
-  let data = await api('org/directory?' + params);
-  let organizations = data.organizations || [];
-  if (
-    !classic &&
-    requestedType === 'company' &&
-    !data.book &&
-    data.books.some(v => v.type === 'company')
-  ) {
-    const first = organizations[0] || data.books.find(v => v.type === 'company');
-    params.set('bookId', first.bookId || first.id);
-    data = await api('org/directory?' + params);
-  } else if (!classic && data.book?.type === 'company') {
-    const organizationParams = new URLSearchParams({
-      pending: 'organizations',
-      ...(requestedDay ? { leadersOn: requestedDay } : {}),
-    });
-    organizations = (await api('org/directory?' + organizationParams)).organizations || [];
+  if (!classic && requestedType === 'company' && !route.bookId) {
+    params.set('type', 'company');
+    params.set('includeDefault', '1');
+  }
+  const fetchOrgDirectory = async () => {
+    let result = await api('org/directory?' + params);
+    let orgs = result.organizations;
+    if (
+      !classic &&
+      requestedType === 'company' &&
+      !result.book &&
+      result.books?.some(v => v.type === 'company')
+    ) {
+      const first = (orgs || [])[0] || result.books.find(v => v.type === 'company');
+      const fallbackParams = new URLSearchParams(params);
+      fallbackParams.set('bookId', first.bookId || first.id);
+      result = await api('org/directory?' + fallbackParams);
+      if (Array.isArray(result.organizations)) orgs = result.organizations;
+    } else if (!classic && result.book?.type === 'company' && !Array.isArray(orgs)) {
+      const organizationParams = new URLSearchParams({
+        pending: 'organizations',
+        ...(requestedDay ? { leadersOn: requestedDay } : {}),
+      });
+      orgs = (await api('org/directory?' + organizationParams)).organizations || [];
+    }
+    return { ...result, organizations: orgs || [] };
+  };
+  const cacheKey = `people:org:${classic ? 'classic' : 'modern'}:${requestedType}:${params.toString()}`;
+  const swr = await readSwrCache(cacheKey, { maxAgeMs: 120000 }).catch(() => null);
+  let data;
+  let usedCache = false;
+  if (swr?.data) {
+    data = swr.data;
+    usedCache = true;
+  } else {
+    data = await fetchOrgDirectory();
+    if (!live()) return;
+    void writeSwrCache(cacheKey, { data });
   }
   if (!live()) return;
+  let organizations = [...(data.organizations || [])];
   const b = data.book,
     items = data.items || [],
     nodes = items.filter(v => v.kind === 'node'),
@@ -1535,7 +1587,7 @@ export async function organizationWorkspace({
     .map(
       j =>
         '<p>' +
-        e(status[j.status] || j.status) +
+        orgRunStatusBadge(j.status) +
         ' · ' +
         j.total +
         ' 项' +
@@ -1689,7 +1741,7 @@ export async function organizationWorkspace({
     if (isReview) context.push({ name: '分工核对' });
     const crumbs = [
       link(
-        route.returnReview ? '返回待核对' : '项目列表',
+        route.returnReview ? '返回待核对' : '项目分工',
         route.returnReview ? reviewList : { type: 'project' }
       ),
       ...context.map(({ name, node, record }, index) =>
@@ -1848,13 +1900,23 @@ export async function organizationWorkspace({
   const agentButton = integrated ? btn('assist', '人员分工 Agent') : '';
   const more =
     b && !classic
-      ? '<details class="org-more"><summary class="secondary">更多' +
-        icon('down') +
-        '</summary><div>' +
-        btn('configure', '导入专用名单', '', 'inline-action') +
-        (b.sourceId ? btn('run', '核对原表更新', '', 'inline-action') : '') +
-        (company ? '' : btn('rename-book', '重命名', '', 'inline-action')) +
-        '</div></details>'
+      ? actionMenu({
+          id: 'org-more-menu',
+          label: '更多操作',
+          items: [
+            '<button type="button" role="menuitem" class="inline-action" data-org="configure">导入专用名单</button>',
+            ...(b.sourceId
+              ? [
+                  '<button type="button" role="menuitem" class="inline-action" data-org="run">核对原表更新</button>',
+                ]
+              : []),
+            ...(company
+              ? []
+              : [
+                  '<button type="button" role="menuitem" class="inline-action" data-org="rename-book">重命名</button>',
+                ]),
+          ].join(''),
+        })
       : '';
   const currentOrg = selectedPath[0]?.id;
   if (!classic && company)
@@ -1890,8 +1952,10 @@ export async function organizationWorkspace({
         : company
           ? organizationSwitch
           : link('返回项目分工', { type }, 'class="catalog-back"')) +
-      actions(more, company ? agentButton : '');
-  const reviews = (data.reviews || [])
+      listActions({ secondary: more + (company ? agentButton : '') });
+  const reviewEntries = data.reviews || [];
+  const reviewBooks = [...new Map(reviewEntries.map(({ book }) => [book.id, book.name])).entries()];
+  const reviews = reviewEntries
     .map(({ book, item, jobId, lead }) => {
       const target = {
         type: book.type,
@@ -1906,11 +1970,38 @@ export async function organizationWorkspace({
       const context = [item?.section, item?.unit, item?.scope, item?.role]
         .filter(Boolean)
         .join(' / ');
+      const leadHeadline = (() => {
+        const text = String(lead?.note || '').trim();
+        if (!text) return '业务资料中的分工线索';
+        const first = text.split(/[。\n]/)[0].trim();
+        return first.length > 48 ? first.slice(0, 48) + '…' : first;
+      })();
+      const headingText = context || leadHeadline;
+      const searchBlob = [
+        book.name,
+        headingText,
+        item?.verdict?.reason,
+        lead?.note,
+        names(item?.previous?.persons),
+        names(item?.persons),
+        ...(item?.unresolved || []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLocaleLowerCase();
       return (
-        '<article class="org-duty"><p class="muted">' +
+        '<article class="org-duty" data-review-book="' +
+        e(book.id) +
+        '" data-review-kind="' +
+        (item ? 'diff' : 'lead') +
+        '" data-review-search="' +
+        e(searchBlob) +
+        '"><div class="org-duty-body reading-article"><p class="muted">' +
         e(book.name) +
-        '</p><h3>' +
-        e(context || '业务资料中的分工线索') +
+        ' · <span class="badge">' +
+        (item ? '名单变更' : '分工线索') +
+        '</span></p><h3>' +
+        e(headingText) +
         '</h3>' +
         (item
           ? '<p><strong>现有人员</strong> ' +
@@ -1928,26 +2019,49 @@ export async function organizationWorkspace({
           '查看原文',
           '<ul>' + rawLinks(item?.evidence || lead?.evidence, href(reviewList).slice(1)) + '</ul>'
         ) +
+        '</div><div class="org-duty-actions">' +
         link('核对', target, 'class="secondary-link"') +
-        '</article>'
+        '</div></article>'
       );
     })
     .join('');
+  const reviewFilterBar = reviewEntries.length
+    ? '<div class="workspace-filter list-filter-row org-review-filters"><div class="filter-controls">' +
+      searchInput({
+        placeholder: '搜索名册、人员或线索说明',
+        label: '搜索待核对记录',
+        attributes: 'data-org-review-search',
+      }) +
+      (reviewBooks.length > 1
+        ? '<select data-org-review-book aria-label="按名册筛选"><option value="">全部名册</option>' +
+          reviewBooks
+            .map(([id, name]) => '<option value="' + e(id) + '">' + e(name) + '</option>')
+            .join('') +
+          '</select>'
+        : '') +
+      '<select data-org-review-kind aria-label="按类型筛选"><option value="">全部类型</option><option value="diff">名单变更</option><option value="lead">分工线索</option></select>' +
+      '</div><div class="list-actions"><span class="small muted" data-org-review-count>共 ' +
+      reviewEntries.length +
+      ' 条</span></div></div>'
+    : '';
   const body =
     type === 'pending'
-      ? '<section class="materials-panel org-review-list">' +
+      ? reviewFilterBar +
+        '<section class="materials-panel org-review-list">' +
         (reviews || '<p class="org-empty">当前没有待核对的记录。</p>') +
+        '<p class="org-empty" data-org-review-empty hidden>没有符合条件的待核对记录。</p>' +
         '</section>'
       : b
         ? (classic || company
             ? '<div class="materials-reading-actions org-book-heading' +
-              (!classic ? ' org-workspace-toolbar' : '') +
+              (!classic ? ' org-workspace-toolbar workspace-filter' : '') +
               '">' +
               bookHeading +
               '</div>'
-            : projectDocument
-              ? projectDocument.location()
-              : projectTrail()) +
+            : '<div class="materials-reading-actions org-book-heading org-workspace-toolbar">' +
+              (projectDocument ? projectDocument.location() : projectTrail()) +
+              listActions({ secondary: more + agentButton }) +
+              '</div>') +
           '<div class="split org-split"><aside class="org-directory"><div class="org-directory-heading"><h2>' +
           (company ? '组织层级' : '分工目录') +
           '</h2>' +
@@ -1975,25 +2089,59 @@ export async function organizationWorkspace({
           '">' +
           detail +
           '</article></div>'
-        : '<div class="list-toolbar"><h2>' +
-          title[type] +
-          '</h2>' +
+        : '<div class="workspace-filter list-filter-row"><div class="filter-controls">' +
+          searchInput({
+            placeholder: company ? '搜索组织名称' : '搜索项目名称',
+            label: company ? '搜索组织' : '搜索项目分工',
+            attributes: 'data-org-book-search',
+          }) +
+          '</div>' +
           listActions({ secondary: agentButton, primary: newBook }) +
           '</div><section class="materials-panel">' +
           (books.length
             ? organizationTable(
                 title[type],
-                [company ? '组织名称' : '项目名称', '操作'],
+                [company ? '组织名称' : '项目名称', '名单来源', '版本', '操作'],
                 books.map(v => [
-                  link(v.name, { type, bookId: v.id }, 'class="text-title"'),
-                  link(
-                    company ? '查看组织' : '查看分工',
-                    { type, bookId: v.id },
-                    'class="inline-action"'
+                  '<span data-org-book-name="' +
+                    e(v.name.toLocaleLowerCase()) +
+                    '">' +
+                    link(v.name, { type, bookId: v.id }, 'class="text-title content-link"') +
+                    '</span>',
+                  v.sourceId
+                    ? v.follow
+                      ? '已关联来源 · 自动跟进'
+                      : '已关联来源'
+                    : '<span class="muted">手工维护</span>',
+                  v.version ? '第 ' + e(v.version) + ' 版' : '初始版本',
+                  actions(
+                    btn(
+                      'rename-list-book',
+                      '重命名',
+                      itemAttr(v.id) + ' aria-label="重命名 ' + e(v.name) + '"',
+                      'inline-action'
+                    ),
+                    ...(v.sourceId
+                      ? [
+                          btn(
+                            'run-list-book',
+                            '核对更新',
+                            itemAttr(v.id) + ' aria-label="核对更新 ' + e(v.name) + '"',
+                            'inline-action'
+                          ),
+                        ]
+                      : [])
                   ),
                 ]),
                 ''
-              )
+              ) +
+              '<p class="org-empty" data-org-books-empty hidden>没有匹配的' +
+              (company ? '组织' : '项目分工') +
+              '。</p><footer class="materials-pagination"><span data-org-books-count>共 ' +
+              books.length +
+              ' 个' +
+              (company ? '组织' : '项目分工') +
+              '</span></footer>'
             : '<p class="org-empty">' +
               (company ? '还没有公司组织。' : '还没有项目分工。') +
               '</p>') +
@@ -2008,8 +2156,9 @@ export async function organizationWorkspace({
     search +
     body +
     '</div>';
+  mountListControls(app);
   projectDocument?.mount();
-  document.title = b?.name || '组织与分工';
+  document.title = (b?.name || '组织与分工') + ' · 陆离工作台';
   mountPersonAvatars(app);
   const overviewPanel = app.querySelector('.team-overview-panel');
   const teamPortraits = overviewPanel && fitTeamPortraits(overviewPanel, groupedPeople);
@@ -2055,7 +2204,6 @@ export async function organizationWorkspace({
       el.focus();
     }
   };
-  const moreMenu = app.querySelector('.org-more');
   const filter = app.querySelector('[data-org-filter]');
   const dateField = filter?.querySelector('[name="on"]');
   const knowledge = app.querySelector('[data-org-knowledge]');
@@ -2082,7 +2230,19 @@ export async function organizationWorkspace({
       reload();
     }
   }
+  if (usedCache && Date.now() - (recentOrgRevalidations.get(cacheKey) || 0) > 2000) {
+    recentOrgRevalidations.set(cacheKey, Date.now());
+    void fetchOrgDirectory()
+      .then(fresh => {
+        if (closed || !live()) return;
+        const changed = JSON.stringify(fresh) !== JSON.stringify(data);
+        void writeSwrCache(cacheKey, { data: fresh });
+        if (changed && !dialog?.open && !dirty) refresh();
+      })
+      .catch(() => {});
+  }
   function modal(name, content, submit, handler, footer = '') {
+    const triggerEl = document.activeElement;
     const box = document.createElement('dialog');
     box.className = 'org-dialog';
     box.setAttribute('aria-labelledby', 'org-dialog-title');
@@ -2090,7 +2250,7 @@ export async function organizationWorkspace({
       '<form><header class="modal-head"><h2 id="org-dialog-title">' +
       e(name) +
       '</h2>' +
-      btn('cancel', '×', 'aria-label="关闭"', 'icon-only') +
+      btn('cancel', icon('close'), 'aria-label="关闭" title="关闭"', 'icon-only dialog-close') +
       '</header><div class="modal-body fields">' +
       feedback +
       content +
@@ -2138,17 +2298,22 @@ export async function organizationWorkspace({
       }
     };
     box.showModal();
+    trapDialogFocus(box, triggerEl);
     mountPersonAvatars(box);
     return box;
   }
-  const cmd = (action, values) =>
-    api('org/command', {
+  const cmd = async (action, values) => {
+    const result = await api('org/command', {
       ...values,
       action,
-      bookId: b?.id,
-      version: b?.version,
+      bookId: values.bookId ?? b?.id,
+      version: values.version ?? b?.version,
       operationId: values.operationId || crypto.randomUUID(),
     });
+    void invalidateSwrCache('people:org:');
+    recentOrgRevalidations.clear();
+    return result;
+  };
   const go = values => {
     dialog?.close();
     const next = href(values);
@@ -2200,10 +2365,55 @@ export async function organizationWorkspace({
     const noTargets = app.querySelector('[data-org-no-targets]');
     if (noTargets) noTargets.hidden = !selected.size;
     group.disabled = !selected.size || !targets.length;
-    group.title = !targets.length ? '请先在左侧新增目标组织' : !selected.size ? '请先勾选成员' : '';
+    group.title = !targets.length
+      ? '请先在左侧新增目标组织'
+      : !selected.size
+        ? '先勾选下方成员后再分组'
+        : '';
+  }
+  function filterBooks() {
+    const query = (app.querySelector('[data-org-book-search]')?.value || '')
+      .trim()
+      .toLocaleLowerCase();
+    const rows = [...app.querySelectorAll('[data-org-book-name]')];
+    let shown = 0;
+    for (const row of rows) {
+      const match = !query || row.dataset.orgBookName.includes(query);
+      row.closest('tr').hidden = !match;
+      if (match) shown++;
+    }
+    const empty = app.querySelector('[data-org-books-empty]');
+    if (empty) empty.hidden = !rows.length || shown > 0;
+    const count = app.querySelector('[data-org-books-count]');
+    if (count) count.textContent = '共 ' + shown + ' 个' + (company ? '组织' : '项目分工');
+  }
+  function filterReviews() {
+    const query = (app.querySelector('[data-org-review-search]')?.value || '')
+      .trim()
+      .toLocaleLowerCase();
+    const bookId = app.querySelector('[data-org-review-book]')?.value || '';
+    const kind = app.querySelector('[data-org-review-kind]')?.value || '';
+    const cards = [...app.querySelectorAll('.org-duty[data-review-book]')];
+    let shown = 0;
+    for (const card of cards) {
+      const match =
+        (!bookId || card.dataset.reviewBook === bookId) &&
+        (!kind || card.dataset.reviewKind === kind) &&
+        (!query || (card.dataset.reviewSearch || '').includes(query));
+      card.hidden = !match;
+      if (match) shown++;
+    }
+    const empty = app.querySelector('[data-org-review-empty]');
+    if (empty) empty.hidden = !cards.length || shown > 0;
+    const count = app.querySelector('[data-org-review-count]');
+    if (count) count.textContent = '共 ' + shown + ' 条';
   }
   function changeMemberSelection(event) {
     const box = event.target;
+    if (box.matches('[data-org-review-book], [data-org-review-kind]')) {
+      filterReviews();
+      return;
+    }
     if (box.matches('[data-org-switch]')) {
       location.hash = box.value;
       return;
@@ -2249,6 +2459,8 @@ export async function organizationWorkspace({
   }
   function memberSearch(event) {
     if (event.target.matches('[data-org-member-search]')) filterMembers();
+    else if (event.target.matches('[data-org-book-search]')) filterBooks();
+    else if (event.target.matches('[data-org-review-search]')) filterReviews();
   }
   function departmentTeams(department) {
     return nodes
@@ -3004,9 +3216,37 @@ export async function organizationWorkspace({
     }
     const el = event.target.closest('[data-org]');
     if (!el || el.disabled) return;
-    if (moreMenu?.contains(el)) moreMenu.open = false;
     const action = el.dataset.org;
     try {
+      if (action === 'rename-list-book') {
+        const targetBook = books.find(v => v.id === el.dataset.id);
+        if (!targetBook) return;
+        modal(
+          '重命名',
+          field(company ? '组织名称' : '项目名称', 'name', targetBook.name, { required: true }),
+          '保存',
+          async f => {
+            await cmd('configure', {
+              ...targetBook,
+              bookId: targetBook.id,
+              version: targetBook.version,
+              name: f.get('name'),
+              type,
+            });
+            go({ type });
+          }
+        );
+        return;
+      }
+      if (action === 'run-list-book') {
+        const targetBook = books.find(v => v.id === el.dataset.id);
+        if (!targetBook) return;
+        el.disabled = true;
+        await api('org/run', { bookId: targetBook.id });
+        void invalidateSwrCache('people:org:');
+        go({ type, bookId: targetBook.id, tab: 'review' });
+        return;
+      }
       if (projectDocument && action === 'add-node') {
         editProjectStructure();
         return;
@@ -3040,6 +3280,7 @@ export async function organizationWorkspace({
       if (action === 'run') {
         el.disabled = true;
         await api('org/run', { bookId: b.id });
+        void invalidateSwrCache('people:org:');
         go({ ...base, node: activeNode?.id, tab: 'review' });
         return;
       }
@@ -3532,24 +3773,6 @@ export async function organizationWorkspace({
   app.addEventListener('click', clicked);
   app.addEventListener('change', changeMemberSelection);
   app.addEventListener('input', memberSearch);
-  if (moreMenu) {
-    document.addEventListener(
-      'click',
-      event => {
-        if (moreMenu.open && !moreMenu.contains(event.target)) moreMenu.open = false;
-      },
-      { signal: controller.signal }
-    );
-    document.addEventListener(
-      'keydown',
-      event => {
-        if (event.key !== 'Escape' || !moreMenu.open || dialog?.open) return;
-        moreMenu.open = false;
-        moreMenu.querySelector('summary').focus();
-      },
-      { signal: controller.signal }
-    );
-  }
   if (memberTeamFilter?.value) filterMembers();
   else syncMemberSelection();
   filter?.addEventListener('submit', applyFilter);
