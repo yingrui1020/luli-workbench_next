@@ -325,7 +325,7 @@ const transitions = {
   failed: ['queued'],
   stopped: ['queued'],
   interrupted: ['queued'],
-  waiting: ['queued'],
+  waiting: ['queued', 'stopped'],
 };
 
 const RUN_SNAPSHOT_KEYS = ['baseRecords', 'sourceVersions', 'materialManifest', 'sharedPeople'];

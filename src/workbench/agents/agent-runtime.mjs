@@ -1409,7 +1409,11 @@ export class AgentRuntime {
     const run = this.repo.getRun(id),
       active = this.controls.get(id);
     if (input.action === 'stop' || input.action === 'takeover') {
-      if (!ACTIVE_STATES.includes(run.status)) return run;
+      if (
+        !ACTIVE_STATES.includes(run.status) &&
+        !(input.action === 'stop' && run.status === 'waiting')
+      )
+        return run;
       if (active) {
         active.stopped = true;
         await active.session?.interrupt().catch(() => {});

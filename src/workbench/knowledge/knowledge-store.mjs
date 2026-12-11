@@ -457,7 +457,7 @@ export class KnowledgeStore extends Store {
         book.type === 'project' &&
         !hasLedger(book.id, String(bookVersion), 'section', team.id)
       )
-        fail('请先用 read_organization 读完引用时的板块正文', 409);
+        fail(`请先用 read_organization 读完引用时的板块正文（sectionId: ${team.id}）`, 409);
       if (
         !retained &&
         requiresRead &&

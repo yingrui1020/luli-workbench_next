@@ -1703,10 +1703,10 @@ const server = http.createServer(async (req, res) => {
       const input = await body(req);
       if (
         !Array.isArray(input?.ids) ||
-        input.ids.length > 100 ||
+        input.ids.length > 1000 ||
         input.ids.some(id => typeof id !== 'string')
       )
-        throw new AppError('每次最多可核对 100 条资料记录');
+        throw new AppError('每次最多可核对 1000 条资料记录');
       return json(
         res,
         200,

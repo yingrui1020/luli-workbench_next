@@ -1703,7 +1703,7 @@ export class BatchOrchestrator {
           '/v1/collection-tasks?' + new URLSearchParams({ offset: 0, limit: 10 })
         );
         const busy = (recentTasks?.items || []).some(task =>
-          ['queued', 'running', 'waiting'].includes(task?.phase)
+          ['queued', 'running', 'waiting'].includes(task?.phase || task?.step1?.status)
         );
         this.agent.adaptive.setCollectionBusy(busy);
       } catch {}

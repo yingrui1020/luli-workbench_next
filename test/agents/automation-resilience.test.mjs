@@ -359,3 +359,44 @@ test('BatchOrchestrator recover re-queues interrupted extraction runs but skips 
   assert.equal(agent.repo.getRun(extRun.id).status, 'queued');
   assert.equal(agent.repo.getRun(pubRun.id).status, 'interrupted');
 });
+
+test('agent.control stop transitions waiting runs to stopped so stale waiting runs can unblock lanes', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luli-stop-waiting-'));
+  const store = new KnowledgeStore(dir);
+  store.mutate({
+    operationId: 'test-stop-waiting-ops',
+    expectedGeneration: store.publication().generation,
+    action: 'upsert',
+    record: {
+      id: 'ops',
+      kind: 'ontology',
+      name: '运营本体',
+      body: '## 已纳入业务\n\n纸灯展业务',
+      constructionMode: 'manual',
+    },
+  });
+  store.saveSource({ id: 'doc-w1', ontologyId: 'ops', title: '待停止测试资料' });
+  const agent = new KnowledgeAgent(
+    store,
+    { synchronize: async () => null },
+    {
+      codeRoot: process.cwd(),
+      automatic: false,
+      executor: async () => ({ text: '' }),
+    }
+  );
+  t.after(() => {
+    agent.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const run = agent.repo.createRun({
+    ontologyId: 'ops',
+    sourceIds: ['doc-w1'],
+    trigger: 'manual',
+  });
+  agent.repo.updateRun(run.id, { status: 'running' });
+  agent.repo.updateRun(run.id, { status: 'waiting', phase: '等待处理' });
+  const stopped = await agent.control(run.id, { action: 'stop' });
+  assert.equal(stopped.status, 'stopped');
+});
