@@ -42,6 +42,8 @@ function toast(text) {
 }
 
 export function createHome({ app, shell, navigate, isActive }) {
+  app.innerHTML =
+    '<div data-home-page></div><dialog class="home-dialog" id="home-dialog"></dialog>';
   const today0 = beijingTodayStr();
   let state = {
     mode: 'day',
@@ -53,7 +55,6 @@ export function createHome({ app, shell, navigate, isActive }) {
     editingReport: false,
     reportDraft: '',
     savingReport: false,
-    savingConfig: false,
     loading: false,
     error: '',
   };
@@ -63,7 +64,7 @@ export function createHome({ app, shell, navigate, isActive }) {
   let unbindCharts = null;
   let activeEditor = null;
   let tooltipEl = null;
-  let dialogEl = null;
+  let dialogEl = app.querySelector('#home-dialog');
 
   function ensureChrome() {
     if (!tooltipEl || !tooltipEl.isConnected) {
@@ -73,10 +74,10 @@ export function createHome({ app, shell, navigate, isActive }) {
       document.body.appendChild(tooltipEl);
     }
     if (!dialogEl || !dialogEl.isConnected) {
-      dialogEl = document.createElement('dialog');
+      dialogEl = app.querySelector('#home-dialog') || document.createElement('dialog');
       dialogEl.className = 'home-dialog';
       dialogEl.id = 'home-dialog';
-      app.appendChild(dialogEl);
+      if (!dialogEl.isConnected) app.appendChild(dialogEl);
     }
   }
 
@@ -175,7 +176,6 @@ export function createHome({ app, shell, navigate, isActive }) {
             ${dateControls}
           </div>
           <div class="home-actions">
-            <button type="button" class="secondary" data-home-act="open-config">${icon('settings')}<span>自动更新配置</span></button>
             <button type="button" class="secondary" data-home-act="open-export">导出 Markdown</button>
             <button type="button" class="secondary" data-home-act="refresh">${icon('refresh')}<span>刷新</span></button>
           </div>
@@ -251,7 +251,7 @@ export function createHome({ app, shell, navigate, isActive }) {
         <span class="home-config-item"><span class="home-dot ${auto.overviewAutoEnabled ? 'is-on' : 'is-idle'}"></span>综述自动更新 <strong>${auto.overviewAutoEnabled ? '开' : '关'}</strong></span>
         <span class="home-config-item"><span class="home-dot ${auto.orgBooks?.autoFollowCount > 0 ? 'is-on' : 'is-idle'}"></span>名册跟进 <strong>${auto.orgBooks?.autoFollowCount || 0}/${auto.orgBooks?.total || 0} 册</strong></span>
       </div>
-      <button type="button" class="home-link-btn" data-home-act="open-config">调整配置 →</button>
+      <a class="home-link-btn" href="#module=materials&view=collections">前往采集管理 →</a>
     </section>`;
 
     const focusBarHtml = `<div class="home-focus-bar" data-focus-bar>
@@ -429,7 +429,7 @@ export function createHome({ app, shell, navigate, isActive }) {
     if (!pageHost) {
       pageHost = document.createElement('div');
       pageHost.dataset.homePage = '';
-      app.prepend(pageHost);
+      app.replaceChildren(pageHost, dialogEl);
     }
     pageHost.innerHTML = `${renderHeader()}<div class="home-body">${mainHtml}</div>`;
 
@@ -453,138 +453,6 @@ export function createHome({ app, shell, navigate, isActive }) {
           },
         });
       }
-    }
-  }
-
-  async function openConfigDialog() {
-    ensureChrome();
-    let sync = overview?.automation?.syncSettings;
-    try {
-      sync = await apiGet('/materials/api/sync-settings');
-    } catch {}
-    const global = sync?.schedule?.global || {
-      enabled: false,
-      days: [1, 2, 3, 4, 5],
-      time: '08:00',
-      catchUpMissedDay: true,
-    };
-    const follow = sync?.ontologyFollowUp || {
-      enabled: false,
-      ontologyId: overview?.automation?.step2OntologyId || '',
-      concurrencyMode: 'auto',
-      deferPendingGaps: true,
-      updateOverview: false,
-      guardOversized: true,
-      maxAutoBlocks: 800,
-      maxAutoImages: 30,
-    };
-    const ontologies = overview?.automation?.ontologies || [];
-    const freqMode = !global.enabled ? 'manual' : global.days?.length === 7 ? 'daily' : 'workdays';
-
-    dialogEl.innerHTML = `<form data-home-config-form>
-      <div class="home-dialog-head">
-        <h2>自动更新与提炼配置</h2>
-        <button type="button" class="icon-only" data-home-dialog="close" aria-label="关闭">${icon('close')}</button>
-      </div>
-      <div class="home-dialog-body">
-        <div class="home-form-section">
-          <h3>资料定时更新</h3>
-          <div class="home-form-row">
-            <label class="field"><span>执行频率</span>
-              <select name="frequency">
-                <option value="workdays"${freqMode === 'workdays' ? ' selected' : ''}>工作日每天</option>
-                <option value="daily"${freqMode === 'daily' ? ' selected' : ''}>每天</option>
-                <option value="manual"${freqMode === 'manual' ? ' selected' : ''}>仅手动</option>
-              </select>
-            </label>
-            <label class="field"><span>北京时间</span>
-              <input type="time" name="time" value="${e(global.time || '08:00')}">
-            </label>
-          </div>
-          <label class="checkbox"><input type="checkbox" name="catchUp"${global.catchUpMissedDay ? ' checked' : ''}><span>错过执行时间时，当天恢复后补跑一次</span></label>
-        </div>
-
-        <div class="home-form-section">
-          <h3>更新后自动提炼到本体</h3>
-          <label class="checkbox"><input type="checkbox" name="followEnabled"${follow.enabled ? ' checked' : ''}><span>资料采集验收完成后自动触发知识提炼</span></label>
-          <div class="home-form-row">
-            <label class="field"><span>目标本体</span>
-              <select name="followOntology">
-                ${ontologies.map(o => `<option value="${e(o.id)}"${o.id === follow.ontologyId ? ' selected' : ''}>${e(o.name)}</option>`).join('')}
-              </select>
-            </label>
-            <label class="field"><span>调度并发</span>
-              <select name="concurrencyMode">
-                <option value="auto"${follow.concurrencyMode !== 'single' ? ' selected' : ''}>按需并发</option>
-                <option value="single"${follow.concurrencyMode === 'single' ? ' selected' : ''}>单一队列</option>
-              </select>
-            </label>
-          </div>
-          <label class="checkbox"><input type="checkbox" name="deferPendingGaps"${follow.deferPendingGaps !== false ? ' checked' : ''}><span>存在待补项的资料暂缓自动提炼</span></label>
-          <label class="checkbox"><input type="checkbox" name="updateOverview"${follow.updateOverview ? ' checked' : ''}><span>本批整理并发布完成后，自动更新业务综述</span></label>
-        </div>
-        <p class="home-empty-hint">如需按文档/群聊/会议单独设置计划，可前往 <a class="home-link-btn" href="#module=materials&view=collections" data-home-dialog="close">采集管理 →</a></p>
-      </div>
-      <div class="home-dialog-foot">
-        <button type="button" class="secondary" data-home-dialog="close">取消</button>
-        <button type="submit" class="primary" data-home-config-submit>保存配置</button>
-      </div>
-    </form>`;
-    dialogEl.dataset.syncVersion = String(sync?.version ?? '');
-    dialogEl.showModal();
-  }
-
-  async function submitConfigForm(form) {
-    if (state.savingConfig) return;
-    state.savingConfig = true;
-    const submitBtn = form.querySelector('[data-home-config-submit]');
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      const current = await apiGet('/materials/api/sync-settings');
-      const { session: dataSession } = await apiGet('/materials/api/session');
-      const fd = new FormData(form);
-      const freq = fd.get('frequency');
-      const time = String(fd.get('time') || '08:00');
-      const globalPlan =
-        freq === 'manual'
-          ? { enabled: false, days: [], catchUpMissedDay: fd.has('catchUp') }
-          : {
-              enabled: true,
-              days: freq === 'daily' ? [0, 1, 2, 3, 4, 5, 6] : [1, 2, 3, 4, 5],
-              time,
-              catchUpMissedDay: fd.has('catchUp'),
-            };
-      const priorFollow = current.ontologyFollowUp || {};
-      const payload = {
-        version: current.version,
-        schedule: { global: globalPlan },
-        ontologyFollowUp: {
-          ...priorFollow,
-          enabled: fd.has('followEnabled'),
-          ontologyId: String(fd.get('followOntology') || priorFollow.ontologyId || ''),
-          concurrencyMode: fd.get('concurrencyMode') === 'single' ? 'single' : 'auto',
-          deferPendingGaps: fd.has('deferPendingGaps'),
-          updateOverview: fd.has('updateOverview'),
-        },
-      };
-      const res = await fetch('/materials/api/sync-settings', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-luli-data-session': dataSession,
-        },
-        body: JSON.stringify(payload),
-      });
-      const result = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(result.error || '配置保存失败');
-      dialogEl.close();
-      toast('自动更新配置已保存');
-      await loadOverview();
-    } catch (error) {
-      toast(error.message || '保存配置失败');
-    } finally {
-      state.savingConfig = false;
-      if (submitBtn) submitBtn.disabled = false;
     }
   }
 
@@ -710,8 +578,6 @@ export function createHome({ app, shell, navigate, isActive }) {
       }
     } else if (act === 'scroll-todos') {
       app.querySelector('#home-todos')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    } else if (act === 'open-config') {
-      openConfigDialog();
     } else if (act === 'open-export') {
       openExportDialog();
     } else if (act === 'refresh') {
@@ -751,13 +617,6 @@ export function createHome({ app, shell, navigate, isActive }) {
       if (state.end < state.start) state.start = state.end;
       loadOverview();
     }
-  });
-
-  app.addEventListener('submit', event => {
-    const form = event.target.closest?.('[data-home-config-form]');
-    if (!form) return;
-    event.preventDefault();
-    submitConfigForm(form);
   });
 
   return {

@@ -378,14 +378,15 @@ export async function homeOverview(
     }
   }
 
-  // Include project follow-up runs if present
+  // Include project follow-up runs if present (timestamps live inside JSON body)
   if (tableExists(db, 'goal_runs')) {
-    const gRows = db
-      .prepare('SELECT updated_at FROM goal_runs WHERE updated_at >= ? AND updated_at < ?')
-      .all(fromUtc, toUtc);
+    const gRows = db.prepare('SELECT body FROM goal_runs').all();
     const projAg = agentStatsMap.get('project-agent');
     for (const gr of gRows) {
-      const bj = toBeijingDayAndHour(gr.updated_at);
+      const parsed = safeJson(gr.body);
+      const stamp = parsed?.updatedAt || parsed?.createdAt || '';
+      if (!stamp || stamp < fromUtc || stamp >= toUtc) continue;
+      const bj = toBeijingDayAndHour(stamp);
       if (!bj) continue;
       const key = range.mode === 'day' ? String(bj.hour).padStart(2, '0') : bj.day;
       const bucket = bucketMap.get(key);

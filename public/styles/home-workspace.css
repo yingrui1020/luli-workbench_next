@@ -1051,35 +1051,6 @@
   border-top: 1px solid var(--border);
 }
 
-.home-form-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
-  background: var(--table-heading);
-  border: 1px solid var(--row-border);
-  border-radius: var(--radius-panel);
-}
-
-.home-form-section h3 {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.home-form-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.home-form-row label.field {
-  min-width: 140px;
-  flex: 1;
-}
-
 .home-export-pre {
   margin: 0;
   padding: 12px 14px;

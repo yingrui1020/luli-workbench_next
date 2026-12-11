@@ -2718,6 +2718,19 @@ dialog::backdrop {
 .nav-module-toggle {
   font-weight: 500;
 }
+.nav-module-leaf {
+  font-weight: 500;
+  color: var(--text);
+  text-decoration: none;
+}
+.nav-module-leaf:hover {
+  background: var(--surface-secondary);
+  text-decoration: none;
+}
+.nav-module-leaf.is-current {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
 .nav-module-toggle > svg:last-child {
   margin-left: auto;
   width: 12px;

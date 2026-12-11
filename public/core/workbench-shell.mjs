@@ -22,7 +22,7 @@ export function createWorkbenchShell(
       .map(module => {
         const current = active.module === module.id;
         if (!module.sections.length)
-          return `<a class="nav-item ${current ? 'active' : ''}" data-shell-module="${module.id}" href="${e(hrefFor(module.id, module.id))}" ${current ? 'aria-current="page"' : ''}>${icon(module.icon)}<span>${module.name}</span></a>`;
+          return `<div class="shell-nav-group"><a class="nav-item nav-module-leaf${current ? ' is-current' : ''}" data-shell-module="${module.id}" href="${e(hrefFor(module.id, module.id))}" ${current ? 'aria-current="page"' : ''}>${icon(module.icon)}<span>${module.name}</span></a></div>`;
         return `<div class="shell-nav-group"><button class="nav-item nav-module-toggle ${current ? 'is-current' : ''}" id="${module.id}-navigation-toggle" data-shell-toggle="${module.id}" aria-label="${module.name}" aria-expanded="${expanded[module.id]}" aria-controls="${module.id}-nav">${icon(module.icon)}<span>${module.name}</span>${icon('down')}</button><div class="shell-subnav" id="${module.id}-nav" ${expanded[module.id] ? '' : 'hidden'}>${module.sections.map(([section, label]) => `<a class="nav-item nav-child ${current && active.section === section ? 'active' : ''}" id="${module.id === 'ontology' ? 'primary-' : 'primary-' + module.id + '-'}${e(section)}" data-shell-module="${module.id}" data-shell-section="${e(section)}" href="${e(hrefFor(module.id, section))}" ${current && active.section === section ? 'aria-current="page"' : ''}>${e(label)}${module.id === 'agents' && section === 'agents' && active.pending ? `<span class="badge" aria-label="${active.pending} 条待确认">${active.pending}</span>` : ''}</a>`).join('')}</div></div>`;
       })
       .join('');
@@ -139,7 +139,8 @@ export function createWorkbenchShell(
         group?.sections.find(([id]) => id === (route.navSection || route.view))?.[1] ||
         group?.name ||
         '工作台';
-      const page = this[owner].querySelector('[data-project-page]') || this[owner];
+      const page =
+        this[owner].querySelector('[data-project-page], [data-home-page]') || this[owner];
       page.innerHTML =
         '<header class="workspace-heading"><section class="page-head"><h1>' +
         e(label) +
@@ -150,7 +151,8 @@ export function createWorkbenchShell(
       frame.classList.toggle('knowledge-expanded', value);
     },
     failure(owner, message) {
-      const page = this[owner].querySelector('[data-project-page]') || this[owner];
+      const page =
+        this[owner].querySelector('[data-project-page], [data-home-page]') || this[owner];
       page.innerHTML = `<section class="workspace"><h1>页面暂时无法读取</h1><p class="form-error" role="alert">${e(message)}</p>${b('重试', 'shell-retry')}</section>`;
     },
   };

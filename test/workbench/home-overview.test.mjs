@@ -105,7 +105,26 @@ function createAgentFixtureDb() {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+    CREATE TABLE goal_runs (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      body TEXT NOT NULL
+    );
   `);
+
+  db.prepare(
+    'INSERT INTO goal_runs(id, project_id, source_id, revision, status, body) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(
+    'goal-run-1',
+    'goal-1',
+    'doc-1',
+    1,
+    'completed',
+    JSON.stringify({ createdAt: '2026-04-10T03:00:00.000Z', updatedAt: '2026-04-10T03:05:00.000Z' })
+  );
 
   db.prepare(
     'INSERT INTO agent_runs(id, ontology, status, created_at, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?)'
@@ -259,7 +278,8 @@ test('homeOverview combines metrics, token splits, agent ranking, todos, and rep
 
   assert.equal(data.dataUnavailable, false);
   assert.equal(data.totals.syncTotal, 2);
-  assert.equal(data.totals.runs, 1);
+  assert.equal(data.totals.runs, 2);
+  assert.equal(data.buckets[11].runs, 1);
   assert.equal(data.totals.totalTokens, 150000);
   assert.equal(data.totals.cachedInputTokens, 135000);
   assert.equal(data.totals.freshTokens, 15000);
