@@ -430,6 +430,12 @@
   white-space: nowrap;
 }
 
+.home-workspace .home-link-btn[hidden],
+.home-workspace button.home-link-btn[hidden],
+.home-workspace a.home-link-btn[hidden] {
+  display: none;
+}
+
 .home-workspace .home-link-btn:hover,
 .home-workspace a.home-link-btn[href]:hover,
 .home-workspace button.home-link-btn:hover {

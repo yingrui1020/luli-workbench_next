@@ -414,19 +414,43 @@ export function bindHomeChartInteractions(root, tooltip, overview, { getSelected
   function updateFocusBar(idx) {
     const bar = root.querySelector('[data-focus-bar]');
     if (!bar) return;
-    const b = buckets[idx];
-    if (!b) return;
     const titleEl = bar.querySelector('[data-focus-title]');
     const syncEl = bar.querySelector('[data-focus-sync]');
     const runsEl = bar.querySelector('[data-focus-runs]');
     const tokEl = bar.querySelector('[data-focus-tokens]');
+    const clearBtn = bar.querySelector('[data-focus-clear]');
     const drillBtn = bar.querySelector('[data-focus-drill]');
-    if (titleEl) titleEl.textContent = b.titleLabel;
-    if (syncEl) syncEl.textContent = `${b.syncTotal} 份`;
-    if (runsEl) runsEl.textContent = `${b.runs} 次 · ${b.activeAgents}/${totalAgents} 活跃`;
+    const hintEl = bar.querySelector('[data-focus-hint]');
+    const sel = getSelected();
+    const b = idx >= 0 ? buckets[idx] : null;
+    if (b) {
+      if (titleEl) titleEl.textContent = b.titleLabel;
+      if (syncEl) syncEl.textContent = `${b.syncTotal} 份`;
+      if (runsEl) runsEl.textContent = `${b.runs} 次 · ${b.activeAgents}/${totalAgents} 活跃`;
+      if (tokEl)
+        tokEl.textContent = `${formatTokensCompact(b.totalTokens)}（非缓存 ${formatTokensCompact(b.freshTokens)}）`;
+      if (drillBtn) {
+        drillBtn.dataset.drillDate = b.date;
+        drillBtn.hidden = false;
+      }
+      if (clearBtn) clearBtn.hidden = sel < 0;
+      if (hintEl) hintEl.hidden = true;
+      return;
+    }
+    const t = overview.totals || {};
+    const isDay = overview.range?.mode === 'day';
+    const allLabel = isDay
+      ? `${overview.range.date} · 全天（24 小时）`
+      : `${overview.range.start} — ${overview.range.end} · 全部（${buckets.length} 天）`;
+    if (titleEl) titleEl.textContent = allLabel;
+    if (syncEl) syncEl.textContent = `${t.syncTotal || 0} ${isDay ? '份' : '份次'}`;
+    if (runsEl)
+      runsEl.textContent = `${t.runs || 0} 次 · ${t.activeAgents || 0}/${totalAgents} 活跃`;
     if (tokEl)
-      tokEl.textContent = `${formatTokensCompact(b.totalTokens)}（非缓存 ${formatTokensCompact(b.freshTokens)}）`;
-    if (drillBtn) drillBtn.dataset.drillDate = b.date;
+      tokEl.textContent = `${formatTokensCompact(t.totalTokens)}（非缓存 ${formatTokensCompact(t.freshTokens)}）`;
+    if (drillBtn) drillBtn.hidden = true;
+    if (clearBtn) clearBtn.hidden = true;
+    if (hintEl) hintEl.hidden = false;
   }
 
   function hideTip() {
@@ -537,9 +561,10 @@ export function bindHomeChartInteractions(root, tooltip, overview, { getSelected
     const hit = event.target.closest?.('[data-col-idx]');
     if (!hit || !root.contains(hit)) return;
     const idx = Number(hit.dataset.colIdx);
-    onSelect(idx);
+    const next = getSelected() === idx ? -1 : idx;
+    onSelect(next);
     applyHighlight();
-    updateFocusBar(idx);
+    updateFocusBar(next);
   };
 
   const onPointerLeave = () => {

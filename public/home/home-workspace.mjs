@@ -25,11 +25,8 @@ function addDaysStr(dayStr, delta) {
   return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
 }
 
-function defaultSelectedIndex(buckets) {
-  for (let i = buckets.length - 1; i >= 0; i--) {
-    if (buckets[i].totalTokens > 0 || buckets[i].runs > 0 || buckets[i].syncTotal > 0) return i;
-  }
-  return Math.max(0, buckets.length - 1);
+function defaultSelectedIndex() {
+  return -1;
 }
 
 function toast(text) {
@@ -198,16 +195,12 @@ export function createHome({ app, shell, navigate, isActive }) {
     const todos = overview.todos;
     const buckets = overview.buckets || [];
     const isDay = state.mode === 'day';
-    const selIdx = Math.max(0, Math.min(buckets.length - 1, state.selectedIndex));
-    const focusBucket = buckets[selIdx] || {
-      titleLabel: state.date,
-      date: state.date,
-      syncTotal: 0,
-      runs: 0,
-      activeAgents: 0,
-      totalTokens: 0,
-      freshTokens: 0,
-    };
+    const selIdx =
+      state.selectedIndex >= 0 && state.selectedIndex < buckets.length ? state.selectedIndex : -1;
+    const focusBucket = selIdx >= 0 ? buckets[selIdx] : null;
+    const allSummaryLabel = isDay
+      ? `${overview.range.date} · 全天（24 小时）`
+      : `${overview.range.start} — ${overview.range.end} · 全部（${buckets.length} 天）`;
 
     const syncTag =
       sh.newVersionCount > 0 || sh.gapCount > 0
@@ -257,15 +250,28 @@ export function createHome({ app, shell, navigate, isActive }) {
       <a class="home-link-btn" href="#module=materials&view=collections">前往采集管理 →</a>
     </section>`;
 
+    const focusTitle = focusBucket ? focusBucket.titleLabel : allSummaryLabel;
+    const focusSync = focusBucket
+      ? `${focusBucket.syncTotal} 份`
+      : `${t.syncTotal} ${isDay ? '份' : '份次'}`;
+    const focusRuns = focusBucket
+      ? `${focusBucket.runs} 次 · ${focusBucket.activeAgents}/${t.totalAgents} 活跃`
+      : `${t.runs} 次 · ${t.activeAgents}/${t.totalAgents} 活跃`;
+    const focusTokens = focusBucket
+      ? `${formatTokensCompact(focusBucket.totalTokens)}（非缓存 ${formatTokensCompact(focusBucket.freshTokens)}）`
+      : `${formatTokensCompact(t.totalTokens)}（非缓存 ${formatTokensCompact(t.freshTokens)}）`;
+
     const focusBarHtml = `<div class="home-focus-bar" data-focus-bar>
       <div class="home-focus-main">
-        <span class="home-focus-title" data-focus-title>${e(focusBucket.titleLabel)}</span>
-        <span class="home-focus-metric">资料更新 <b data-focus-sync>${focusBucket.syncTotal} 份</b></span>
-        <span class="home-focus-metric">任务 <b data-focus-runs>${focusBucket.runs} 次 · ${focusBucket.activeAgents}/${t.totalAgents} 活跃</b></span>
-        <span class="home-focus-metric">Token <b data-focus-tokens>${e(formatTokensCompact(focusBucket.totalTokens))}（非缓存 ${e(formatTokensCompact(focusBucket.freshTokens))}）</b></span>
+        <span class="home-focus-title" data-focus-title>${e(focusTitle)}</span>
+        <span class="home-focus-metric">资料更新 <b data-focus-sync>${e(focusSync)}</b></span>
+        <span class="home-focus-metric">任务 <b data-focus-runs>${e(focusRuns)}</b></span>
+        <span class="home-focus-metric">Token <b data-focus-tokens>${e(focusTokens)}</b></span>
       </div>
       <div class="home-focus-actions">
-        ${!isDay ? `<button type="button" class="home-link-btn" data-home-act="drill-day" data-focus-drill data-drill-date="${e(focusBucket.date)}">切到当天看 24 小时 →</button>` : '<span>悬停图表联动对比，点击可锁定某小时</span>'}
+        <button type="button" class="home-link-btn" data-home-act="clear-focus" data-focus-clear${focusBucket ? '' : ' hidden'}>查看全部</button>
+        ${!isDay ? `<button type="button" class="home-link-btn" data-home-act="drill-day" data-focus-drill data-drill-date="${e(focusBucket?.date || '')}"${focusBucket ? '' : ' hidden'}>切到当天看 24 小时 →</button>` : ''}
+        <span data-focus-hint${focusBucket ? ' hidden' : ''}>悬停图表联动查看单时段，点击柱条可锁定焦点</span>
       </div>
     </div>`;
 
@@ -572,6 +578,9 @@ export function createHome({ app, shell, navigate, isActive }) {
         state.editingReport = false;
         render();
       }
+    } else if (act === 'clear-focus') {
+      state.selectedIndex = -1;
+      render();
     } else if (act === 'drill-day') {
       const target = btn.dataset.drillDate;
       if (target) {
