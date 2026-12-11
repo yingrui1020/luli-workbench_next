@@ -195,3 +195,35 @@ with patch.object(c, 'run', return_value=fake_book):
   assert.match(output, /整本表格规模过大/);
   assert.match(output, /\?sheet=vis1/);
 });
+
+test('synced_native.stage_existing falls back to copyfile on EXDEV cross-device link', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luli-exdev-stage-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const assetName = 'a'.repeat(64) + '.png';
+  const assetRoot = join(dir, 'archive');
+  const workDir = join(dir, 'work');
+  const script = `
+import errno, os, pathlib, sys
+from unittest.mock import patch
+sys.path.insert(0, ${JSON.stringify(join(process.cwd(), 'scripts', 'collectors'))})
+import synced_native as sn
+
+asset_root = pathlib.Path(${JSON.stringify(assetRoot)})
+asset_root.mkdir(parents=True, exist_ok=True)
+(asset_root / ${JSON.stringify(assetName)}).write_bytes(b'png-bytes')
+work_dir = pathlib.Path(${JSON.stringify(workDir)})
+work_dir.mkdir(parents=True, exist_ok=True)
+
+def exdev(*_args, **_kwargs):
+    raise OSError(errno.EXDEV, 'Invalid cross-device link')
+
+with patch.object(os, 'link', side_effect=exdev):
+    reused = sn.stage_existing({'media': [{'asset': ${JSON.stringify(assetName)}}], 'attachments': []}, str(work_dir), str(asset_root))
+
+assert reused == {${JSON.stringify(assetName)}}
+assert (work_dir / 'raw' / 'assets' / ${JSON.stringify(assetName)}).read_bytes() == b'png-bytes'
+print('OK')
+`;
+  const output = execFileSync('python3', ['-c', script], { encoding: 'utf8' }).trim();
+  assert.equal(output, 'OK');
+});

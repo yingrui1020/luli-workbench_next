@@ -1,5 +1,5 @@
 """Read only human-authorized synced block subtrees, never linked documents."""
-import copy,json,pathlib,re,os
+import copy,errno,json,pathlib,re,os,shutil
 from native_docx import current_graph,normalize_graph
 from capture_source import read_sheet,run
 
@@ -12,7 +12,13 @@ def stage_existing(normalized,directory,asset_root):
         if not re.fullmatch(r'[a-f0-9]{64}\.[a-z0-9]+',name):raise RuntimeError('旧附件标识无效')
         path=(base/name).resolve()
         if path.parent!=base or not path.is_file():raise RuntimeError('旧附件不在归档目录中')
-        if not (target/name).exists():os.link(path,target/name)
+        dest=target/name
+        if not dest.exists():
+            try:
+                os.link(path,dest)
+            except OSError as exc:
+                if exc.errno!=errno.EXDEV:raise
+                shutil.copyfile(path,dest)
         reused.add(name)
     return reused
 
