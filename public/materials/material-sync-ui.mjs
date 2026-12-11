@@ -1,3 +1,4 @@
+import * as ui from '../core/ui.mjs';
 import { escape as e, field, button as b } from '../core/ui.mjs';
 
 export const agentIcons = {
@@ -40,49 +41,364 @@ export async function readAgentDirectory(api) {
   }
 }
 
-const statusLabels = {
-  none: '未启用',
-  pending: '待触发',
-  queued: '排队中',
-  waiting: '排队中',
-  reading: '进行中',
-  running: '进行中',
-  triggered: '进行中',
-  reviewing: '审查中',
-  completed: '已完成',
-  passed: '已核验',
-  partial: '部分完成',
-  cancelled: '已取消',
-  stopped: '已停止',
-  interrupted: '已停止',
-  failed: '失败',
-  blocked: '待确认',
+const CANONICAL_FALLBACK = {
+  pending: {
+    key: 'pending',
+    label: '待触发',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: '',
+  },
+  queued: {
+    key: 'queued',
+    label: '排队中',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-running',
+  },
+  waiting: {
+    key: 'queued',
+    label: '排队中',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-running',
+  },
+  reading: {
+    key: 'running',
+    label: '进行中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+  },
+  running: {
+    key: 'running',
+    label: '进行中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+  },
+  triggered: {
+    key: 'running',
+    label: '进行中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+  },
+  reviewing: {
+    key: 'reviewing',
+    label: '审查中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+  },
+  blocked: {
+    key: 'reviewing',
+    label: '审查中',
+    tone: 'warning',
+    badgeClass: 'badge is-warning',
+    runStatusClass: 'is-partial',
+  },
+  completed: {
+    key: 'completed',
+    label: '已完成',
+    tone: 'success',
+    badgeClass: 'badge is-success',
+    runStatusClass: 'is-done',
+  },
+  passed: {
+    key: 'completed',
+    label: '已完成',
+    tone: 'success',
+    badgeClass: 'badge is-success',
+    runStatusClass: 'is-done',
+  },
+  saved: {
+    key: 'completed',
+    label: '已完成',
+    tone: 'success',
+    badgeClass: 'badge is-success',
+    runStatusClass: 'is-done',
+  },
+  partial: {
+    key: 'partial',
+    label: '部分完成',
+    tone: 'warning',
+    badgeClass: 'badge is-warning',
+    runStatusClass: 'is-partial',
+  },
+  cancelled: {
+    key: 'cancelled',
+    label: '已取消',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-failed',
+  },
+  stopped: {
+    key: 'stopped',
+    label: '已停止',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-failed',
+  },
+  interrupted: {
+    key: 'stopped',
+    label: '已停止',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-failed',
+  },
+  failed: {
+    key: 'failed',
+    label: '失败',
+    tone: 'error',
+    badgeClass: 'badge is-error',
+    runStatusClass: 'is-failed',
+  },
+  待触发: {
+    key: 'pending',
+    label: '待触发',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: '',
+  },
+  排队中: {
+    key: 'queued',
+    label: '排队中',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-running',
+  },
+  等待跟进: {
+    key: 'queued',
+    label: '排队中',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-running',
+  },
+  进行中: {
+    key: 'running',
+    label: '进行中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+  },
+  执行中: {
+    key: 'running',
+    label: '进行中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+  },
+  采集中: {
+    key: 'running',
+    label: '进行中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+  },
+  读取资料: {
+    key: 'running',
+    label: '进行中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+  },
+  正在核对: {
+    key: 'running',
+    label: '进行中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+  },
+  正在核对原文: {
+    key: 'running',
+    label: '进行中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+  },
+  审查中: {
+    key: 'reviewing',
+    label: '审查中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+  },
+  独立审查中: {
+    key: 'reviewing',
+    label: '审查中',
+    tone: 'info',
+    badgeClass: 'badge is-info',
+    runStatusClass: 'is-running',
+  },
+  待确认: {
+    key: 'reviewing',
+    label: '审查中',
+    tone: 'warning',
+    badgeClass: 'badge is-warning',
+    runStatusClass: 'is-partial',
+  },
+  待核对: {
+    key: 'reviewing',
+    label: '审查中',
+    tone: 'warning',
+    badgeClass: 'badge is-warning',
+    runStatusClass: 'is-partial',
+  },
+  需要处理: {
+    key: 'reviewing',
+    label: '审查中',
+    tone: 'warning',
+    badgeClass: 'badge is-warning',
+    runStatusClass: 'is-partial',
+  },
+  已完成: {
+    key: 'completed',
+    label: '已完成',
+    tone: 'success',
+    badgeClass: 'badge is-success',
+    runStatusClass: 'is-done',
+  },
+  已发布: {
+    key: 'completed',
+    label: '已完成',
+    tone: 'success',
+    badgeClass: 'badge is-success',
+    runStatusClass: 'is-done',
+  },
+  已核验: {
+    key: 'completed',
+    label: '已完成',
+    tone: 'success',
+    badgeClass: 'badge is-success',
+    runStatusClass: 'is-done',
+  },
+  已处理: {
+    key: 'completed',
+    label: '已完成',
+    tone: 'success',
+    badgeClass: 'badge is-success',
+    runStatusClass: 'is-done',
+  },
+  已获取: {
+    key: 'completed',
+    label: '已完成',
+    tone: 'success',
+    badgeClass: 'badge is-success',
+    runStatusClass: 'is-done',
+  },
+  部分完成: {
+    key: 'partial',
+    label: '部分完成',
+    tone: 'warning',
+    badgeClass: 'badge is-warning',
+    runStatusClass: 'is-partial',
+  },
+  已暂停: {
+    key: 'partial',
+    label: '部分完成',
+    tone: 'warning',
+    badgeClass: 'badge is-warning',
+    runStatusClass: 'is-partial',
+  },
+  三轮审查结束: {
+    key: 'partial',
+    label: '部分完成',
+    tone: 'warning',
+    badgeClass: 'badge is-warning',
+    runStatusClass: 'is-partial',
+  },
+  已取消: {
+    key: 'cancelled',
+    label: '已取消',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-failed',
+  },
+  已停止: {
+    key: 'stopped',
+    label: '已停止',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-failed',
+  },
+  已中断: {
+    key: 'stopped',
+    label: '已停止',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-failed',
+  },
+  执行中断: {
+    key: 'stopped',
+    label: '已停止',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-failed',
+  },
+  已停止跟进: {
+    key: 'stopped',
+    label: '已停止',
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: 'is-failed',
+  },
+  失败: {
+    key: 'failed',
+    label: '失败',
+    tone: 'error',
+    badgeClass: 'badge is-error',
+    runStatusClass: 'is-failed',
+  },
+  执行失败: {
+    key: 'failed',
+    label: '失败',
+    tone: 'error',
+    badgeClass: 'badge is-error',
+    runStatusClass: 'is-failed',
+  },
+  获取失败: {
+    key: 'failed',
+    label: '失败',
+    tone: 'error',
+    badgeClass: 'badge is-error',
+    runStatusClass: 'is-failed',
+  },
 };
+
+export function resolveRunStatus(raw, fallbackLabel = '') {
+  if (raw === 'none') {
+    return {
+      key: 'none',
+      label: fallbackLabel || '未启用',
+      tone: 'neutral',
+      badgeClass: 'badge',
+      runStatusClass: '',
+    };
+  }
+  if (typeof ui.normalizeStatus === 'function') {
+    return ui.normalizeStatus(raw, fallbackLabel);
+  }
+  const normalized = CANONICAL_FALLBACK[String(raw || '').trim()];
+  if (normalized) {
+    return fallbackLabel ? { ...normalized, label: fallbackLabel } : normalized;
+  }
+  return {
+    key: String(raw || ''),
+    label: fallbackLabel || String(raw || '未记录'),
+    tone: 'neutral',
+    badgeClass: 'badge',
+    runStatusClass: '',
+  };
+}
+
 export const activeRunStatus = status =>
   ['queued', 'waiting', 'reading', 'running', 'triggered', 'reviewing'].includes(status);
 
 export function runStatus(status, label) {
-  const tone =
-    activeRunStatus(status) ||
-    ['排队中', '读取资料', '执行中', '进行中', '审查中', '独立审查中'].includes(status)
-      ? 'running'
-      : ['completed', 'passed', '已完成', '已发布', '已核验'].includes(status)
-        ? 'done'
-        : [
-              'failed',
-              'stopped',
-              'interrupted',
-              '执行失败',
-              '失败',
-              '已停止',
-              '已中断',
-              '已取消',
-            ].includes(status)
-          ? 'failed'
-          : ['partial', '部分完成', '已暂停', '待确认', '三轮审查结束'].includes(status)
-            ? 'partial'
-            : '';
-  return `<span class="run-status${tone ? ' is-' + tone : ''}">${e(label || statusLabels[status] || status || '未记录')}</span>`;
+  const info = resolveRunStatus(status, label);
+  const cls = info.runStatusClass ? ' ' + info.runStatusClass : '';
+  return `<span class="run-status${cls}">${e(info.label)}</span>`;
 }
 
 export const runTypes = {
@@ -227,8 +543,9 @@ export function scheduleFields(key, plan, { name, inherits = false, global = fal
     : [['inherit', '继承默认计划'], ...presets];
   const week = daily.map(day => [day, weekday[day]]);
   const fields = mode === 'inherit' || mode === 'manual';
-  return `<fieldset class="sync-plan" data-sync-plan>
-    <legend>${e(name)}</legend>
+  const catchUpDisabled = mode === 'manual';
+  return `<div class="sync-plan" role="group" aria-label="${e(name)}" data-sync-plan>
+    <h3>${e(name)}</h3>
     <div class="sync-plan-fields">
       ${select('更新频率', key + '-frequency', mode, options)}
       <fieldset class="sync-plan-field" data-sync-field="weekly"${mode !== 'weekly' ? ' hidden disabled' : ''}>
@@ -241,18 +558,25 @@ export function scheduleFields(key, plan, { name, inherits = false, global = fal
         <legend class="sr-only">执行时刻</legend>${field('北京时间', key + '-time', plan.time || '08:00', { type: 'time', required: true })}
       </fieldset>
     </div>
-    ${global ? `<label class="checkbox"><input type="checkbox" name="catch-up"${checkbox(plan.catchUpMissedDay)}>错过执行时间时，当天恢复后补跑一次</label>` : ''}
-  </fieldset>`;
+    ${global ? `<label class="checkbox"><input type="checkbox" name="catch-up"${checkbox(plan.catchUpMissedDay)}${catchUpDisabled ? ' disabled' : ''}><span>错过执行时间时，当天恢复后补跑一次</span></label><p class="materials-row-meta" data-sync-catch-up-hint${catchUpDisabled ? '' : ' hidden'}>仅手动模式不启用错过补跑。</p>` : ''}
+  </div>`;
 }
 
 export function updateScheduleFields(select) {
   if (!select.name?.endsWith('-frequency')) return;
-  for (const element of select.closest('[data-sync-plan]')?.querySelectorAll('[data-sync-field]') ||
-    []) {
+  const plan = select.closest('[data-sync-plan]');
+  for (const element of plan?.querySelectorAll('[data-sync-field]') || []) {
     const mode = select.value,
       field = element.dataset.syncField;
     const enabled = field === 'time' ? !['manual', 'inherit'].includes(mode) : field === mode;
     element.hidden = element.disabled = !enabled;
+  }
+  const catchUp = plan?.querySelector?.('[name="catch-up"]');
+  if (catchUp) {
+    const manual = select.value === 'manual';
+    catchUp.disabled = manual;
+    const hint = plan.querySelector?.('[data-sync-catch-up-hint]');
+    if (hint) hint.hidden = !manual;
   }
 }
 
@@ -291,7 +615,7 @@ export function planInputForType(settings, kind) {
 
 export function checkStrategyFields(strategy) {
   return `<div class="sync-check-grid">
-    <fieldset class="sync-plan"><legend>文档</legend>
+    <div class="sync-plan" role="group" aria-label="文档"><h3>文档</h3>
       <p class="materials-row-meta">对照版本、修改时间与本地原文。深度核对同时检查评论、图片和附件清单。</p>
       <div class="sync-plan-fields">
         ${select('核对深度', 'document-depth', strategy.document.depth, [
@@ -300,25 +624,28 @@ export function checkStrategyFields(strategy) {
         ])}
         ${select('单篇超时', 'document-timeout', strategy.document.timeoutSec, numberOptions([20, 30, 60], strategy.document.timeoutSec, '秒'))}
       </div><p class="materials-row-meta">遇到无权限、编辑中、超时或版本信息不足，记为「未能核实」。</p>
-    </fieldset>
-    <fieldset class="sync-plan"><legend>群聊</legend>
+    </div>
+    <div class="sync-plan" role="group" aria-label="群聊"><h3>群聊</h3>
       <p class="materials-row-meta">分段对照消息编号、时间、历史覆盖和附件可读性。</p>
       ${select('分段跨度', 'chat-segment', strategy.chat.segmentDays, numberOptions([3, 7, 14], strategy.chat.segmentDays, '天'))}
       <p class="materials-row-meta">持续限流的时段记为「未能核实」，其他时段继续检查。</p>
-    </fieldset>
-    <fieldset class="sync-plan"><legend>会议纪要</legend>
+    </div>
+    <div class="sync-plan" role="group" aria-label="会议纪要"><h3>会议纪要</h3>
       <p class="materials-row-meta">按来源设置核对平台已有产物，录音仅在采集策略开启时核对。</p>
-      <label class="checkbox"><input type="checkbox" name="meeting-roster"${checkbox(strategy.meeting.verifyRoster)}>同时核对采集策略中的参会人名单</label>
+      <label class="checkbox"><input type="checkbox" name="meeting-roster"${checkbox(strategy.meeting.verifyRoster)}><span>同时核对采集策略中的参会人名单</span></label>
       <p class="materials-row-meta">平台没有给出明确录制信息或无权读取时，记为「未能核实」。</p>
-    </fieldset>
-    <div class="sync-plan"><h3>人工材料</h3><p class="materials-row-meta">仅打开本地原件和附件。丢失或损坏时登记本地异常。</p></div>
+    </div>
+    <div class="sync-plan" role="group" aria-label="人工材料"><h3>人工材料</h3><p class="materials-row-meta">仅打开本地原件和附件。丢失或损坏时登记本地异常。</p></div>
   </div>`;
 }
 
 export function syncSettingsInput(values, current) {
+  const globalPlan = scheduleInput(values, 'global');
   const nextGlobal = {
-    ...scheduleInput(values, 'global'),
-    catchUpMissedDay: values.has('catch-up'),
+    ...globalPlan,
+    catchUpMissedDay: globalPlan.enabled
+      ? values.has('catch-up')
+      : Boolean(current.schedule.global.catchUpMissedDay),
   };
   const priorGlobal = {
     ...comparablePlan(current.schedule.global),
@@ -397,11 +724,12 @@ export function repairableSources(task) {
     : new Set();
 }
 
-export function resultLabel(item, phases) {
+export function resultLabel(item, phases = {}) {
   if (item.outcome === 'local_only' && item.readback?.status === 'failed') return '本地打开异常';
   if (item.outcome) return checkOutcomes[item.outcome] || item.outcome;
   if (item.state === 'saved' && item.readback?.status === 'passed') return '更新成功';
-  return phases[item.state] || item.state;
+  if (item.state === 'unchanged') return '内容未变化';
+  return phases[item.state] || resolveRunStatus(item.state).label;
 }
 
 export function chatRangePurpose(item) {
@@ -431,6 +759,15 @@ export const currentReadbackStatus = item =>
   item.automaticallyRepaired ? 'passed' : item.readback?.status;
 
 export function runSummary(task) {
+  if (task?.summary && !Array.isArray(task.items)) {
+    return {
+      sources: task.summary.sources ?? task.targetCount ?? 0,
+      completed: task.summary.completed ?? 0,
+      missing: task.summary.missing ?? 0,
+      unverified: task.summary.unverified ?? 0,
+      attention: task.summary.attention ?? 0,
+    };
+  }
   const bySource = new Map();
   for (const item of task.items || []) {
     const group = bySource.get(item.sourceId) || [];
@@ -546,10 +883,12 @@ export function renderFollowUp({
     ${renderConcurrency({ agents, mode: value.concurrencyMode || 'auto', itemCount, disabled })}
     <div class="orchestration-key"><span>待补项处理</span><label class="checkbox">
       <input type="checkbox" name="deferPendingGaps"${checkbox(value.deferPendingGaps !== false)}${disabled ? ' disabled' : ''}><span>${optional ? '存在待补项的资料暂缓进入步骤 2' : '存在待补项时暂缓该资料进入本体'}</span></label></div>
-    <div class="orchestration-key"><span>超长资料保护</span><div class="sync-plan-fields">
+    <div class="orchestration-key"><span>超长资料保护</span><div class="sync-guard-group">
       <label class="checkbox"><input type="checkbox" name="guardOversized"${checkbox(guardOversized)}${disabled ? ' disabled' : ''}><span>超长资料暂缓自动提炼（转人工确认）</span></label>
-      <label class="field"><span>单份段落上限</span><input type="number" name="maxAutoBlocks" min="1" step="1" value="${e(maxAutoBlocks)}"${thresholdDisabled ? ' disabled' : ''}></label>
-      <label class="field"><span>必看图片上限</span><input type="number" name="maxAutoImages" min="0" step="1" value="${e(maxAutoImages)}"${thresholdDisabled ? ' disabled' : ''}></label>
+      <div class="sync-plan-fields sync-threshold-fields">
+        <label class="field"><span>单份段落上限</span><input type="number" name="maxAutoBlocks" min="1" step="1" value="${e(maxAutoBlocks)}"${thresholdDisabled ? ' disabled' : ''}></label>
+        <label class="field"><span>必看图片上限</span><input type="number" name="maxAutoImages" min="0" step="1" value="${e(maxAutoImages)}"${thresholdDisabled ? ' disabled' : ''}></label>
+      </div>
     </div></div>
     <div class="orchestration-key"><span>综述更新</span><label class="checkbox">
       <input type="checkbox" name="updateOverview"${checkbox(!!value.updateOverview)}${disabled ? ' disabled' : ''}><span>本批整理并发布完成后，自动更新业务综述</span></label></div>
@@ -635,7 +974,8 @@ const isCollectionTaskActive = task => {
   if (['running', 'triggered', 'queued'].includes(step2Status)) return true;
   if (
     step2Status === 'pending' &&
-    (['queued', 'running', 'waiting'].includes(task.phase) || (task.step1Items?.length ?? 0) > 0)
+    (['queued', 'running', 'waiting'].includes(task.phase) ||
+      (task.step1Items?.length ?? task.step1ItemCount ?? 0) > 0)
   )
     return true;
   return false;
@@ -655,9 +995,9 @@ export function materialVersion(item) {
 export function materialGaps(item) {
   const count = item.pendingCount ?? item.remainingPending?.length;
   return count > 0
-    ? `<span class="badge amber">待补 ${e(count)} 项</span>`
+    ? `<span class="badge is-warning">待补 ${e(count)} 项</span>`
     : item.gaps?.length
-      ? '<span class="badge amber">部分时段待补</span>'
+      ? '<span class="badge is-warning">部分时段待补</span>'
       : '';
 }
 
@@ -704,10 +1044,10 @@ export function collectionSteps(task, agents = [], ontologies = []) {
   const step2 = task.step2 || {};
   const totals = runSummary(task);
   const status = task.currentPhase || step1.status || task.phase;
-  const count = task.step1Items?.length ?? totals.completed;
+  const count = task.step1Items?.length ?? task.step1ItemCount ?? totals.completed;
   const dispatchCount = workingPhases.includes(status)
     ? totals.sources
-    : (task.step1Items?.length ?? totals.sources);
+    : (task.step1Items?.length ?? task.step1ItemCount ?? totals.sources);
   const scope = step1.scope || `${totals.sources} 个来源`;
   return [
     {

@@ -1,4 +1,5 @@
 // The standalone data service uses the same shell, without ontology-only tools.
+import * as ui from './ui.mjs';
 import { createWorkbenchShell } from './workbench-shell.mjs';
 import {
   workbenchModules,
@@ -50,9 +51,12 @@ async function show() {
   currentHash = hash;
   history.replaceState(history.state || {}, '', hash);
   controllers[currentOwner].closeDialog();
+  ui.closeTransientOverlays?.();
   shell.show(currentOwner);
   shell.update({ ...route, section: route.navSection });
-  shell.loading(currentOwner, route);
+  if (!controllers[currentOwner].hasWarmCache?.(route)) {
+    shell.loading(currentOwner, route);
+  }
   await controllers[currentOwner].activate();
   if (version === navigation && !controllers[currentOwner].hasLocation())
     scrollTo(0, controllers[currentOwner].scroll());

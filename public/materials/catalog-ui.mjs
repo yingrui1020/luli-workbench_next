@@ -1,3 +1,4 @@
+import * as ui from '../core/ui.mjs';
 import {
   escape as e,
   html as safeHtml,
@@ -6,27 +7,23 @@ import {
   button as b,
   icon,
   field,
-  searchAttributes,
   searchInput,
   isComposingKey,
   select as selectField,
   factHint,
   mountTooltips,
+  trapDialogFocus,
 } from '../core/ui.mjs';
+import * as swrCache from '../core/workspace-cache.mjs';
 import {
   recordPeople,
   recordFace,
-  senderKey,
   ontologyMarks,
   relationPanel,
   meetingTurns,
 } from './catalog-records.mjs';
 import {
-  sourceColumns,
   latestCoverageEnd,
-  sourceFetchState,
-  createSourceSelection,
-  sourceCollectionInput,
   parseSourceInputs,
   sourceImportItems,
   importScopeLabel,
@@ -60,7 +57,6 @@ import {
   columnMenu,
   listActions,
   actionMenu,
-  splitAction,
   mountListControls,
   catalogListTable,
 } from '../core/list-controls.mjs';
@@ -87,6 +83,7 @@ import {
   agentDirectory,
   readAgentDirectory,
   activeRunStatus,
+  resolveRunStatus,
   runStatus,
   scheduleLabel,
   scheduleFields,
@@ -151,7 +148,211 @@ export function dictionaryDetails(items, blockId, coverage) {
         `<dt>${e(card.names.join(' / '))}</dt><dd>${card.definitions.map(value => `<p>${e(value)}</p>`).join('')}${card.aliases.length ? `<p class="muted">别名 · ${e(card.aliases.join(' / '))}</p>` : ''}</dd>`
     )
     .join('');
-  return `<details class="section"${blockId && cards.size ? ' open' : ''}><summary>飞书词典${cards.size ? '（' + cards.size + '）' : ''}</summary>${definitions ? `<dl>${definitions}</dl>` : ''}${detail ? `<p class="muted">${e(detail)}</p>` : ''}</details>`;
+  return `<details class="section materials-diagnostics"${blockId && cards.size ? ' open' : ''}><summary>飞书词典${cards.size ? '（' + cards.size + '）' : ''}</summary>${definitions ? `<dl>${definitions}</dl>` : ''}${detail ? `<p class="muted">${e(detail)}</p>` : ''}</details>`;
+}
+
+const FEISHU_PAYLOAD_KEYS = new Set([
+  'title',
+  'elements',
+  'content',
+  'header',
+  'body',
+  'schema',
+  'zh_cn',
+  'en_us',
+  'ja_jp',
+  'text',
+  'image_key',
+  'img_key',
+  'file_key',
+  'file_name',
+  'audio_key',
+  'media_key',
+  'sticker_key',
+  'share_chat_id',
+  'share_user_id',
+]);
+
+function safeExternalLink(href, label) {
+  try {
+    const parsed = new URL(href);
+    if (['https:', 'http:'].includes(parsed.protocol)) {
+      return `<a href="${e(parsed.href)}" target="_blank" rel="noopener noreferrer">${e(label || parsed.href)}</a>`;
+    }
+  } catch {}
+  return e(label || href || '');
+}
+
+function renderFeishuInlineNode(node) {
+  if (typeof node === 'string') return e(node);
+  if (!node || typeof node !== 'object') return '';
+  if (Array.isArray(node)) return node.map(renderFeishuInlineNode).join('');
+  const tag = String(node.tag || '').toLowerCase();
+  if (tag === 'text' || tag === 'plain_text' || tag === 'lark_md' || tag === 'markdown') {
+    const value = node.text ?? node.content ?? '';
+    return e(String(value));
+  }
+  if (tag === 'a') {
+    const href = node.href || node.url || '';
+    const label = node.text || node.content || href || '链接';
+    return href ? safeExternalLink(href, label) : e(label);
+  }
+  if (tag === 'at') {
+    const who = node.user_name || node.text || node.name || '成员';
+    return `<span class="chat-mention">@${e(who.replace(/^@/, ''))}</span>`;
+  }
+  if (tag === 'img' || node.image_key || node.img_key) {
+    const alt = typeof node.alt === 'string' ? node.alt : node.alt?.content || node.alt?.text || '';
+    return `<span class="badge">[图片${alt ? '：' + e(alt) : ''}]</span>`;
+  }
+  if (tag === 'media' || node.media_key) {
+    const label = node.file_name || node.name || '';
+    return `<span class="badge">[媒体${label ? '：' + e(label) : ''}]</span>`;
+  }
+  if (tag === 'file' || node.file_key) {
+    const label = node.file_name || node.name || '';
+    return `<span class="badge">[附件${label ? '：' + e(label) : ''}]</span>`;
+  }
+  if (tag === 'emotion') {
+    const emoji = node.emoji_type || '';
+    return emoji ? `[${e(emoji)}]` : '';
+  }
+  if (tag === 'code_block') {
+    return node.text ? `<pre class="diagnostic">${e(node.text)}</pre>` : '';
+  }
+  if (tag === 'hr') return '<hr>';
+  if (tag === 'div') {
+    const parts = [];
+    if (node.text) parts.push(renderFeishuInlineNode(node.text));
+    if (Array.isArray(node.fields)) {
+      for (const field of node.fields) {
+        const rendered = renderFeishuInlineNode(field?.text ?? field);
+        if (rendered) parts.push(rendered);
+      }
+    }
+    if (node.extra) {
+      const rendered = renderFeishuInlineNode(node.extra);
+      if (rendered) parts.push(rendered);
+    }
+    return parts.filter(Boolean).join(' ');
+  }
+  if (tag === 'note' && Array.isArray(node.elements)) {
+    return node.elements.map(renderFeishuInlineNode).filter(Boolean).join(' ');
+  }
+  if (tag === 'action' && Array.isArray(node.actions)) {
+    return node.actions
+      .map(act => {
+        const label =
+          typeof act.text === 'string' ? act.text : act.text?.content || act.text?.text || '操作';
+        const url = act.url || act.multi_url?.url || '';
+        return url ? safeExternalLink(url, label) : `<span class="badge">${e(label)}</span>`;
+      })
+      .filter(Boolean)
+      .join(' ');
+  }
+  if (tag === 'column_set' && Array.isArray(node.columns)) {
+    return node.columns
+      .flatMap(col => (Array.isArray(col.elements) ? col.elements : []))
+      .map(renderFeishuInlineNode)
+      .filter(Boolean)
+      .join(' ');
+  }
+  if (tag === 'collapsible_panel') {
+    const parts = [];
+    const title = node.header?.title?.content || node.header?.title?.text || '';
+    if (title) parts.push(`<strong>${e(title)}</strong>`);
+    if (Array.isArray(node.elements)) {
+      parts.push(...node.elements.map(renderFeishuInlineNode));
+    }
+    return parts.filter(Boolean).join(' ');
+  }
+  if (typeof node.content === 'string') return e(node.content);
+  if (typeof node.text === 'string') return e(node.text);
+  return '';
+}
+
+export function parseFeishuMessageHtml(rawInput) {
+  if (rawInput == null) return null;
+  let parsed = null;
+  let rawText = '';
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim();
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+    try {
+      parsed = JSON.parse(trimmed);
+      rawText = trimmed;
+    } catch {
+      return null;
+    }
+  } else if (typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+    parsed = rawInput;
+    rawText = JSON.stringify(rawInput, null, 2);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const keys = Object.keys(parsed);
+  if (!keys.some(k => FEISHU_PAYLOAD_KEYS.has(k))) return null;
+
+  const localized = parsed.zh_cn || parsed.en_us || parsed.ja_jp;
+  const root = localized && typeof localized === 'object' ? localized : parsed;
+  const lines = [];
+
+  const title =
+    typeof root.title === 'string'
+      ? root.title.trim()
+      : typeof root.header?.title === 'string'
+        ? root.header.title.trim()
+        : String(root.header?.title?.content || root.header?.title?.text || '').trim();
+  if (title) lines.push(`<p class="chat-rich-title"><strong>${e(title)}</strong></p>`);
+
+  const rows = Array.isArray(root.content)
+    ? root.content
+    : Array.isArray(root.elements)
+      ? root.elements
+      : Array.isArray(root.body?.elements)
+        ? root.body.elements
+        : null;
+
+  if (rows) {
+    for (const row of rows) {
+      const htmlLine = Array.isArray(row)
+        ? row.map(renderFeishuInlineNode).filter(Boolean).join('')
+        : renderFeishuInlineNode(row);
+      if (htmlLine && htmlLine.trim()) {
+        lines.push(
+          htmlLine.startsWith('<pre') || htmlLine === '<hr>' ? htmlLine : `<p>${htmlLine}</p>`
+        );
+      }
+    }
+  } else {
+    if (typeof root.text === 'string' && root.text.trim()) {
+      lines.push(`<p>${e(root.text)}</p>`);
+    }
+    if (root.image_key || root.img_key) {
+      lines.push('<p><span class="badge">[图片]</span></p>');
+    }
+    if (root.file_key) {
+      lines.push(
+        `<p><span class="badge">[附件${root.file_name ? '：' + e(root.file_name) : ''}]</span></p>`
+      );
+    }
+    if (root.audio_key) lines.push('<p><span class="badge">[语音消息]</span></p>');
+    if (root.media_key) {
+      lines.push(
+        `<p><span class="badge">[视频/媒体${root.file_name ? '：' + e(root.file_name) : ''}]</span></p>`
+      );
+    }
+    if (root.sticker_key) lines.push('<p><span class="badge">[表情]</span></p>');
+    if (root.share_chat_id) lines.push('<p><span class="badge">[分享群聊]</span></p>');
+    if (root.share_user_id) lines.push('<p><span class="badge">[分享名片]</span></p>');
+  }
+
+  if (!lines.length) {
+    lines.push('<p class="muted">[结构化消息]</p>');
+  }
+  return (
+    `<div class="chat-rich-body">${lines.join('')}</div>` +
+    `<details class="materials-diagnostics"><summary>查看原始消息数据</summary><pre class="diagnostic">${e(rawText)}</pre></details>`
+  );
 }
 
 export function createCatalog({
@@ -225,33 +426,102 @@ export function createCatalog({
       }
     }
   }
-  const sourceSelection = createSourceSelection(sessionStorage);
-  let removalUI, closeOrg;
+  const localSwrMap = new Map();
+  const SWR_TTL_MS = 300_000;
+  function swrKeyFor(req) {
+    if (!req?.view || req.view === 'orgbooks') return '';
+    const prefix = catalogModule(req.view) === 'people' ? 'people:' : 'materials:';
+    if (req.view === 'library') {
+      return `${prefix}library:${req.kind || 'document'}:${req.tag || 'all'}:${req.q || ''}:${req.offset || 0}`;
+    }
+    if (req.view === 'collections') {
+      return `${prefix}collections:${req.tab || 'records'}:${req.runType || 'all'}:${req.attention || '0'}:${req.offset || 0}`;
+    }
+    if (req.view === 'collection') {
+      return `${prefix}collection:${req.id || ''}`;
+    }
+    if (req.view === 'material') {
+      return `${prefix}material:${req.id || ''}:${req.snapshotId || ''}:${req.tab || 'content'}:${req.section || 'body'}:${req.usage || 'all'}:${req.speechQuery || ''}:${req.offset || 0}:${req.recordKeys || ''}`;
+    }
+    if (req.view === 'people') {
+      return `${prefix}people:${req.q || ''}:${req.offset || 0}`;
+    }
+    if (req.view === 'person') {
+      return `${prefix}person:${req.id || ''}:${req.tab || 'basic'}:${req.scope || ''}:${req.q || ''}:${req.offset || 0}`;
+    }
+    if (req.view === 'voices' || req.view === 'review') {
+      return `${prefix}${req.view}:${req.scope || ''}:${req.q || ''}:${req.offset || 0}`;
+    }
+    return '';
+  }
+  async function readViewCache(key) {
+    if (!key) return null;
+    if (typeof swrCache.readSwrCache === 'function') {
+      return swrCache.readSwrCache(key, { persist: false, maxAgeMs: SWR_TTL_MS });
+    }
+    const entry = localSwrMap.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.savedAt > SWR_TTL_MS) {
+      localSwrMap.delete(key);
+      return null;
+    }
+    return entry;
+  }
+  async function writeViewCache(key, value) {
+    if (!key || !value) return;
+    if (typeof swrCache.writeSwrCache === 'function') {
+      await swrCache.writeSwrCache(key, { data: value }, { persist: false, ttlMs: SWR_TTL_MS });
+      return;
+    }
+    localSwrMap.set(key, { data: value, savedAt: Date.now() });
+    if (localSwrMap.size > 32) {
+      const oldest = localSwrMap.keys().next().value;
+      if (oldest) localSwrMap.delete(oldest);
+    }
+  }
+  function hasWarmViewCache(req) {
+    const key = swrKeyFor(req || readRoute());
+    if (!key) return false;
+    if (typeof swrCache.hasWarmCache === 'function') return swrCache.hasWarmCache(key);
+    const entry = localSwrMap.get(key);
+    return Boolean(entry && Date.now() - entry.savedAt <= SWR_TTL_MS);
+  }
+  function invalidateViewCache(prefix = '') {
+    if (typeof swrCache.invalidateSwrCache === 'function') {
+      if (prefix) swrCache.invalidateSwrCache(prefix);
+      else {
+        swrCache.invalidateSwrCache('materials:');
+        swrCache.invalidateSwrCache('people:');
+      }
+      return;
+    }
+    for (const key of [...localSwrMap.keys()]) {
+      if (!prefix || key.startsWith(prefix)) localSwrMap.delete(key);
+    }
+  }
+  let removalUI,
+    closeOrg,
+    tocObserver = null,
+    syncSettingsDirty = false;
   import('./catalog-removals.mjs')
     .then(({ createRemovalUI }) => {
       removalUI = createRemovalUI({
         app,
         api,
-        selectedSources: kind => sourceSelection.items(kind),
+        selectedSources: () => [],
         selectedLibrary: () => chosenRecords().map(item => item.materialId || item.id),
         forget(items) {
           const ids = new Set(items.map(s => s.id));
-          for (const kind of ['document', 'chat', 'meeting'])
-            sourceSelection.set(
-              kind,
-              sourceSelection.items(kind).filter(s => ids.has(s.id)),
-              false
-            );
           if (typeof selectedRecords !== 'undefined') {
             for (const key of selectedRecords)
               if (ids.has(key.split('~')[0])) selectedRecords.delete(key);
           }
         },
         async afterChange(items) {
-          const detail = ['source', 'material'].includes(route.view);
-          if (detail && items.some(s => s.id === route.id)) {
+          invalidateViewCache();
+          if (route.view === 'material' && items.some(s => s.id === route.id)) {
             location.hash = hash({
-              view: route.view === 'source' ? 'sources' : 'library',
+              view: 'library',
               kind: items[0].kind,
               usage: route.usage,
             });
@@ -289,16 +559,17 @@ export function createCatalog({
     roster: '参会人名单',
   };
   const phases = {
-    queued: '排队中',
-    running: '采集中',
-    saved: '已获取',
+    pending: resolveRunStatus('pending').label,
+    queued: resolveRunStatus('queued').label,
+    running: resolveRunStatus('running').label,
+    saved: resolveRunStatus('completed').label,
     unchanged: '内容未变化',
-    completed: '已完成',
-    partial: '部分完成',
-    failed: '获取失败',
-    blocked: '需要处理',
-    interrupted: '已中断',
-    cancelled: '已取消',
+    completed: resolveRunStatus('completed').label,
+    partial: resolveRunStatus('partial').label,
+    failed: resolveRunStatus('failed').label,
+    blocked: resolveRunStatus('blocked').label,
+    interrupted: resolveRunStatus('interrupted').label,
+    cancelled: resolveRunStatus('cancelled').label,
   };
   const componentNames = {
     synced_reference: '同步引用',
@@ -409,7 +680,7 @@ export function createCatalog({
       secondary,
     });
   const table = (head, rows, cls = '', columns = []) =>
-    `<div class="table-wrap"><table class="materials-table catalog-table ${cls}" ${['library', 'sources', 'people', 'collections'].includes(route.view) ? `data-column-table="${e(listKey())}" data-fixed-columns="${route.view === 'library' ? '0,1' : route.view === 'sources' && route.kind !== 'manual' ? '0,1' : cls === 'meeting' ? 1 : 0}"` : ''}>${columns.length ? `<colgroup>${columns.map(key => `<col class="source-col-${e(key)}">`).join('')}</colgroup>` : ''}<thead><tr>${head.map(label => (typeof label === 'string' ? `<th scope="col">${e(label)}</th>` : `<th scope="col" data-column-name="${e(label.label)}">${label.html}</th>`)).join('')}</tr></thead><tbody>${rows}</tbody></table></div>`;
+    `<div class="table-wrap"><table class="materials-table catalog-table ${cls}" ${['library', 'people', 'collections'].includes(route.view) ? `data-column-table="${e(listKey())}" data-fixed-columns="${route.view === 'library' ? '0,1' : cls === 'meeting' ? 1 : 0}"` : ''}>${columns.length ? `<colgroup>${columns.map(key => `<col class="source-col-${e(key)}">`).join('')}</colgroup>` : ''}<thead><tr>${head.map(label => (typeof label === 'string' ? `<th scope="col">${e(label)}</th>` : `<th scope="col"${label.cls ? ` class="${e(label.cls)}"` : ''} data-column-name="${e(label.label)}">${label.html ?? e(label.label)}</th>`)).join('')}</tr></thead><tbody>${rows}</tbody></table></div>`;
   const choices = (label, key, value, options) =>
     `<label class="materials-filter"><span>${label}</span><select name="${key}">${options.map(([id, label]) => `<option value="${e(id)}" ${value === id ? 'selected' : ''}>${e(label)}</option>`).join('')}</select></label>`;
   let workbenchUrl = null;
@@ -584,7 +855,8 @@ export function createCatalog({
   }
   function pagination(result) {
     const offset = Number(result.offset) || 0;
-    return `<footer class="materials-pagination"><span>共 ${result.total} 条${result.total ? ` · ${offset + 1}–${Math.min(offset + result.items.length, result.total)}` : ''}</span><div>${offset ? link('上一页', { ...route, offset: Math.max(0, offset - (route.view === 'material' ? 100 : 50)) }) : '<span>上一页</span>'}${result.nextOffset != null ? link('下一页', { ...route, offset: result.nextOffset }) : '<span>下一页</span>'}</div></footer>`;
+    const step = route.view === 'material' ? 100 : route.view === 'collections' ? 20 : 50;
+    return `<footer class="materials-pagination"><span>共 ${result.total} 条${result.total ? ` · ${offset + 1}–${Math.min(offset + result.items.length, result.total)}` : ''}</span><div>${offset ? link('上一页', { ...route, offset: Math.max(0, offset - step) }) : '<span>上一页</span>'}${result.nextOffset != null ? link('下一页', { ...route, offset: result.nextOffset }) : '<span>下一页</span>'}</div></footer>`;
   }
   function filters({
     usage = false,
@@ -603,30 +875,57 @@ export function createCatalog({
         : ''
     }${extra}<div class="query-actions"><button type="submit" class="query-action">查找</button>${b('重置', 'clear', '', 'inline-action')}</div></div>${actions}</form>`;
   }
+  function mountMaterialToc() {
+    tocObserver?.disconnect();
+    tocObserver = null;
+    const buttons = [...app.querySelectorAll('[data-action="material-toc-jump"]')];
+    if (!buttons.length || typeof IntersectionObserver === 'undefined') return;
+    const map = new Map();
+    for (const btn of buttons) {
+      const target = document.getElementById(btn.dataset.target);
+      if (target) map.set(target, btn);
+    }
+    if (!map.size) return;
+    tocObserver = new IntersectionObserver(
+      entries => {
+        const visible = entries
+          .filter(entry => entry.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
+        if (!visible) return;
+        const activeBtn = map.get(visible.target);
+        if (!activeBtn) return;
+        for (const btn of buttons) {
+          if (btn === activeBtn) btn.setAttribute('aria-current', 'location');
+          else btn.removeAttribute('aria-current');
+        }
+      },
+      { rootMargin: '-12% 0px -75% 0px', threshold: 0 }
+    );
+    for (const target of map.keys()) tocObserver.observe(target);
+  }
   function renderPage(content) {
     if (!active) return;
     hideTip();
-    const section = ['sources', 'source'].includes(route.view)
-      ? 'sources'
-      : ['collections', 'collection'].includes(route.view)
-        ? 'collections'
-        : ['people', 'person'].includes(route.view)
-          ? 'people'
-          : ['voices', 'review'].includes(route.view)
-            ? 'voices'
-            : 'library';
+    syncSettingsDirty = false;
+    const section = ['collections', 'collection'].includes(route.view)
+      ? 'collections'
+      : ['people', 'person'].includes(route.view)
+        ? 'people'
+        : ['voices', 'review'].includes(route.view)
+          ? 'voices'
+          : 'library';
     const people = catalogModule(route.view) === 'people';
     app.innerHTML = `${noticeText ? `<div class="catalog-feedback" role="status">${e(noticeText)}${trackedUpdate?.hash === location.hash ? ' · ' + link('查看运行', { view: 'collection', id: trackedUpdate.id, back: location.hash.slice(1) }) : ''}</div>` : ''}${content}`;
     shell.update(
       { module: people ? 'people' : 'materials', section },
-      `${people ? '人员管理' : '资料中心'}<span>/</span>${e(people ? { people: '人员目录', person: data?.person?.name || '人员详情', voices: '发言与录音', review: '发言与录音' }[route.view] : { library: '资料库', material: '资料详情', sources: '来源管理', source: '来源详情', collections: '采集管理', collection: '采集详情' }[route.view])}`
+      `${people ? '人员管理' : '资料中心'}<span>/</span>${e(people ? { people: '人员目录', person: data?.person?.name || '人员详情', voices: '发言与录音', review: '发言与录音' }[route.view] : { library: '资料库', material: '资料详情', collections: '采集管理', collection: '采集详情' }[route.view])}`
     );
     removalUI?.mount(route, data);
     mountListControls(app);
     mountPersonAvatars(app);
     mountSpeechReview();
     mountMessageDistributions(app);
-    syncSourceSelection();
+    mountMaterialToc();
     syncRecords();
     onRoute();
   }
@@ -677,28 +976,33 @@ export function createCatalog({
         const detail = libraryDetail(item, route, location.hash.slice(1));
         const hasContent = item.hasContent ?? (!!item.snapshotId || !!item.records?.length);
         const key = item.materialId || item.recordId;
-        const labels = [];
-        if (item.versionLabel && kind !== 'chat') labels.push(item.versionLabel);
+        const neutralTags = [];
+        const statusTags = [];
+        if (item.versionLabel && kind !== 'chat') neutralTags.push(item.versionLabel);
         if (kind === 'meeting' && item.meetingArtifacts) {
-          if (item.meetingArtifacts.hasNote) labels.push('含智能纪要');
+          if (item.meetingArtifacts.hasNote) neutralTags.push('含智能纪要');
           else if (!item.meetingArtifacts.hasRecording && !item.meetingArtifacts.hasTranscript)
-            labels.push('无纪要/录屏');
+            statusTags.push(['无纪要/录屏', 'is-warning']);
         }
-        if (item.awaitingContent && !attentionLabel(item)) labels.push('尚无原文');
-        if (item.usage === 'pending' || item.usage === 'retained') labels.push(states[item.usage]);
-        if (item.newerPendingVersion) labels.push('新版待确认');
-        if (item.newerVersionLabel) labels.push('有新版 ' + item.newerVersionLabel);
-        if (item.role === 'reference') labels.push('历史参考');
+        if (item.role === 'reference') neutralTags.push('历史参考');
+        if (item.awaitingContent && !attentionLabel(item))
+          statusTags.push(['尚无原文', 'is-warning']);
+        if (item.usage === 'pending') statusTags.push([states.pending, 'is-warning']);
+        else if (item.usage === 'retained') statusTags.push([states.retained, '']);
+        if (item.newerPendingVersion) statusTags.push(['新版待确认', 'is-warning']);
+        if (item.newerVersionLabel)
+          statusTags.push(['有新版 ' + item.newerVersionLabel, 'is-warning']);
         const attention = attentionLabel(item);
         const badges =
-          labels.map(label => status(label)).join('') +
+          neutralTags.map(label => `<span class="badge">${e(label)}</span>`).join('') +
           ontologyMarks(
             (item.ontologies || []).map(o =>
               route.tag === 'ontology:' + o.id && item.versionLabel
                 ? { ...o, name: o.name + ' · 关联 ' + item.versionLabel }
                 : o
             )
-          );
+          ) +
+          statusTags.map(([label, tone]) => status(label, tone)).join('');
         const headline =
           chatIdentity(
             item,
@@ -737,8 +1041,8 @@ export function createCatalog({
                 ? at(item.publishedAt)
                 : '未注明';
         const times = chat
-          ? `<div title="${e('采集范围：' + originalValue)}" data-tip="${e('采集范围：' + originalValue)}">${item.recentMessageAt ? '最近消息 ' + e(at(item.recentMessageAt)) : '暂无可见消息'}${item.lastCheckedAt ? sub('最近核实 ' + at(item.lastCheckedAt)) : ''}</div>`
-          : `<div>${e(original)} ${e(originalValue)}</div>${sub('资料库更新 ' + (item.fetchedAt ? at(item.fetchedAt) : '尚未入库'))}`;
+          ? `<div title="${e('采集范围：' + originalValue)}" data-tip="${e('采集范围：' + originalValue)}">${item.recentMessageAt ? '<span class="catalog-time-line">最近消息 <time class="catalog-time-value">' + e(at(item.recentMessageAt)) + '</time></span>' : '暂无可见消息'}${item.lastCheckedAt ? `<p class="materials-row-meta catalog-time-line">最近核实 <time class="catalog-time-value">${e(at(item.lastCheckedAt))}</time></p>` : ''}</div>`
+          : `<div class="catalog-time-line">${e(original)} <time class="catalog-time-value">${e(originalValue)}</time></div><p class="materials-row-meta catalog-time-line">资料库更新 <time class="catalog-time-value">${e(item.fetchedAt ? at(item.fetchedAt) : '尚未入库')}</time></p>`;
         const attrs = `data-id="${e(item.id)}"`,
           compact = (label, action, extra = '') =>
             b(label, action, attrs + ' ' + extra, 'inline-action');
@@ -755,8 +1059,8 @@ export function createCatalog({
             ? compact('查看总结', 'choose-summary')
             : hasContent
               ? item.usage === 'pending'
-                ? link('确认用途', { ...detail, tab: 'history' }, 'button inline-action')
-                : link('查看总结', { ...detail, tab: 'organization' }, 'button inline-action')
+                ? link('确认用途', { ...detail, tab: 'history' }, 'inline-action')
+                : link('查看总结', { ...detail, tab: 'organization' }, 'inline-action')
               : '';
         const actions = `<div class="catalog-actions">${update}${second}<button type="button" class="inline-action" data-removal-action="one" data-id="${e(item.id)}">删除</button></div>`;
         const cells = [
@@ -774,7 +1078,9 @@ export function createCatalog({
           times,
           actions,
         ];
-        return `<tr data-record-key="${e(key)}">${cells.map((c, i) => `<td class="${i === 0 ? 'record-check' : i === 3 ? 'catalog-summary' : ''}">${c}</td>`).join('')}</tr>`;
+        const timeIndex = cells.length - 2;
+        const actionIndex = cells.length - 1;
+        return `<tr data-record-key="${e(key)}">${cells.map((c, i) => `<td class="${i === 0 ? 'record-check' : i === 3 ? 'catalog-summary' : i === timeIndex ? 'catalog-time-cell' : i === actionIndex ? 'catalog-actions-cell' : ''}">${c}</td>`).join('')}</tr>`;
       })
       .join('');
     const selection = librarySelectionBar();
@@ -789,7 +1095,7 @@ export function createCatalog({
               extract: '1',
               materialKind: kind,
             }),
-          'button primary',
+          'primary-link',
           'data-library-extract role="link"'
         ) ||
         b(
@@ -863,166 +1169,11 @@ export function createCatalog({
     }
     return '已保存人工提供的内容';
   }
-  function sourcesView(result) {
-    const kind = route.kind,
-      online = kind !== 'manual',
-      columns = sourceColumns(kind),
-      selected = sourceSelection.items(kind);
-    sourceSelection.observe(
-      kind,
-      result.items.map(item => item.source)
-    );
-    const headers = columns.map(column =>
-      column.key === 'select'
-        ? {
-            label: '选择',
-            html: '<input type="checkbox" data-source-select-page aria-label="选择当前页来源">',
-          }
-        : column.label
-    );
-    const rows = result.items
-      .map(item => {
-        const source = item.source,
-          coverage = source.coverage || {},
-          state = sourceFetchState(item),
-          gaps = item.gaps || [];
-        const issues = Object.entries(coverage.unread || {})
-          .filter(([, count]) => count)
-          .map(([key, count]) => `${count} 项${componentNames[key] || '内容'}未获取`);
-        let content;
-        if (kind === 'document')
-          content =
-            e(coverageText(item)) +
-            sub('本地：' + (source.revisedAt ? at(source.revisedAt) : '修改时间未知')) +
-            sub('在线：' + (source.remoteRevisedAt ? at(source.remoteRevisedAt) : '修改时间未知')) +
-            (source.lastCheckedAt ? sub('最近在线检查：' + at(source.lastCheckedAt)) : '');
-        else if (kind === 'chat')
-          content = e(coverageText(item)) + sub('采集时段：' + span(item.policy.range));
-        else if (kind === 'meeting')
-          content =
-            Object.entries(coverage.parts || {})
-              .map(([key, value]) =>
-                sub(`${parts[key] || '其他内容'}：${product[value] || '待核对'}`)
-              )
-              .join('') || e(coverageText(item));
-        else content = e(item.settings.purpose || '未填写出处说明');
-        const detail =
-          (kind === 'chat'
-            ? gaps
-                .slice(0, 2)
-                .map(range => sub(span(range)))
-                .join('') + (gaps.length > 2 ? sub(`另有 ${gaps.length - 2} 段，详情中查看`) : '')
-            : '') +
-          (issues.length ? sub(issues.join('；')) : '') +
-          (coverage.exclusions?.length
-            ? sub(coverage.exclusions.length + ' 处内容已按范围排除')
-            : '');
-        const action = online
-          ? b(
-              kind === 'meeting' ? '重新获取' : kind === 'chat' ? '更新消息' : '获取更新',
-              'collect',
-              `data-id="${e(source.id)}"`
-            ) + b('调整采集策略', 'policy', `data-id="${e(source.id)}"`)
-          : b('编辑说明', 'source-edit', `data-id="${e(source.id)}"`);
-        return `<tr data-source-row="${e(source.id)}">${online ? `<td><input type="checkbox" data-source-select="${e(source.id)}" aria-label="选择 ${e(source.title)}"></td>` : ''}<td>${sourceTitle(source)}${sub({ current: '本期范围', reference: '历史参考', pending: '来源用途待确认' }[item.settings.role])}</td><td>${content}</td><td>${status(state.label, state.tone)}${detail}</td><td class="source-date">${source.capturedAt ? at(source.capturedAt) : '尚未获取'}</td><td><div class="catalog-actions">${action}</div></td></tr>`;
-      })
-      .join('');
-    const selection = online
-      ? `<span class="source-selection-summary" title="同一类型的选择在翻页和搜索后保留；提交前可核对完整清单"><span data-source-selection-count aria-live="polite">已选 ${selected.length} 项</span>${b('清空', 'sources-clear-selection', selected.length ? '' : 'hidden', 'inline-action')}</span>`
-      : '';
-    const update = online
-      ? b(
-          `${icon('refresh')}批量更新`,
-          'sources-bulk-collect',
-          `${selected.length ? '' : 'disabled'} title="${selected.length ? `更新已选 ${selected.length} 个来源` : '请先勾选要更新的来源'}"`,
-          'primary'
-        )
-      : '';
-    const primary = online
-      ? splitAction({
-          primary: update,
-          items: b(
-            `${icon('plus')}<span>批量导入<small>添加文档、群聊或会议来源</small></span>`,
-            'batch',
-            'role="menuitem"',
-            'list-action-item'
-          ),
-          id: 'source-batch-actions',
-          label: '更多来源操作',
-        })
-      : b(`${icon('plus')}添加人工材料`, 'manual', '', 'primary');
-    return (
-      pageHead('来源管理', tabs(Object.entries(kinds), kind)) +
-      filters({ placeholder: '搜索来源名称', actions: catalogActions(primary, '', selection) }) +
-      `<div class="materials-work">${panel(
-        '',
-        table(
-          headers,
-          rows ||
-            `<tr><td colspan="${headers.length}">${route.q?.trim() ? empty('没有找到匹配的来源，试试其他名称。') : empty(online ? '还没有这类来源' : '还没有人工材料', online ? '在右上角下拉菜单中选择「批量导入」，添加来源链接或群 ID。' : '点击「添加人工材料」保存文字或文件。')}</td></tr>`,
-          'sources sources-' + kind,
-          columns.map(column => column.key)
-        ) + pagination(result)
-      )}</div>`
-    );
-  }
-  function sourceTitle(source) {
-    return chatIdentity(
-      source,
-      `<span class="catalog-title-link source-title-link"><a class="materials-name" title="${e(source.title)}" href="${e(hash({ view: 'source', id: source.id, back: location.hash.slice(1) }))}">${e(source.title)}</a>${external(source)}</span>`
-    );
-  }
-  function syncSourceSelection() {
-    if (route.view !== 'sources' || route.kind === 'manual') return;
-    const selected = new Set(sourceSelection.items(route.kind).map(item => item.id)),
-      inputs = [...app.querySelectorAll('[data-source-select]')];
-    for (const node of inputs) {
-      node.checked = selected.has(node.dataset.sourceSelect);
-      node.closest('tr').classList.toggle('is-selected', node.checked);
-    }
-    const all = app.querySelector('[data-source-select-page]'),
-      count = inputs.filter(node => node.checked).length;
-    if (all) {
-      all.disabled = !inputs.length;
-      all.checked = !!inputs.length && count === inputs.length;
-      all.indeterminate = count > 0 && count < inputs.length;
-    }
-    const counter = app.querySelector('[data-source-selection-count]');
-    if (counter) counter.textContent = `已选 ${selected.size} 项`;
-    const clear = app.querySelector('[data-action="sources-clear-selection"]');
-    if (clear) clear.hidden = !selected.size;
-    const update = app.querySelector('[data-action="sources-bulk-collect"]');
-    if (update) {
-      update.disabled = !selected.size;
-      update.title = selected.size ? `更新已选 ${selected.size} 个来源` : '请先勾选要更新的来源';
-    }
-  }
   function policySummary(policy) {
     return { local: '本机采集', manual: '人工导入' }[policy.executor] || '待核对';
   }
   function policyBody(item) {
     return `<p>${e(policySummary(item.policy))}</p>${sub(item.policy.parts.map(key => parts[key]).join('、'))}${sub(item.policy.review === 'automatic' ? '校验通过后使用' : '确认后使用')}<div class="catalog-actions">${b('调整采集策略', 'policy', `data-id="${item.source.id}"`)}</div>`;
-  }
-  function sourceView(item) {
-    const s = item.source,
-      gaps = item.gaps || [];
-    const coverage = item.coverage?.length
-      ? item.coverage
-          .map(
-            row =>
-              `<div class="catalog-history"><p>${e(span(row))} · ${row.complete ? '已检查完整窗口' : row.actualComplete ? '已检查至 ' + at(row.actualTo) : '部分获取'}</p>${sub(row.evidence)}</div>`
-          )
-          .join('')
-      : s.kind === 'chat'
-        ? '<p>尚无可核对的消息采集范围。</p>'
-        : '<p>该类型按原文及会议产物记录完整度。</p>';
-    const missing = gaps.length
-      ? `<details><summary>${gaps.length} 段消息待获取</summary>${gaps.map(range => sub(span(range))).join('')}</details>`
-      : '';
-    return (
-      pageHead(s.title, '', kinds[s.kind]) +
-      `<div class="materials-work"><div class="materials-reading-actions">${link('返回来源列表', route.back ? Object.fromEntries(new URLSearchParams(route.back)) : { view: 'sources', kind: s.kind })}<div class="head-actions">${external(s)}${s.kind === 'document' ? b('检查在线版本', 'check-online', `data-id="${s.id}"`) : ''}${b('编辑来源', 'source-edit')}${s.kind === 'manual' ? '' : b('获取更新', 'collect', `data-id="${s.id}"`, 'primary')}</div></div><div class="catalog-detail-grid"><div>${panel('获取情况', `<p>${e(coverageText(item))}</p>${sub('最近获取：' + (s.capturedAt ? at(s.capturedAt) : '尚未获取'))}${s.lastCheckedAt ? sub('最近在线检查：' + at(s.lastCheckedAt)) : ''}${s.lastReadError ? note(s.lastReadError, true) : ''}${s.snapshotId ? link('阅读已保存资料', { view: 'material', id: s.id, usage: 'all', back: location.hash.slice(1) }) : ''}`)}${panel('已获取范围', coverage + missing)}${panel('来源用途', `<p>${e(item.settings.purpose || '尚未填写用途说明')}</p>${sub({ current: '本期范围', reference: '历史参考，按原本年份使用', pending: '来源用途待确认，暂不进入默认 AI 整理。请在「编辑来源」中选择本期范围或历史参考。' }[item.settings.role])}`)}</div><aside>${panel('生效策略', policyBody(item))}${panel('内容记录', `<p>${item.versions.length} 份内容记录</p>${sub('内容未变化的获取不会新增内容记录。')}${s.snapshotId ? link('查看历史记录', { view: 'material', id: s.id, tab: 'history', usage: 'all', back: location.hash.slice(1) }) : ''}`)}</aside></div></div>`
-    );
   }
   function collectionsView(value) {
     const tab = route.tab || 'records',
@@ -1042,13 +1193,13 @@ export function createCatalog({
           return scheduleFields(kind, plan, { name, inherits });
         })
         .join('');
-      const schedule = `<div class="sync-plan-grid">${scheduleFields('global', syncSettings.schedule.global, { name: '全局默认', global: true })}${typePlans}<div class="sync-plan"><h3>人工材料</h3><p class="materials-row-meta">仅手动</p></div></div>`;
+      const schedule = `<div class="sync-plan-grid">${scheduleFields('global', syncSettings.schedule.global, { name: '全局默认', global: true })}${typePlans}<div class="sync-plan" role="group" aria-label="人工材料"><h3>人工材料</h3><p class="materials-row-meta">仅手动</p></div></div>`;
       const types = table(
         ['类型', '执行方式', '获取内容', '资料使用规则', '操作'],
         items
           .map(
             policy =>
-              `<tr><td>${kinds[policy.kind]}</td><td>${e({ local: '本机采集', manual: '人工导入' }[policy.executor])}${policy.kind === 'chat' ? sub(span(policy.range)) : ''}</td><td>${e(policy.parts.map(key => parts[key] || key).join('、'))}</td><td>${policy.review === 'automatic' ? '校验通过后使用' : '确认后使用'}</td><td>${b('调整策略', 'default-policy', `data-kind="${policy.kind}"`, 'inline-action')}</td></tr>`
+              `<tr><td>${kinds[policy.kind]}</td><td>${e({ local: '本机采集', manual: '人工导入' }[policy.executor])}${policy.kind === 'chat' ? sub(span(policy.range)) : ''}</td><td>${e(policy.parts.map(key => parts[key] || key).join('、'))}</td><td>${policy.review === 'automatic' ? '校验通过后使用' : '确认后使用'}</td><td class="catalog-actions-cell">${b('调整策略', 'default-policy', `data-kind="${policy.kind}"`, 'inline-action')}</td></tr>`
           )
           .join('')
       );
@@ -1066,7 +1217,7 @@ export function createCatalog({
             })
           )}
           ${panel('全量检查策略', checkStrategyFields(syncSettings.checkStrategy))}
-          <div class="head-actions sync-save"><button type="submit" class="primary">保存更新与检查策略</button></div>
+          <div class="form-actions sync-save"><span class="small muted">以上三项配置一并保存；下方「类型默认采集范围」按行单独调整。</span><button type="submit" class="primary">保存更新与检查策略</button></div>
         </form>${panel('类型默认采集范围', types)}</div>`
       );
     }
@@ -1079,10 +1230,33 @@ export function createCatalog({
           value.orchestration?.agents,
           value.orchestration?.ontologies
         );
-        return `<tr><td>${link(e(task.reason || type), destination, 'materials-name')}</td><td><span class="badge">${e(type)}</span></td>
+        const fallbackTitles = Array.isArray(task.items)
+          ? [...new Set(task.items.map(item => item.source?.title).filter(Boolean))]
+          : [];
+        const titles = task.targetTitles?.length ? task.targetTitles : fallbackTitles;
+        const targetCount = task.targetCount ?? (fallbackTitles.length || runSummary(task).sources);
+        const targetText =
+          task.targetSummary ||
+          (titles.length
+            ? titles.slice(0, 2).join('、') +
+              (targetCount > Math.min(2, titles.length) ? ` 等 ${targetCount} 项` : '')
+            : first.scope || '—');
+        const targetTitleAttr = titles.length ? ` title="${e(titles.join('、'))}"` : '';
+        const kindLabels = (task.targetKinds || [])
+          .map(kind => kinds[kind] || kind)
+          .filter(Boolean)
+          .join(' · ');
+        const rowActions = [];
+        if (second.batchId) rowActions.push(batchHistoryLink(second));
+        if (task.hasAttention || issuePhases.includes(first.status))
+          rowActions.push(link('查看异常', { ...destination, attention: '1' }, 'inline-action'));
+        return `<tr><td>${link(e(task.reason || type), destination, 'materials-name')}</td>
+        <td class="collections-target-cell"${targetTitleAttr}><div>${e(targetText)}</div>${kindLabels ? sub(kindLabels) : ''}</td>
+        <td><span class="badge">${e(type)}</span></td>
         <td>${runStatus(first.status)}${sub(first.summary)}</td>
-        <td>${runStatus(second.status)}${second.batchId ? batchHistoryLink(second) : ''}</td>
-        <td>${e(at(task.createdAt))}</td><td>${link('详情', destination, 'button inline-action')}</td></tr>`;
+        <td>${runStatus(second.status)}${second.scope && second.scope !== '—' ? sub(second.scope) : ''}</td>
+        <td class="catalog-time-cell"><time class="catalog-time-value">${e(at(task.createdAt))}</time></td>
+        <td class="catalog-actions-cell"><div class="catalog-actions">${rowActions.join('') || '—'}</div></td></tr>`;
       })
       .join('');
     const toolbar = `<form id="catalog-search" class="materials-filters workspace-filter list-filter-row">
@@ -1096,7 +1270,7 @@ export function createCatalog({
     return (
       pageHead('采集管理', pageTabs) +
       toolbar +
-      `<div class="materials-work">${panel('', table(['运行记录', '类型', '步骤 1 · 资料同步与可读核验', '步骤 2 · 本体整理', '发起时间', '操作'], rows || `<tr><td colspan="6">${empty('当前筛选条件下暂无运行记录')}</td></tr>`, 'collections') + pagination(value))}</div>`
+      `<div class="materials-work">${panel('', table(['运行记录', '采集对象', '类型', '步骤 1 · 资料同步与可读核验', '步骤 2 · 本体整理', '发起时间', '操作'], rows || `<tr><td colspan="7">${empty('当前筛选条件下暂无运行记录')}</td></tr>`, 'collections') + pagination(value))}</div>`
     );
   }
   function remoteTaskDetails(task) {
@@ -1212,7 +1386,7 @@ export function createCatalog({
               usage: 'all',
               back: location.hash.slice(1),
             },
-            'button inline-action'
+            'inline-action'
           )
         : '';
       const repair =
@@ -1256,9 +1430,18 @@ export function createCatalog({
         : item.machineOnly
           ? '已保存 ' + item.savedMessages + ' 条 · 跳过 ' + item.skippedMessages + ' 条'
           : resultLabel(item, phases);
+      const rowTone = item.automaticallyRepaired
+        ? 'is-success'
+        : item.state === 'failed'
+          ? 'is-error'
+          : warning
+            ? 'is-warning'
+            : ['saved', 'completed', 'checked'].includes(item.state)
+              ? 'is-success'
+              : '';
       return `<tr><td>${chatRun ? e(purposeLabels[chatRangePurpose(item)] || '指定时段') : e(item.source.title) + sub(kinds[item.source.kind] || '')}</td>
         <td>${item.range ? e(span(item.range)) : e((item.policy?.parts || []).map(key => parts[key] || key).join('、'))}</td>
-        <td>${status(rowResult, warning && !item.automaticallyRepaired ? 'is-warning' : '')}${item.reason ? sub(item.reason) : ''}${!item.machineOnly && summary && summary !== item.reason ? sub(summary) : ''}${diagnostic}
+        <td>${status(rowResult, rowTone)}${item.reason ? sub(item.reason) : ''}${!item.machineOnly && summary && summary !== item.reason ? sub(summary) : ''}${diagnostic}
         ${segments.length ? `<details><summary>${segments.length} 段未能核实</summary>${segments.map(segment => sub(span(segment.range) + ' · ' + segment.reason)).join('')}</details>` : ''}</td>
         <td>${status(readbackLabels[readback] || readbackLabels.skipped, readback === 'passed' ? 'is-success' : readback === 'failed' ? 'is-warning' : '')}
         ${!item.machineOnly && (item.readback?.issues || []).length ? `<details><summary>打开验证说明</summary>${item.readback.issues.map(issue => sub(issue.reason)).join('')}</details>` : ''}</td>
@@ -1329,10 +1512,10 @@ export function createCatalog({
       ? link(
           '查看自动补齐运行',
           { view: 'collection', id: task.autoRepairRunId, back: location.hash.slice(1) },
-          'button secondary'
+          'secondary-link'
         )
       : task.checkRunId
-        ? link('查看原全量检查', { view: 'collection', id: task.checkRunId }, 'button secondary')
+        ? link('查看原全量检查', { view: 'collection', id: task.checkRunId }, 'secondary-link')
         : '';
     const totals = runSummary(task);
     const checked = task.items.filter(item => currentReadbackStatus(item) === 'passed').length;
@@ -1344,7 +1527,7 @@ export function createCatalog({
       : `已完成 ${totals.completed} 个 · 异常 ${totals.attention} 个`;
     const facts = `<dl class="catalog-facts">
       <dt>发起时间</dt><dd>${e(at(task.createdAt))}</dd>
-      <dt>执行状态</dt><dd>${e(phases[task.currentPhase || task.phase] || task.phase)}</dd>
+      <dt>执行状态</dt><dd>${runStatus(task.currentPhase || task.phase)}</dd>
       <dt>覆盖来源</dt><dd>${chatRun ? [groups.length + ' 个群', groups.some(group => group.fresh) && groups.reduce((n, g) => n + g.fresh, 0) + ' 段新消息', groups.some(group => group.history) && groups.reduce((n, g) => n + g.history, 0) + ' 段历史复核'].filter(Boolean).join(' · ') : totals.sources + ' 个'}</dd>
       <dt>结果汇总</dt><dd>${e(outcome)}</dd>
       <dt>资料库打开验证</dt><dd>通过 ${checked} 项${partial ? ` · 部分可读 ${partial} 项` : ''} · 失败 ${failed} 项 · 未执行 ${skipped} 项</dd>
@@ -1410,7 +1593,15 @@ export function createCatalog({
       return `<section class="catalog-transcript ${route.blockId === item.id ? 'is-target' : ''}" data-block="${e(item.id)}" id="block-${index}" tabindex="-1"><button class="inline-action" type="button" data-action="seek" data-ms="${item.startMs || 0}" aria-label="播放 ${stamp(item.startMs)} 附近录音">${stamp(item.startMs)}</button><span class="catalog-speaker">${binding ? link(e(binding.personName), { view: 'person', id: binding.personId, back: location.hash.slice(1) }) : e(label || '未标注发言人')}</span><p>${e(item.text)}</p></section>`;
     } else {
       const heading = /^(h[1-9]|heading.*|title)$/.test(item.type || '');
-      body = `<${heading ? 'h2' : 'p'}>${e(item.text || item.heading || '')}</${heading ? 'h2' : 'p'}>`;
+      if (heading) {
+        const match = /^h([1-9])|heading[_-]?([1-9])/i.exec(item.type || '');
+        const level = match ? Math.min(6, Math.max(2, Number(match[1] || match[2]))) : 2;
+        body = `<h${level} id="doc-heading-${index}" tabindex="-1">${e(item.text || item.heading || '')}</h${level}>`;
+      } else {
+        const rawText = item.text || item.heading || '';
+        const parsedChat = data.source.kind === 'chat' ? parseFeishuMessageHtml(rawText) : null;
+        body = parsedChat || `<p>${e(rawText)}</p>`;
+      }
     }
     if (
       data.source.kind === 'chat' &&
@@ -1419,23 +1610,22 @@ export function createCatalog({
       !item.revisionUncertain
     ) {
       const children = item.forwardedMessages || [];
-      const text = child =>
-        child.deleted
-          ? '消息已撤回'
-          : typeof child.content === 'string'
-            ? child.content
-            : child.content
-              ? JSON.stringify(child.content)
-              : '未取得正文';
+      const childBody = child => {
+        if (child.deleted) return '<p class="muted">消息已撤回</p>';
+        const parsed = parseFeishuMessageHtml(child.content);
+        if (parsed) return parsed;
+        if (typeof child.content === 'string') return `<p>${e(child.content)}</p>`;
+        return '<p class="muted">未取得正文</p>';
+      };
       body =
         '<p>合并转发' +
         (typeof item.edited === 'boolean' ? ' · ' + (item.edited ? '已编辑' : '未编辑') : '') +
         '</p>' +
         (children.length
-          ? '<details><summary>查看 ' +
+          ? '<details class="materials-diagnostics"><summary>查看 ' +
             children.length +
             ' 条转发内容</summary><ol>' +
-            children.map(child => '<li>' + e(text(child)) + '</li>').join('') +
+            children.map(child => '<li>' + childBody(child) + '</li>').join('') +
             '</ol></details>'
           : body);
     }
@@ -1674,7 +1864,7 @@ export function createCatalog({
           link('下一处', { ...route, hit: nav.hit + 1, blockId: '' })
         : '';
     const prompt = chat ? '查找群消息' : '查找发言人或原文';
-    return `<div class="record-speech-tools"><span>${chat ? result.source.messages + ' 条可见消息' : '已保存 ' + nav.turns + ' 段发言'}</span><form id="record-speech-search" role="search"><input ${searchAttributes} name="speechQuery" maxlength="300" value="${e(queryText)}" aria-label="${prompt}" placeholder="${prompt}"><button type="submit" class="inline-action">查找</button></form>${queryText ? metaSearch() : ''}${nav.anchors?.length > 1 ? `<label>跳至 <select name="speechJump" aria-label="跳至会议时间或议题"><option value="">选择位置</option>${nav.anchors.map(a => `<option value="${e(a.blockId)}">${e(stamp(a.ms) + (a.title ? '　' + a.title : ''))}</option>`).join('')}</select></label>` : ''}</div>`;
+    return `<div class="record-speech-tools"><span>${chat ? result.source.messages + ' 条可见消息' : '已保存 ' + nav.turns + ' 段发言'}</span><form id="record-speech-search" role="search">${searchInput({ name: 'speechQuery', value: queryText, placeholder: prompt, label: prompt, maxLength: 300 })}<button type="submit" class="query-action">查找</button></form>${queryText ? metaSearch() : ''}${nav.anchors?.length > 1 ? `<label>跳至 <select name="speechJump" aria-label="跳至会议时间或议题"><option value="">选择位置</option>${nav.anchors.map(a => `<option value="${e(a.blockId)}">${e(stamp(a.ms) + (a.title ? '　' + a.title : ''))}</option>`).join('')}</select></label>` : ''}</div>`;
     function metaSearch() {
       return `<span role="status">${nav.matches ? nav.hit + 1 + ' / ' + nav.matches : '没有找到匹配发言'}</span>${steps}`;
     }
@@ -1743,9 +1933,9 @@ export function createCatalog({
           : link(
               '查看运行',
               { view: 'collection', id: row.id, back: location.hash.slice(1) },
-              'button inline-action'
+              'inline-action'
             );
-        return `<tr><td>${e(at(row.at))}</td><td>${check ? '在线检查' : runTypes[row.runType] || '手工更新'}</td><td>${e(label)}${detail}</td><td>${action}</td></tr>`;
+        return `<tr><td class="catalog-time-cell"><time class="catalog-time-value">${e(at(row.at))}</time></td><td>${check ? '在线检查' : runTypes[row.runType] || '手工更新'}</td><td>${e(label)}${detail}</td><td class="catalog-actions-cell">${action || '—'}</td></tr>`;
       })
       .join('');
     const counts = new Map(
@@ -1758,8 +1948,8 @@ export function createCatalog({
       .map(
         version =>
           `<tr><td>${e(version.versionLabel || '—')}${result.entries?.length > 1 ? sub(result.entries.find(entry => entry.id === version.sourceId)?.url || version.sourceId) : ''}${version.reading ? sub('正在阅读') : ''}</td>
-      <td>${e(at(version.capturedAt))}</td><td>${e(version.versionReason || '历史保存版本')}</td><td>${version.referenceCount ?? '—'}</td>
-      <td>${link('阅读原文', { ...route, id: version.sourceId || s.id, snapshotId: version.snapshotId, usage: 'all', tab: 'content', blockId: '', section: 'body', offset: 0 }, 'button inline-action')}</td></tr>`
+      <td class="catalog-time-cell"><time class="catalog-time-value">${e(at(version.capturedAt))}</time></td><td>${e(version.versionReason || '历史保存版本')}</td><td class="number">${version.referenceCount ?? '—'}</td>
+      <td class="catalog-actions-cell">${link('阅读原文', { ...route, id: version.sourceId || s.id, snapshotId: version.snapshotId, usage: 'all', tab: 'content', blockId: '', section: 'body', offset: 0 }, 'inline-action')}</td></tr>`
       )
       .join('');
     const progress = config.confirmedProgress;
@@ -1779,7 +1969,7 @@ export function createCatalog({
             updateLabel(config),
             'collect',
             attrs + (trackedUpdate?.pending && trackedUpdate.sourceId === s.id ? ' disabled' : ''),
-            'inline-action'
+            'secondary'
           );
     const windows =
       s.aggregate && result.coveredSpans
@@ -1807,7 +1997,11 @@ export function createCatalog({
         : panel(
             '保存版本',
             versions
-              ? table(['版本', '入库时间', '变化说明', '引用数', '操作'], versions, 'sync-versions')
+              ? table(
+                  ['版本', '入库时间', '变化说明', { label: '引用数', cls: 'number' }, '操作'],
+                  versions,
+                  'sync-versions'
+                )
               : sub('尚无原文')
           );
     const pendingWindows =
@@ -1826,9 +2020,11 @@ export function createCatalog({
       .map(entry => {
         const state = entry.state;
         if (!state || s.kind === 'manual') return '';
+        const entryLabel = entry.title || kinds[s.kind] || '原始入口';
+        const entryLink = entry.url ? safeExternalLink(entry.url, entryLabel) : e(entryLabel);
         return (
           '<div class="catalog-setting-row"><span>' +
-          e(entry.url || entry.title) +
+          entryLink +
           sub(state.reason || (state.enabled ? '正在跟进' : '已停止采集')) +
           '</span>' +
           b(
@@ -1851,8 +2047,8 @@ export function createCatalog({
       (entries ? panel('采集入口', entries) : '') +
       panel(
         '获取情况',
-        `<p>${e(progressText)}</p>${sub(coverageText(config))}${s.kind !== 'manual' ? sub('自动更新 · ' + scheduleLabel(config.updatePlan)) : ''}${note(config.source.lastReadError, true)}${action}${config.pendingCount ? `<h3>待补 ${config.pendingCount} 项</h3>${pendingList(config.pendingItems)}` : ''}`,
-        settings
+        `<p>${e(progressText)}</p>${sub(coverageText(config))}${s.kind !== 'manual' ? sub('自动更新 · ' + scheduleLabel(config.updatePlan)) : ''}${note(config.source.lastReadError, true)}${config.pendingCount ? `<h3>待补 ${config.pendingCount} 项</h3>${pendingList(config.pendingItems)}` : ''}`,
+        action + settings
       ) +
       (s.snapshotId ? usageSettings(s) : '') +
       saved +
@@ -1871,7 +2067,7 @@ export function createCatalog({
         workbenchLink(
           '在工作台查看此版本的引用',
           '#' + new URLSearchParams({ ...route, module: 'materials', usage: 'all' }),
-          'button'
+          'secondary-link'
         ) || sub('当前资料服务未连接本体工作台。')
       );
     const project = relations.projects || {},
@@ -1962,8 +2158,8 @@ export function createCatalog({
         : { view: 'library', kind: s.kind };
     if (s.awaitingContent)
       return (
-        pageHead(s.title) +
-        `<div class="materials-work">${readingBack(back)}${updateHistory(result)}</div>`
+        `<header class="materials-heading record-reading-head"><div class="materials-reading-actions">${readingBack(back)}</div><div class="materials-title"><h1 id="page-title" tabindex="-1">${e(s.title)}</h1><div class="head-actions">${external(s)}</div></div>${sub(kinds[s.kind] + ' · 尚未获取原文')}</header>` +
+        `<div class="materials-work">${updateHistory(result)}</div>`
       );
     const options = [
       ['content', s.kind === 'meeting' ? '会议发言' : '原文'],
@@ -1973,7 +2169,7 @@ export function createCatalog({
     ];
     const projectLink =
       integrated && s.usage === 'active' && s.snapshotId
-        ? `<a class="secondary" href="#module=projects&amp;view=projects&amp;fromSource=${encodeURIComponent(s.id)}&amp;fromSnapshot=${encodeURIComponent(s.snapshotId || '')}${route.blockId ? '&amp;fromBlock=' + encodeURIComponent(route.blockId) : ''}">用于项目</a>`
+        ? `<a class="secondary-link" href="#module=projects&amp;view=projects&amp;fromSource=${encodeURIComponent(s.id)}&amp;fromSnapshot=${encodeURIComponent(s.snapshotId || '')}${route.blockId ? '&amp;fromBlock=' + encodeURIComponent(route.blockId) : ''}">用于项目</a>`
         : '';
     const controls =
       integrated && (s.snapshotId || s.records?.length)
@@ -2000,20 +2196,17 @@ export function createCatalog({
     else if (tab === 'history') body = updateHistory(result);
     else {
       const section = route.section || 'body';
-      const readingControls = `<div class="head-actions">${[
-        ['body', '原文'],
+      const readingControls = `<nav class="overview-views reading-section-switch" aria-label="内容分区">${[
+        ['body', '正文'],
         ['comments', '评论'],
         ['images', '原图'],
         ['attachments', '附件'],
       ]
-        .map(([key, label]) =>
-          link(
-            label,
-            { ...route, section: key, offset: 0, blockId: '' },
-            `view-segment ${section === key ? 'active' : ''}`
-          )
-        )
-        .join('')}</div>`;
+        .map(([key, label]) => {
+          const href = hash({ ...route, section: key, offset: 0, blockId: '' });
+          return `<a href="${e(href)}"${section === key ? ' aria-current="page"' : ''}>${e(label)}</a>`;
+        })
+        .join('')}</nav>`;
       let original =
         section === 'body'
           ? originalBlocks(result.items)
@@ -2031,7 +2224,7 @@ export function createCatalog({
         original = note(result.gaps.map(gap => span(gap) + ' 消息未获取').join('\n')) + original;
       if (result.unidentified?.length)
         original +=
-          '<details><summary>缺少消息编号的原记录（' +
+          '<details class="materials-diagnostics"><summary>缺少消息编号的原记录（' +
           result.unidentified.length +
           '）</summary><ul>' +
           result.unidentified
@@ -2061,13 +2254,40 @@ export function createCatalog({
           : '';
       const latest = historicalVersion(s, result.versions);
       const historical = latest
-        ? `<div class="sync-history-notice" role="status"><span>正在阅读历史版本 ${e(s.versionLabel || '')}</span>${link('切回最新版' + (latest.versionLabel ? ' ' + e(latest.versionLabel) : ''), { ...route, id: latest.sourceId || s.id, snapshotId: latest.snapshotId, blockId: '', anchor: '', imageId: '', quote: '', returnKey: route.returnKey, offset: 0, section: 'body', tab: 'content', usage: 'all' }, 'button inline-action')}</div>`
+        ? `<div class="sync-history-notice" role="status"><span>正在阅读历史版本 ${e(s.versionLabel || '')}</span>${link('切回最新版' + (latest.versionLabel ? ' ' + e(latest.versionLabel) : ''), { ...route, id: latest.sourceId || s.id, snapshotId: latest.snapshotId, blockId: '', anchor: '', imageId: '', quote: '', returnKey: route.returnKey, offset: 0, section: 'body', tab: 'content', usage: 'all' }, 'inline-action')}</div>`
         : '';
+      const tocHeadings =
+        section === 'body' && s.kind !== 'chat'
+          ? (result.items || [])
+              .map((item, index) => {
+                if (!/^(h[1-9]|heading.*|title)$/.test(item.type || '')) return null;
+                const headingText = String(item.text || item.heading || '').trim();
+                if (!headingText) return null;
+                const match = /^h([1-9])|heading[_-]?([1-9])/i.exec(item.type || '');
+                const rawLevel = match ? Number(match[1] || match[2]) : 2;
+                return { targetId: `doc-heading-${index}`, title: headingText, level: rawLevel };
+              })
+              .filter(Boolean)
+          : [];
+      const minHeadingLevel = tocHeadings.length ? Math.min(...tocHeadings.map(h => h.level)) : 2;
+      const tocHtml = tocHeadings.length
+        ? `<aside class="reader-toc" aria-labelledby="material-toc-title"><p id="material-toc-title">目录</p><nav class="reader-toc-menu" aria-label="文档目录">${tocHeadings
+            .map(
+              (h, i) =>
+                `<button type="button" class="toc-entry" data-action="material-toc-jump" data-target="${e(h.targetId)}" data-depth="${Math.min(3, Math.max(0, h.level - minHeadingLevel))}"${i === 0 ? ' aria-current="location"' : ''}>${e(h.title)}</button>`
+            )
+            .join('')}</nav></aside>`
+        : '';
+      const articleClass =
+        s.kind === 'meeting'
+          ? 'catalog-meeting-text reading-document reading-article'
+          : 'materials-document reading-document reading-article';
+      const contentBody = `<div class="reader-content"><article class="${articleClass}">${original || empty(s.kind === 'meeting' && s.recording === 'acquired' ? '仅保存了录音，暂无文字稿' : s.kind === 'meeting' && s.meetingArtifacts && !s.meetingArtifacts.hasNote && !s.meetingArtifacts.hasRecording ? '该会议未开启录制与智能纪要' : '这个分区暂无已保存内容')}</article>${tocHtml}</div>`;
       body =
         historical +
         panel(
           '已保存原文',
-          `${section === 'body' ? speechTools(result) : ''}${dictionary}${s.kind === 'meeting' && section === 'body' && s.noteMarkdown ? `<details class="catalog-note-summary" open><summary>飞书智能纪要（AI 参考总结，知识引用请以原始逐字稿为准）</summary><pre class="catalog-note-body">${e(s.noteMarkdown)}</pre></details>` : ''}<div class="${s.kind === 'meeting' ? 'catalog-meeting-text' : 'materials-document'}">${original || empty(s.kind === 'meeting' && s.recording === 'acquired' ? '仅保存了录音，暂无文字稿' : s.kind === 'meeting' && s.meetingArtifacts && !s.meetingArtifacts.hasNote && !s.meetingArtifacts.hasRecording ? '该会议未开启录制与智能纪要' : '这个分区暂无已保存内容')}</div>${pagination(result)}`,
+          `${section === 'body' ? speechTools(result) : ''}${dictionary}${s.kind === 'meeting' && section === 'body' && s.noteMarkdown ? `<details class="catalog-note-summary" open><summary>飞书智能纪要（AI 参考总结，知识引用请以原始逐字稿为准）</summary><pre class="catalog-note-body">${e(s.noteMarkdown)}</pre></details>` : ''}${contentBody}${pagination(result)}`,
           readingControls
         );
     }
@@ -2229,7 +2449,7 @@ export function createCatalog({
     const rows = result.items
       .map(
         person =>
-          `<tr><td><div class="catalog-person-identity">${personAvatar(person)}<div>${link(e(person.name), { view: 'person', id: person.id, back: location.hash.slice(1) }, 'materials-name')}${sub(person.body)}</div></div></td><td>${e(person.aliases.join('、') || '—')}</td><td>${person.accounts.length ? person.accounts.map(account => sub(account.displayName || '已绑定飞书账号')).join('') : '未绑定'}</td><td>${person.identityStatus === 'confirmed' ? '身份已核实' : '身份未核实'}</td><td>${person.sampleCount} 份有效录音${person.sampleCount ? sub('可在详情回听') : ''}</td><td>${b('编辑', 'person-edit', `data-id="${person.id}"`)}</td></tr>`
+          `<tr><td><div class="catalog-person-identity">${personAvatar(person)}<div>${link(e(person.name), { view: 'person', id: person.id, back: location.hash.slice(1) }, 'materials-name')}${sub(person.body)}</div></div></td><td>${e(person.aliases.join('、') || '—')}</td><td>${person.accounts.length ? person.accounts.map(account => sub(account.displayName || '已绑定飞书账号')).join('') : '未绑定'}</td><td>${person.identityStatus === 'confirmed' ? '身份已核实' : '身份未核实'}</td><td>${person.sampleCount} 份有效录音${person.sampleCount ? sub('可在详情回听') : ''}</td><td class="catalog-actions-cell">${b('编辑', 'person-edit', `data-id="${person.id}"`, 'inline-action')}</td></tr>`
       )
       .join('');
     return (
@@ -2245,7 +2465,7 @@ export function createCatalog({
     return items
       .map(
         sample =>
-          `<tr><td>${sample.personName ? link(e(sample.personName), { view: 'person', id: sample.personId, back: location.hash.slice(1) }) : e(data.person?.name)}</td><td>${link(e(sample.sourceTitle || '查看来源会议'), { view: 'material', id: sample.sourceId, snapshotId: sample.snapshotId, blockId: sample.blockId, usage: 'all', back: location.hash.slice(1) })}${sub(`${stamp(sample.startMs)} — ${stamp(sample.endMs)} · ${sample.label || '未标注平台标签'}`)}</td><td>${sample.needsReview ? '归属待复核' : sample.status === 'active' ? '有效样本' : '已停用'}${sub('确认于 ' + at(sample.confirmedAt))}</td><td><div class="catalog-actions">${b('回听', 'play-sample', `data-id="${sample.id}"`)}${b(sample.status === 'active' ? '停用' : '恢复', 'sample-state', `data-id="${sample.id}"`)}${b('更正归属', 'sample-correct', `data-id="${sample.id}"`)}</div></td></tr>`
+          `<tr><td>${sample.personName ? link(e(sample.personName), { view: 'person', id: sample.personId, back: location.hash.slice(1) }) : e(data.person?.name)}</td><td>${link(e(sample.sourceTitle || '查看来源会议'), { view: 'material', id: sample.sourceId, snapshotId: sample.snapshotId, blockId: sample.blockId, usage: 'all', back: location.hash.slice(1) })}${sub(`${stamp(sample.startMs)} — ${stamp(sample.endMs)} · ${sample.label || '未标注平台标签'}`)}</td><td>${sample.needsReview ? '归属待复核' : sample.status === 'active' ? '有效样本' : '已停用'}${sub('确认于 ' + at(sample.confirmedAt))}</td><td class="catalog-actions-cell"><div class="catalog-actions">${b('回听', 'play-sample', `data-id="${sample.id}"`, 'inline-action')}${b(sample.status === 'active' ? '停用' : '恢复', 'sample-state', `data-id="${sample.id}"`, 'inline-action')}${b('更正归属', 'sample-correct', `data-id="${sample.id}"`, 'inline-action')}</div></td></tr>`
       )
       .join('');
   }
@@ -2313,35 +2533,39 @@ export function createCatalog({
           { label: '操作', field: 'action' },
         ];
     const rowAction = (target, label, subject) =>
-      `<a class="secondary-link" href="${e(hash(target))}" data-row-action aria-label="${e(label + '，' + subject)}">${label}</a>`;
+      `<a class="inline-action" href="${e(hash(target))}" data-row-action aria-label="${e(label + '，' + subject)}">${label}</a>`;
     const back = location.hash.slice(1);
     const rows = result.items.map(row => {
       if (review) {
-        const target = {
+        const meetingTarget = {
           view: 'material',
           id: row.sourceId,
           snapshotId: row.snapshotId,
           usage: 'all',
+          back,
+        };
+        const reviewTarget = {
+          ...meetingTarget,
           reviewSpeech: 1,
           blockId: row.firstBlockId,
-          back,
         };
         const rooms = row.rooms.length ? speechRoom(row.rooms) : '—';
         return [
-          link(e(row.title), target, 'materials-name'),
+          link(e(row.title), meetingTarget, 'materials-name'),
           speechTime(row.meetingTime),
           rooms,
           row.remaining,
-          rowAction(target, '去核对', row.title),
+          rowAction(reviewTarget, '去核对', row.title),
         ];
       }
       const person = row.person,
-        target = { view: 'person', id: person.id, tab: 'voice', scope, q: route.q, back };
+        profileTarget = { view: 'person', id: person.id, back },
+        voiceTarget = { view: 'person', id: person.id, tab: 'voice', scope, q: route.q, back };
       const account = person.accounts
         .map(a => a.displayName)
         .filter(Boolean)
         .join('、');
-      const identity = `<div class="catalog-person-identity">${personAvatar(person)}<div>${link(e(person.name), target, 'materials-name')}${account ? sub(account) : ''}</div></div>`;
+      const identity = `<div class="catalog-person-identity">${personAvatar(person)}<div>${link(e(person.name), profileTarget, 'materials-name')}${account ? sub(account) : ''}</div></div>`;
       const count =
         String(row.count) + (row.needsReview ? sub(row.needsReview + ' 段归属待复核') : '');
       return [
@@ -2350,7 +2574,7 @@ export function createCatalog({
           `<p class="materials-row-meta">${speechTime(row.latest.meetingTime)}</p>`,
         count,
         row.sourceCount,
-        rowAction(target, scope === 'candidate' ? '查看候选' : '查看样本', person.name),
+        rowAction(voiceTarget, scope === 'candidate' ? '查看候选' : '查看样本', person.name),
       ];
     });
     const emptyTitle = route.q
@@ -2408,7 +2632,7 @@ export function createCatalog({
             usage: 'all',
             back: location.hash.slice(1),
           };
-          return `<tr><td>${link(e(s.sourceTitle), target, 'materials-name')}${sub(stamp(s.startMs) + ' – ' + stamp(s.endMs))}</td><td>${e(s.text)}</td><td>样本候选</td><td>${b('回听', 'play-sample', `data-id="${e(s.id)}"`)}</td></tr>`;
+          return `<tr><td>${link(e(s.sourceTitle), target, 'materials-name')}${sub(stamp(s.startMs) + ' – ' + stamp(s.endMs))}</td><td>${e(s.text)}</td><td>样本候选</td><td class="catalog-actions-cell">${b('回听', 'play-sample', `data-id="${e(s.id)}"`, 'inline-action')}</td></tr>`;
         })
         .join('');
     const headers =
@@ -2623,14 +2847,34 @@ export function createCatalog({
               )
             : empty('暂无资料引用')
         );
-    else
-      body = panel(
-        '基本信息',
-        `<dl class="catalog-facts"><dt>名称</dt><dd>${e(p.name)}</dd><dt>别名</dt><dd>${e(p.aliases.join('、') || '—')}</dd><dt>对象说明</dt><dd>${e(p.body || '未填写')}</dd><dt>飞书身份</dt><dd>${p.accounts.length ? p.accounts.map(account => `<p>${e(account.displayName || account.openId)}</p>${sub(account.tenant + ' · ' + account.scope)}`).join('') : '未绑定'}</dd><dt>身份核实</dt><dd>${p.identityStatus === 'confirmed' ? '身份已核实' : '身份未核实'}${p.identityVerification ? sub(p.identityVerification.reason) : ''}</dd><dt>对象来源</dt><dd>${p.createdBy === 'agent' ? '从原文出现记录建立，核实状态单独维护' : '共享人员目录'}${sub('创建于 ' + at(p.createdAt))}</dd></dl><details class="materials-diagnostics"><summary>修改历史</summary>${result.history.map(event => `<div class="catalog-history"><p>${e({ create: '创建人员', update: '修改人员资料', verify: '核实人员身份', merge: '合并人员身份', bindSpeaker: '关联会议发言', registerSample: '登记录音样本', sampleState: '调整样本状态', correctSample: '更正录音归属' }[event.action] || event.action)} · ${at(event.at)}</p>${sub(event.reason || '')}</div>`).join('')}</details>`,
-        b('核实人员身份', 'person-verify') +
-          b('合并重复身份', 'person-merge') +
-          b('编辑', 'person-edit', `data-id="${p.id}"`, 'primary')
-      );
+    else {
+      const accountDisplay = p.accounts.length
+        ? p.accounts
+            .map(
+              account =>
+                `<p>${e(account.displayName || '已绑定飞书账号')}${account.tenant ? `（${e(account.tenant)}）` : ''}</p>`
+            )
+            .join('')
+        : '未绑定';
+      const accountDiagnostics = p.accounts.length
+        ? `<dl class="catalog-facts">${p.accounts
+            .map(
+              account =>
+                `<dt>${e(account.displayName || '飞书账号')}</dt><dd><code>${e(account.openId || '—')}</code>${sub([account.tenant, account.scope].filter(Boolean).join(' · '))}</dd>`
+            )
+            .join('')}</dl>`
+        : '<p class="materials-row-meta">尚未绑定外部平台账号。</p>';
+      body =
+        panel(
+          '基本信息',
+          `<dl class="catalog-facts"><dt>名称</dt><dd>${e(p.name)}</dd><dt>别名</dt><dd>${e(p.aliases.join('、') || '—')}</dd><dt>对象说明</dt><dd>${e(p.body || '未填写')}</dd><dt>飞书身份</dt><dd>${accountDisplay}</dd><dt>身份核实</dt><dd>${p.identityStatus === 'confirmed' ? '身份已核实' : '身份未核实'}${p.identityVerification ? sub(p.identityVerification.reason) : ''}</dd><dt>对象来源</dt><dd>${p.createdBy === 'agent' ? '从原文出现记录建立，核实状态单独维护' : '共享人员目录'}${sub('创建于 ' + at(p.createdAt))}</dd></dl><details class="materials-diagnostics"><summary>账号与诊断</summary>${accountDiagnostics}<h3>修改历史</h3>${result.history.map(event => `<div class="catalog-history"><p>${e({ create: '创建人员', update: '修改人员资料', verify: '核实人员身份', merge: '合并人员身份', bindSpeaker: '关联会议发言', registerSample: '登记录音样本', sampleState: '调整样本状态', correctSample: '更正录音归属' }[event.action] || event.action)} · ${at(event.at)}</p>${sub(event.reason || '')}</div>`).join('')}</details>`,
+          b('核实人员身份', 'person-verify') +
+            b('合并重复身份', 'person-merge') +
+            b('编辑', 'person-edit', `data-id="${p.id}"`)
+        ) +
+        personOrganizations(result.organizationDuties) +
+        projectReferences(result);
+    }
     return (
       pageHead(
         p.name,
@@ -2646,7 +2890,7 @@ export function createCatalog({
         '',
         personAvatar(p, { large: true })
       ) +
-      `<div class="materials-work"><div class="materials-reading-actions">${readingBack(route.back ? Object.fromEntries(new URLSearchParams(route.back)) : { view: 'people' }, new URLSearchParams(route.back).get('view') === 'voices' ? '返回录音样本' : '返回人员目录')}<div class="head-actions">${(result.ontologyReferences || []).map(item => workbenchLink('查看' + e(item.name) + '中的知识与协作', '#' + new URLSearchParams({ ontology: item.id, view: 'library', subview: 'explore', kind: 'person', id: item.personId, filter: p.name }))).join('')}</div></div>${body}${personOrganizations(result.organizationDuties)}${projectReferences(result)}</div>`
+      `<div class="materials-work"><div class="materials-reading-actions">${readingBack(route.back ? Object.fromEntries(new URLSearchParams(route.back)) : { view: 'people' }, new URLSearchParams(route.back).get('view') === 'voices' ? '返回录音样本' : '返回人员目录')}<div class="head-actions">${(result.ontologyReferences || []).map(item => workbenchLink('查看' + e(item.name) + '中的知识与协作', '#' + new URLSearchParams({ ontology: item.id, view: 'library', subview: 'explore', kind: 'person', id: item.personId, filter: p.name }))).join('')}</div></div>${body}</div>`
     );
   }
 
@@ -2712,13 +2956,38 @@ export function createCatalog({
       }
       return;
     }
-    if (!quiet)
+    const cacheKey = swrKeyFor(requested);
+    const views = {
+      library: libraryView,
+      collections: collectionsView,
+      collection: collectionView,
+      material: materialView,
+      people: peopleView,
+      person: personView,
+      voices: speechWorkspace,
+      review: speechWorkspace,
+    };
+    let servedFromCache = false;
+    if (!quiet && cacheKey) {
+      const cached = await readViewCache(cacheKey);
+      if (!active || version !== generation) return;
+      if (cached?.data && views[requested.view]) {
+        servedFromCache = true;
+        data = cached.data;
+        route = requested;
+        renderPage(views[route.view](data));
+        if (route.view === 'collections' && route.tab === 'policies')
+          updateFollowUpFields(
+            app.querySelector('#sync-settings-form'),
+            data.orchestration?.agents
+          );
+      }
+    }
+    if (!quiet && !servedFromCache)
       renderPage(
         pageHead(
           {
             library: '资料库',
-            sources: '来源管理',
-            source: '来源设置',
             collections: '采集管理',
             collection: '采集记录',
             people: '人员目录',
@@ -2741,15 +3010,6 @@ export function createCatalog({
           offset: requested.offset,
           limit: 50,
         });
-      else if (requested.view === 'sources')
-        result = await query('source-catalog', {
-          kind: requested.kind,
-          q: requested.q || '',
-          offset: requested.offset,
-          limit: 50,
-        });
-      else if (requested.view === 'source')
-        result = await query('source-config', { id: requested.id });
       else if (requested.view === 'collections') {
         if (requested.tab === 'policies') {
           const [policies, syncSettings, orchestration] = await Promise.all([
@@ -2761,7 +3021,7 @@ export function createCatalog({
         } else
           result = await query('collection-tasks', {
             offset: requested.offset,
-            limit: 50,
+            limit: 20,
             runType: requested.runType || 'all',
             attention: requested.attention,
           });
@@ -2778,19 +3038,74 @@ export function createCatalog({
           limit: 50,
         });
       else if (requested.view === 'person') {
-        result = await query('person', { id: requested.id });
-        result.organizationDuties = (
-          await query('org/directory', { personId: result.person.id })
-        ).items;
-        if (requested.tab === 'voice')
-          result.recordings = await query('voice-samples', {
-            group: 'clips',
-            personId: result.person.id,
-            scope: requested.scope,
-            q: requested.q || '',
-            offset: requested.offset,
-            limit: 20,
-          });
+        const personId = requested.id;
+        const [personData, orgData, recordingsData, projectData, usageData] = await Promise.all([
+          query('person', { id: personId }),
+          query('org/directory', { personId }).catch(() => ({ items: [] })),
+          requested.tab === 'voice'
+            ? query('voice-samples', {
+                group: 'clips',
+                personId,
+                scope: requested.scope,
+                q: requested.q || '',
+                offset: requested.offset,
+                limit: 20,
+              })
+            : Promise.resolve(null),
+          integrated
+            ? fetch(
+                '/api/projects/references?' + new URLSearchParams({ kind: 'person', id: personId })
+              )
+                .then(response => (response.ok ? response.json() : null))
+                .catch(() => null)
+            : Promise.resolve(null),
+          workbenchUrl !== null
+            ? fetch(workbenchUrl + '/api/people/usage?' + new URLSearchParams({ id: personId }))
+                .then(response => (response.ok ? response.json() : null))
+                .catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        result = personData;
+        if (result.person?.id && result.person.id !== personId) {
+          const canonicalId = result.person.id;
+          const [orgCanonical, recCanonical, projCanonical, usageCanonical] = await Promise.all([
+            query('org/directory', { personId: canonicalId }).catch(() => ({ items: [] })),
+            requested.tab === 'voice'
+              ? query('voice-samples', {
+                  group: 'clips',
+                  personId: canonicalId,
+                  scope: requested.scope,
+                  q: requested.q || '',
+                  offset: requested.offset,
+                  limit: 20,
+                })
+              : Promise.resolve(null),
+            integrated
+              ? fetch(
+                  '/api/projects/references?' +
+                    new URLSearchParams({ kind: 'person', id: canonicalId })
+                )
+                  .then(response => (response.ok ? response.json() : null))
+                  .catch(() => null)
+              : Promise.resolve(null),
+            workbenchUrl !== null
+              ? fetch(
+                  workbenchUrl + '/api/people/usage?' + new URLSearchParams({ id: canonicalId })
+                )
+                  .then(response => (response.ok ? response.json() : null))
+                  .catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          result.organizationDuties = orgCanonical?.items || [];
+          if (recCanonical) result.recordings = recCanonical;
+          if (projCanonical?.items) result.projectReferences = projCanonical.items;
+          if (usageCanonical?.items) result.ontologyReferences = usageCanonical.items;
+        } else {
+          result.organizationDuties = orgData?.items || [];
+          if (recordingsData) result.recordings = recordingsData;
+          if (projectData?.items) result.projectReferences = projectData.items;
+          if (usageData?.items) result.ontologyReferences = usageData.items;
+        }
       } else if (requested.view === 'voices')
         result = await query('voice-samples', {
           group: 'person',
@@ -2830,9 +3145,17 @@ export function createCatalog({
         if (requested.tab === 'history' || result.source.awaitingContent)
           result.config = await query('source-config', { id: sourceId, history: '1' });
         if (requested.tab === 'relations' && integrated && !result.source.awaitingContent) {
-          const info = await query('record-relations', { sourceId, group: '1' });
+          const [info, projectData] = await Promise.all([
+            query('record-relations', { sourceId, group: '1' }),
+            fetch(
+              '/api/projects/references?' + new URLSearchParams({ kind: 'source', id: sourceId })
+            )
+              .then(response => (response.ok ? response.json() : null))
+              .catch(() => null),
+          ]);
           result.relationRecords = info.records;
           result.relations = combinedRelations(info.records);
+          if (projectData?.items) result.projectReferences = projectData.items;
         }
         if (requested.tab === 'organization' && supportsOrganization(result.source.kind))
           result.organization = await query('organization', {
@@ -2842,24 +3165,6 @@ export function createCatalog({
           }).catch(error => ({ items: [], jobs: [], canStart: false, error: error.message }));
         if (result.source.kind === 'meeting' && requested.reviewSpeech === '1')
           await meetingExtras(result);
-      }
-      if (
-        integrated &&
-        (requested.view === 'person' ||
-          (requested.view === 'material' && requested.tab === 'relations'))
-      ) {
-        const lookup = new URLSearchParams({
-          kind: requested.view === 'person' ? 'person' : 'source',
-          id: requested.view === 'person' ? result.person.id : result.source.id,
-        });
-        const response = await fetch('/api/projects/references?' + lookup);
-        if (response.ok) result.projectReferences = (await response.json()).items;
-      }
-      if (requested.view === 'person' && workbenchUrl !== null) {
-        const response = await fetch(
-          workbenchUrl + '/api/people/usage?' + new URLSearchParams({ id: result.person.id })
-        ).catch(() => null);
-        if (response?.ok) result.ontologyReferences = (await response.json()).items;
       }
       if (trackedUpdate?.pending && trackedUpdate.hash === loadedHash) {
         const update = trackedUpdate;
@@ -2875,6 +3180,7 @@ export function createCatalog({
         }
       }
       if (!active || version !== generation || deferQuietRefresh(quiet)) return;
+      if (cacheKey && result) writeViewCache(cacheKey, result);
       if (
         requested.reviewSpeech === '1' &&
         result.review &&
@@ -2900,18 +3206,6 @@ export function createCatalog({
         const keys = new Set(data.items.map(item => item.materialId || item.recordId));
         for (const key of selectedRecords) if (!keys.has(key)) selectedRecords.delete(key);
       }
-      const views = {
-        library: libraryView,
-        sources: sourcesView,
-        source: sourceView,
-        collections: collectionsView,
-        collection: collectionView,
-        material: materialView,
-        people: peopleView,
-        person: personView,
-        voices: speechWorkspace,
-        review: speechWorkspace,
-      };
       renderPage(views[route.view](data));
       if (route.view === 'collections' && route.tab === 'policies')
         updateFollowUpFields(app.querySelector('#sync-settings-form'), data.orchestration.agents);
@@ -2926,18 +3220,17 @@ export function createCatalog({
         );
         target?.focus({ preventScroll: true });
       }
-      document.title =
+      const pageName =
         {
           library: '资料库',
-          sources: '来源管理',
           collections: '采集管理',
           people: '人员目录',
           voices: '发言与录音',
           review: '发言与录音',
         }[route.view] ||
         data?.source?.title ||
-        data?.person?.name ||
-        '陆离工作台';
+        data?.person?.name;
+      document.title = pageName ? `${pageName} · 陆离工作台` : '陆离工作台';
       if (route.imageId) {
         const image = [...document.querySelectorAll('[data-media]')].find(
           node => node.dataset.media === route.imageId
@@ -3002,7 +3295,7 @@ export function createCatalog({
   function dialog(title, content, { submit = '保存', context = {}, footer = '' } = {}) {
     if (!modal.open) focusBeforeModal = document.activeElement;
     modalContext = context;
-    modal.innerHTML = `<div class="modal-head"><h2 id="catalog-dialog-title">${e(title)}</h2>${b(icon('close'), 'close', 'aria-label="关闭"', 'icon-only')}</div><form id="catalog-form"><div class="modal-body"><p id="catalog-form-error" class="form-error" role="alert" tabindex="-1" hidden></p>${content}</div><footer class="catalog-dialog-footer"><div>${footer}</div><div class="head-actions">${b(submit ? '取消' : '关闭', 'close')}${submit ? `<button type="submit" class="primary">${submit}</button>` : ''}</div></footer></form>`;
+    modal.innerHTML = `<div class="modal-head"><h2 id="catalog-dialog-title">${e(title)}</h2>${b(icon('close'), 'close', 'aria-label="关闭"', 'icon-only dialog-close')}</div><form id="catalog-form"><div class="modal-body"><p id="catalog-form-error" class="form-error" role="alert" tabindex="-1" hidden></p>${content}</div><footer class="catalog-dialog-footer"><div>${footer}</div><div class="form-actions">${b(submit ? '取消' : '关闭', 'close')}${submit ? `<button type="submit" class="primary">${submit}</button>` : ''}</div></footer></form>`;
     modal.showModal();
     (
       modal.querySelector('input:not([type=hidden]),select,textarea') ||
@@ -3179,7 +3472,7 @@ export function createCatalog({
       .map((row, index) => {
         if (row.error)
           return `<tr><td colspan="5">${status('跳过')}${sub(items[index].url)}${sub(row.error)}</td></tr>`;
-        return `<tr><td><span class="catalog-title-link"><span>${e(row.title || items[index].url)}</span>${external(row)}</span>${row.kind === 'chat' ? `<p class="materials-row-meta source-import-id" title="${e(row.chatId)}">${e(row.chatId)}</p>` : ''}${row.nameLookup?.status === 'unavailable' ? sub(row.nameLookup.reason) : ''}</td><td>${row.bitable ? '多维表格' : kinds[row.kind]}${sub({ current: '本期范围', reference: '历史参考', pending: '来源用途待确认' }[row.role])}</td><td>${row.kind === 'chat' ? e(span(row.policy.range)) : row.bitable ? '指定视图的字段和记录' : e(row.policy.parts.map(key => parts[key]).join('、'))}${row.kind === 'document' ? sub(importScopeLabel(row)) : ''}${sub(policySummary(row.policy))}</td><td>${row.repeated ? '同批重复，复用第一条' : row.duplicateId ? '已登记的入口' : e(row.identityLabel || '新来源')}${row.identityReason ? sub(row.identityReason) : ''}</td><td>${row.duplicateId ? link('打开已有来源', { view: 'source', id: row.duplicateId, back: location.hash.slice(1) }) : b('调整采集策略', 'batch-policy', `data-index="${index}"`)}</td></tr>`;
+        return `<tr><td><span class="catalog-title-link"><span>${e(row.title || items[index].url)}</span>${external(row)}</span>${row.kind === 'chat' ? `<p class="materials-row-meta source-import-id" title="${e(row.chatId)}">${e(row.chatId)}</p>` : ''}${row.nameLookup?.status === 'unavailable' ? sub(row.nameLookup.reason) : ''}</td><td>${row.bitable ? '多维表格' : kinds[row.kind]}${sub({ current: '本期范围', reference: '历史参考', pending: '来源用途待确认' }[row.role])}</td><td>${row.kind === 'chat' ? e(span(row.policy.range)) : row.bitable ? '指定视图的字段和记录' : e(row.policy.parts.map(key => parts[key]).join('、'))}${row.kind === 'document' ? sub(importScopeLabel(row)) : ''}${sub(policySummary(row.policy))}</td><td>${row.repeated ? '同批重复，复用第一条' : row.duplicateId ? '已登记的入口' : e(row.identityLabel || '新来源')}${row.identityReason ? sub(row.identityReason) : ''}</td><td>${row.duplicateId ? link('打开已有来源', { view: 'material', id: row.duplicateId, tab: 'history', usage: 'all', back: location.hash.slice(1) }, 'inline-action') : b('调整采集策略', 'batch-policy', `data-index="${index}"`, 'inline-action')}</td></tr>`;
       })
       .join('');
     const summary = sub(`已识别 ${valid.length} 条，去重后 ${count} 个来源`);
@@ -3254,6 +3547,18 @@ export function createCatalog({
     );
   }
   async function action(action, node) {
+    if (action === 'material-toc-jump') {
+      const target = document.getElementById(node.dataset.target);
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        target.focus({ preventScroll: true });
+        for (const btn of app.querySelectorAll('[data-action="material-toc-jump"]')) {
+          if (btn === node) btn.setAttribute('aria-current', 'location');
+          else btn.removeAttribute('aria-current');
+        }
+      }
+      return;
+    }
     if (action === 'source-settings') {
       const opening = location.hash;
       const [item, schedule] = await Promise.all([
@@ -3269,7 +3574,7 @@ export function createCatalog({
         ${scheduleFields('source', schedule.effectivePlan, { name: '自动更新计划', inherits: schedule.updatePlan.inherit })}
         ${sub('当前生效 · ' + scheduleLabel(schedule.effectivePlan))}
         ${sub('修改采集设置不会升级资料版本。')}
-        <details><summary>来源用途与采集范围</summary><p>${e(item.settings.purpose || '未填写用途说明')}</p>${b('编辑来源', 'source-edit', attrs, 'inline-action')}${policyBody(item)}</details>`,
+        <details class="materials-diagnostics"><summary>来源用途与采集范围</summary><p>${e(item.settings.purpose || '未填写用途说明')}</p>${b('编辑来源', 'source-edit', attrs, 'inline-action')}${policyBody(item)}</details>`,
         {
           context: { action: 'source-schedule', id: source.id, schedule },
           footer: `<button type="button" class="inline-action" data-action="settings-delete" ${attrs}>删除</button>`,
@@ -3384,6 +3689,7 @@ export function createCatalog({
           control,
           task.step2?.batchId ? { batchId: task.step2.batchId } : {}
         );
+        invalidateViewCache('materials:');
         if (active && route.view === 'collection' && route.id === task.id)
           await load({ quiet: true });
       } finally {
@@ -3438,6 +3744,7 @@ export function createCatalog({
           version: Number(node.dataset.version),
           enabled: node.dataset.enable === 'true',
         });
+        invalidateViewCache('materials:');
         noticeText = node.dataset.enable === 'true' ? '入口已启用' : '已停止从这个入口采集';
         await load();
       } finally {
@@ -3518,34 +3825,6 @@ export function createCatalog({
       }
       return;
     }
-    if (action === 'sources-clear-selection') {
-      sourceSelection.clear(route.kind);
-      syncSourceSelection();
-      app.querySelector('[data-source-select-page]')?.focus();
-      return;
-    }
-    if (action === 'sources-bulk-collect') {
-      const selected = sourceSelection.items(route.kind);
-      if (!selected.length) throw Error('请先勾选要更新的来源');
-      const input = sourceCollectionInput(
-        selected,
-        sourceSelection.request(route.kind, () => crypto.randomUUID())
-      );
-      dialog(
-        '批量更新来源',
-        `<p>将按现有采集策略和时间范围更新所选 ${selected.length} 个来源。</p><ul class="source-batch-list">${selected.map(item => `<li>${e(item.title)}</li>`).join('')}</ul><p class="small muted">${route.kind === 'chat' ? '群聊只补取未覆盖时段。' : ''}执行结果在采集任务中查看，资料更新不会自动生成本体知识。</p>`,
-        {
-          submit: '开始更新',
-          context: {
-            action: 'sources-bulk-collect',
-            input,
-            kind: route.kind,
-            back: location.hash.slice(1),
-          },
-        }
-      );
-      return;
-    }
     if (action === 'extract-knowledge') {
       if (chosenRecords().some(item => item.eligible === false))
         throw Error('所选资料含尚无原文或待确认的记录，请调整选择');
@@ -3613,6 +3892,7 @@ export function createCatalog({
     if (action === 'reload') {
       const focusId = node.id,
         top = window.scrollY;
+      invalidateViewCache();
       await load();
       if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
       window.scrollTo(0, top);
@@ -3923,6 +4203,7 @@ export function createCatalog({
           action: node.dataset.control,
           ...(node.dataset.source ? { sourceIds: [node.dataset.source] } : {}),
         });
+        invalidateViewCache('materials:');
         await load();
       } finally {
         if (node.isConnected) node.disabled = false;
@@ -4162,6 +4443,7 @@ export function createCatalog({
           );
         }
         modal.close();
+        invalidateViewCache('materials:');
         location.hash = hash({ view: 'collection', id: task.id, back: c.back });
         return;
       }
@@ -4190,6 +4472,7 @@ export function createCatalog({
           maxAutoImages,
         });
         modal.close();
+        invalidateViewCache('materials:');
         await load({ quiet: true });
         return;
       }
@@ -4205,6 +4488,7 @@ export function createCatalog({
               : { ...updatePlan, catchUpMissedDay: catchUp },
         });
         modal.close();
+        invalidateViewCache('materials:');
         noticeText = '已保存来源更新计划';
         await load();
         return;
@@ -4278,6 +4562,7 @@ export function createCatalog({
         const items = c.items.filter((_, index) => !c.preview[index].error);
         const result = await api('source/import', { requestId: stable(items), items });
         modal.close();
+        invalidateViewCache('materials:');
         if (!result.taskId) {
           noticeText = result.results?.some(row => row.pendingScope)
             ? '入口已登记，范围待核实，尚未开始获取。'
@@ -4288,7 +4573,7 @@ export function createCatalog({
         location.hash = hash({
           view: 'collection',
           id: result.taskId,
-          back: hash({ view: 'sources' }).slice(1),
+          back: hash({ view: 'library' }).slice(1),
         });
         return;
       }
@@ -4332,13 +4617,6 @@ export function createCatalog({
             version: c.policy.version,
             patch: policyInput(form),
           });
-      }
-      if (c.action === 'sources-bulk-collect') {
-        const task = await api('collection-tasks', c.input);
-        sourceSelection.clear(c.kind);
-        modal.close();
-        location.hash = hash({ view: 'collection', id: task.id, back: c.back });
-        return;
       }
       if (c.action === 'source-edit')
         await api('source/config', {
@@ -4457,6 +4735,7 @@ export function createCatalog({
         await api('people/command', { ...input, operationId: stable(input) });
       }
       modal.close();
+      invalidateViewCache();
       noticeText = c.action === 'play' ? '' : c.action === 'decision' ? '已保存使用设置' : '已保存';
       await load({ quiet: true });
     } catch (error) {
@@ -4561,6 +4840,8 @@ export function createCatalog({
       }
       if (input.schedule || input.checkStrategy || input.ontologyFollowUp)
         await api('sync-settings', input);
+      syncSettingsDirty = false;
+      invalidateViewCache('materials:');
       noticeText = '已保存更新与检查策略';
       await load();
     } catch (error) {
@@ -4573,9 +4854,14 @@ export function createCatalog({
       button.removeAttribute('aria-busy');
     }
   }
+  document.addEventListener('input', event => {
+    if (!isActive()) return;
+    if (event.target.form?.id === 'sync-settings-form') syncSettingsDirty = true;
+  });
   document.addEventListener('change', event => {
     if (!isActive()) return;
     const { target } = event;
+    if (target.form?.id === 'sync-settings-form') syncSettingsDirty = true;
     if (target.name === 'syncSources' && modalContext.action === 'record-updates') {
       const batch = modalContext;
       const entries = JSON.parse(target.dataset.entries || JSON.stringify([target.value]));
@@ -4646,35 +4932,31 @@ export function createCatalog({
       });
       return;
     }
-    if (
-      route.view === 'sources' &&
-      (event.target.matches('[data-source-select]') ||
-        event.target.matches('[data-source-select-page]'))
-    ) {
-      const node = event.target,
-        items = node.matches('[data-source-select-page]')
-          ? data.items.map(item => item.source)
-          : data.items
-              .filter(item => item.source.id === node.dataset.sourceSelect)
-              .map(item => item.source);
-      try {
-        sourceSelection.set(route.kind, items, node.checked);
-      } catch (error) {
-        noticeText = error.message;
-        renderPage(sourcesView(data));
-      }
-      syncSourceSelection();
-      return;
-    }
     if (event.target.name === 'inherit') {
       const controls = modal.querySelector('#catalog-policy-controls');
       if (controls) controls.disabled = event.target.checked;
     }
   });
+  function isFormDirty(form) {
+    if (!form) return false;
+    return [...form.elements].some(
+      node =>
+        node.matches('input,textarea,select') &&
+        !node.disabled &&
+        (node.type === 'checkbox' || node.type === 'radio'
+          ? node.checked !== node.defaultChecked
+          : (node.value !== node.defaultValue && node.tagName !== 'SELECT') ||
+            (node.tagName === 'SELECT' &&
+              [...node.options].some(option => option.selected !== option.defaultSelected)))
+    );
+  }
   window.addEventListener('beforeunload', event => {
     if (!active) return;
     remember();
-    if (modal?.open && modal.querySelector('form')?.matches(':has(input,textarea)')) {
+    const modalDirty = modal?.open && isFormDirty(modal.querySelector('form'));
+    const policiesDirty =
+      syncSettingsDirty && isFormDirty(app.querySelector('#sync-settings-form'));
+    if (modalDirty || policiesDirty) {
       event.preventDefault();
       event.returnValue = '';
     }
@@ -4693,6 +4975,7 @@ export function createCatalog({
   );
   modal = document.getElementById('catalog-modal');
   modal.addEventListener('keydown', event => {
+    trapDialogFocus(modal, event);
     if (event.key !== 'Enter' || isComposingKey(event) || event.target.name !== 'peopleQuery')
       return;
     event.preventDefault();
@@ -4708,17 +4991,24 @@ export function createCatalog({
     async activate() {
       active = true;
       noticeText = '';
-      contextReady ||= api('context')
-        .then(context => {
-          workbenchUrl = context.workbenchUrl;
-        })
-        .catch(() => {});
-      await contextReady;
+      if (integrated) {
+        workbenchUrl = '';
+        contextReady = Promise.resolve();
+      } else {
+        contextReady ||= api('context')
+          .then(context => {
+            workbenchUrl = context.workbenchUrl;
+          })
+          .catch(() => {});
+        await contextReady;
+      }
       await load();
     },
     deactivate() {
       closeOrg?.();
       closeOrg = null;
+      tocObserver?.disconnect();
+      tocObserver = null;
       removalUI?.close();
       hideTip();
       hideDistributionTooltip();
@@ -4726,6 +5016,7 @@ export function createCatalog({
       selectedRecords.clear();
       app.querySelectorAll('audio,video').forEach(media => media.pause());
       active = false;
+      syncSettingsDirty = false;
       generation++;
       clearTimeout(poll);
       clearTimeout(scrollTimer);
@@ -4743,23 +5034,26 @@ export function createCatalog({
     hasLocation() {
       return !!(route.anchor || route.blockId || route.imageId);
     },
+    hasWarmCache(targetRoute) {
+      return hasWarmViewCache(targetRoute);
+    },
     beforeLeave() {
       if (closeOrg?.canLeave && !closeOrg.canLeave()) return false;
-      const form = modal.open && modal.querySelector('form');
-      if (!form) return true;
-      const changed = [...form.elements].some(
-        node =>
-          node.matches('input,textarea,select') &&
-          (node.type === 'checkbox' || node.type === 'radio'
-            ? node.checked !== node.defaultChecked
-            : (node.value !== node.defaultValue && node.tagName !== 'SELECT') ||
-              (node.tagName === 'SELECT' &&
-                [...node.options].some(option => option.selected !== option.defaultSelected)))
-      );
-      return !changed || confirm('还有未保存的修改。离开此页将放弃这些修改，是否继续？');
+      const modalForm = modal.open && modal.querySelector('form');
+      if (modalForm && isFormDirty(modalForm)) {
+        return confirm('还有未保存的修改。离开此页将放弃这些修改，是否继续？');
+      }
+      const policiesForm = app.querySelector('#sync-settings-form');
+      if (syncSettingsDirty && policiesForm && isFormDirty(policiesForm)) {
+        const leave = confirm('采集策略有尚未保存的修改。离开此页将放弃这些修改，是否继续？');
+        if (leave) syncSettingsDirty = false;
+        return leave;
+      }
+      return true;
     },
     closeDialog() {
       if (modal.open) modal.close();
+      removalUI?.close();
     },
   };
 }

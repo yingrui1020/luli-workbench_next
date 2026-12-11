@@ -1,4 +1,4 @@
-import { escape as e, icon } from '../core/ui.mjs';
+import { escape as e, icon, trapDialogFocus } from '../core/ui.mjs';
 
 const storageKey = 'luli:materials:delete-selection:1';
 const node = (tag, cls = '', value = '') => {
@@ -11,12 +11,6 @@ function button(label, action, cls = 'secondary') {
   const el = node('button', cls, label);
   el.type = 'button';
   el.dataset.removalAction = action;
-  return el;
-}
-function checkbox(label) {
-  const el = document.createElement('input');
-  el.type = 'checkbox';
-  el.setAttribute('aria-label', label);
   return el;
 }
 const counts = v =>
@@ -116,12 +110,13 @@ export function createRemovalUI({
         if (opener?.isConnected) opener.focus({ preventScroll: true });
         else app.querySelector('h1')?.focus({ preventScroll: true });
       });
+      dialog.addEventListener('keydown', event => trapDialogFocus(dialog, event));
       dialog.addEventListener('click', click);
     }
     dialog.innerHTML =
       '<div class="modal-head"><h2 id="source-removal-title">' +
       e(title) +
-      '</h2><button type="button" class="icon-only" aria-label="关闭" data-removal-action="close">' +
+      '</h2><button type="button" class="icon-only dialog-close" aria-label="关闭" data-removal-action="close">' +
       icon('close') +
       '</button></div><div class="modal-body">' +
       html +
@@ -135,11 +130,7 @@ export function createRemovalUI({
   function ids() {
     return [
       ...new Set(
-        route.view === 'library'
-          ? selectedLibrary()
-          : route.view === 'sources' && route.kind !== 'manual'
-            ? selectedSources(route.kind).map(s => s.id)
-            : Object.values(selected()).map(v => v.id)
+        route.view === 'library' ? selectedLibrary() : Object.values(selected()).map(v => v.id)
       ),
     ];
   }
@@ -202,103 +193,10 @@ export function createRemovalUI({
     },
     true
   );
-  function mount(current, data) {
+  function mount(current) {
     route = current;
     scope = current.view + ':' + current.kind;
     rows = [];
-    if (['library', 'material'].includes(route.view)) return;
-    if (!['source', 'material', 'library', 'sources'].includes(route.view)) return;
-    if (['source', 'material'].includes(route.view)) {
-      const actions = app.querySelector(
-        '.record-reading-head .materials-title .head-actions,.materials-reading-actions .head-actions'
-      );
-      if (actions && data?.source) {
-        const b = button('从资料中心删除', 'one');
-        b.dataset.id = data.source.id;
-        actions.prepend(b);
-      }
-      return;
-    }
-    const table = app.querySelector('table.catalog-table'),
-      tools = app.querySelector('.list-actions');
-    if (!table || !tools) return;
-    table.dataset.removalTable = '';
-    const history = button('删除记录', 'history', 'inline-action'),
-      bulk = button('批量删除', 'bulk');
-    const before = tools.querySelector('.list-split-action,button.primary,a.primary');
-    tools.insertBefore(history, before);
-    tools.insertBefore(bulk, before);
-    const header = table.tHead.rows[0],
-      hasActions = header.cells[header.cells.length - 1]?.textContent.trim() === '操作';
-    let head = header.querySelector('[data-source-select-page],[data-record-page]');
-    if (!head) {
-      const th = node('th');
-      th.scope = 'col';
-      th.dataset.columnName = '选择';
-      head = checkbox('选择当前页');
-      th.append(head);
-      header.prepend(th);
-      table.dataset.fixedColumns =
-        '0,' +
-        (table.dataset.fixedColumns || '0')
-          .split(',')
-          .map(i => Number(i) + 1)
-          .join(',');
-      const group = table.querySelector('colgroup');
-      if (group) group.prepend(node('col', 'source-col-select'));
-      for (const td of table.querySelectorAll('td[colspan]')) td.colSpan++;
-    }
-    head.dataset.removalPage = '';
-    head.setAttribute('aria-label', '选择当前页');
-    if (!hasActions) {
-      const th = node('th', '', '操作');
-      th.scope = 'col';
-      header.append(th);
-      for (const td of table.querySelectorAll('td[colspan]')) td.colSpan++;
-    }
-    const existing = app.querySelector('[data-source-selection-count]');
-    if (!existing) {
-      const old = app.querySelector('[data-record-selection]');
-      if (old) old.classList.add('removal-shared-selection');
-      const info = node('span', 'source-selection-summary');
-      info.dataset.removalCount = '';
-      info.append(node('span'), button('清空', 'clear', 'inline-action'));
-      tools.prepend(info);
-    }
-    [...table.tBodies[0].rows].forEach((row, i) => {
-      const item = data?.items?.[i];
-      if (!item) return;
-      const source = item.source || item,
-        key = item.recordId || source.id,
-        id = source.id;
-      let box = row.querySelector('[data-source-select],[data-record-select]');
-      const eligible = box ? !box.disabled : true;
-      if (box?.disabled) {
-        box.removeAttribute('data-record-select');
-        box.disabled = false;
-        box.removeAttribute('title');
-      }
-      if (!box) {
-        const td = row.insertCell(0);
-        td.className = 'record-check';
-        box = checkbox('选择 ' + source.title);
-        td.append(box);
-      }
-      box.dataset.removalKey = key;
-      if (box.checked && !selected()[key]) save({ ...selected(), [key]: { id, eligible } });
-      rows.push({ key, id, box, eligible });
-      const actions = hasActions ? row.lastElementChild : row.insertCell();
-      let group = actions.querySelector('.catalog-actions');
-      if (!group) {
-        group = node('div', 'catalog-actions');
-        while (actions.firstChild) group.append(actions.firstChild);
-        actions.append(group);
-      }
-      const b = button('删除', 'one', 'inline-action');
-      b.dataset.id = id;
-      group.append(b);
-    });
-    sync();
   }
   function receipt(v) {
     show(
@@ -380,7 +278,7 @@ export function createRemovalUI({
             v.sources.map(s => '<li>' + e(s.title) + '</li>').join('') +
             '</ul><h3>删除后的处理</h3><p>先核对知识依据，再自动更新受影响的综述段落。</p>' +
             impact(v) +
-            '<div class="head-actions"><button type="button" data-removal-action="cancel">取消</button><button type="button" class="primary" data-removal-action="confirm">确认删除</button></div>',
+            '<div class="form-actions"><button type="button" data-removal-action="cancel">取消</button><button type="button" class="primary" data-removal-action="confirm">确认删除</button></div>',
           'cancel'
         );
         return;

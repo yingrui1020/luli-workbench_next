@@ -13,21 +13,24 @@ export function recordFace(p, item, sent = false) {
   return `<span class="record-face">${personAvatar({ ...p, name: p.name || '?' }, { hint, appearancePath: path })}${sent ? `<span class="record-sender" aria-hidden="true">${icon('chat')}</span>` : ''}</span>`;
 }
 function faces(people, item, compact, { senders = new Set(), missing = 0, role = '成员' } = {}) {
-  const max = compact ? 4 : people.length,
+  const max = compact ? 4 : 12,
     visible = people.length === max + 1 && !missing ? people : people.slice(0, max),
     hidden = people.slice(visible.length);
   const unknown = compact ? missing : 0,
     n = hidden.length + unknown;
   const names = hidden.map(p => labelOf(p) + (senders.has(p.key) ? '（发过消息）' : '')).join('、');
-  const tip = unknown
-    ? factHint(
-        '其余' + role,
-        (names ? names + '。另有 ' : '') + unknown + ' 位' + role + '的姓名未获取。',
-        '+' + n
-      )
-    : n
-      ? `<span class="record-overflow" tabindex="0" data-tip="${e(names)}" aria-label="${e('其余' + n + '人，' + names)}">+${n}</span>`
-      : '';
+  let tip = '';
+  if (!compact && hidden.length > 0) {
+    tip = `<details class="record-roster-more"><summary class="inline-action">+${hidden.length} 更多</summary><div class="record-roster-expanded">${people.map(p => `<span class="record-roster-member">${recordFace(p, item, senders.has(p.key))}<span>${e(labelOf(p))}${senders.has(p.key) ? '<small>（发过消息）</small>' : ''}</span></span>`).join('')}</div></details>`;
+  } else if (unknown) {
+    tip = factHint(
+      '其余' + role,
+      (names ? names + '。另有 ' : '') + unknown + ' 位' + role + '的姓名未获取。',
+      '+' + n
+    );
+  } else if (n) {
+    tip = `<span class="record-overflow" tabindex="0" data-tip="${e(names)}" aria-label="${e('其余' + n + '人，' + names)}">+${n}</span>`;
+  }
   return `<span class="record-faces">${visible.map(p => recordFace(p, item, !compact && senders.has(p.key))).join('')}${tip}</span>`;
 }
 const line = (label, body) =>
@@ -79,7 +82,8 @@ export function recordPeople(item, compact = false) {
         .join('');
       body = `<div class="record-groups">${row('发言', r.spoken)}${row('未发言', r.silent)}</div>${note || unresolved ? factHint('待核实的参会信息', note || '部分参会人的发言情况未知。', unresolved ? count(unresolved) : r.pendingLabels ? r.pendingLabels + ' 个标签' : '') : ''}`;
     }
-    if (item.unresolvedTurns > 0 || r.pendingLabels) body += meta('发言人尚未全部核实');
+    if (item.unresolvedTurns > 0 || r.pendingLabels)
+      body += '<span class="record-meta" title="部分发言人尚未全部核实">发言人待核实</span>';
     else if (item.speakerCount === null) body += meta('暂无可统计的发言记录');
   } else {
     const chat = item.kind === 'chat',
@@ -113,7 +117,7 @@ export function recordPeople(item, compact = false) {
   return `<div class="record-roster ${compact ? 'compact' : ''} ${item.kind}" aria-label="${item.kind === 'meeting' ? '参会人员' : item.kind === 'chat' ? '群成员' : '作者'}">${body}</div>`;
 }
 export const ontologyMarks = items =>
-  (items || []).map(o => `<span class="materials-status">${e(o.name)}</span>`).join('');
+  (items || []).map(o => `<span class="badge">${e(o.name)}</span>`).join('');
 const runLink = (run, ontology, i) =>
   `<a href="#${e(new URLSearchParams({ module: 'agents', view: 'agents', agentTab: 'runs', ontology, id: run.id }))}">第 ${i} 轮</a>`;
 export function relationPanel(detail) {
@@ -157,13 +161,14 @@ export function meetingTurns(item, blocks, target, stamp) {
       const first = parts[0],
         p = who && item.roster?.spoken?.find(p => p.id === who.personId),
         name = who?.personName || speakerLabel(first);
+      const desc =
+        name === '未标注发言人'
+          ? '原文没有标注发言人。'
+          : `${name}：平台标注的发言人还未匹配到姓名。`;
       const byline = p
-        ? recordFace(p, item) + `<span>${e(name)}</span>`
-        : factHint(
-            '发言人身份',
-            name === '未标注发言人' ? '原文没有标注发言人。' : '平台标注的发言人还未匹配到姓名。',
-            name
-          );
+        ? recordFace(p, item) +
+          `<span class="record-speaker-name" title="${e(name)}">${e(name)}</span>`
+        : `<button type="button" class="fact-hint record-byline-hint" title="${e(name)}" data-tip="${e(desc)}" aria-label="${e(name + '，发言人身份')}"><span class="fact-hint-text">${e(name)}</span><span class="fact-hint-mark" aria-hidden="true">?</span></button>`;
       const time = Number.isFinite(first.startMs) ? stamp(first.startMs) : '—';
       const clock =
         Number.isFinite(first.startMs) && item.recording === 'acquired'

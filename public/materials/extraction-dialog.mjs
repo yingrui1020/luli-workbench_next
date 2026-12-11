@@ -1,4 +1,11 @@
-import { escape as e, icon, date, isComposingKey, searchAttributes } from '../core/ui.mjs';
+import {
+  escape as e,
+  icon,
+  date,
+  isComposingKey,
+  searchInput,
+  trapDialogFocus,
+} from '../core/ui.mjs';
 import { taskSteps } from '../agents/agent-task-dialog.mjs';
 import {
   materialGaps,
@@ -64,15 +71,15 @@ export function materialExtractionBadges(item = {}) {
       Number(item.publishedClaimCount) > 0 ? ` · 已产出 ${e(item.publishedClaimCount)} 条` : '';
     badges.push(`<span class="badge is-success">当前版已提炼${claims}</span>`);
   } else if (item.extractionStatus === 'updated') {
-    badges.push('<span class="badge amber">有新版待提炼</span>');
+    badges.push('<span class="badge is-warning">有新版待提炼</span>');
   } else if (item.extractionStatus === 'unextracted') {
     badges.push('<span class="badge">未提炼</span>');
   }
   if (materialScaleCounts(item).oversized) {
-    badges.push('<span class="badge amber">篇幅较大</span>');
+    badges.push('<span class="badge is-warning">篇幅较大</span>');
   }
   if (item.pausedRunId) {
-    badges.push('<span class="badge amber">已有暂停进度</span>');
+    badges.push('<span class="badge is-warning">已有暂停进度</span>');
   }
   return badges.join(' ');
 }
@@ -141,7 +148,7 @@ export function createExtractionDialog({
   onCreated,
   resolveMaterials,
   savedRecords = false,
-  progressHint = '在「Agent 管理 → 执行记录」看进度，在本体的「待确认」中审核候选。',
+  progressHint = '在「Agent 管理 → 执行记录」查看进度并审核待确认候选。',
 }) {
   let draft = null,
     returnFocus = null,
@@ -309,7 +316,7 @@ export function createExtractionDialog({
         )
         .join(
           ''
-        )}</nav><div class="extraction-search"><label for="extraction-query">查找资料</label><input ${searchAttributes} id="extraction-query" name="materialQuery" value="${e(draft.q)}" placeholder="标题或摘要"><button type="button" class="query-action" data-extract="search">查找</button><select name="extractionFilter" aria-label="提炼状态">${EXTRACTION_STATUS_FILTERS.map(([val, label]) => `<option value="${val}" ${(draft.extractionFilter || 'all') === val ? 'selected' : ''}>${label}</option>`).join('')}</select><span class="small muted">切换类型或翻页会保留选择</span></div><div class="extraction-table table-wrap"></div><footer class="list-footer"></footer>`;
+        )}</nav><div class="extraction-search"><label for="extraction-query">查找资料</label>${searchInput({ id: 'extraction-query', name: 'materialQuery', value: draft.q, placeholder: '标题或摘要', label: '查找资料' })}<button type="button" class="query-action" data-extract="search">查找</button><select name="extractionFilter" aria-label="提炼状态">${EXTRACTION_STATUS_FILTERS.map(([val, label]) => `<option value="${val}" ${(draft.extractionFilter || 'all') === val ? 'selected' : ''}>${label}</option>`).join('')}</select><span class="small muted">切换类型或翻页会保留选择</span></div><div class="extraction-table table-wrap"></div><footer class="list-footer"></footer>`;
     } else {
       const statusSelect = node.querySelector('[name="extractionFilter"]');
       if (statusSelect) statusSelect.value = draft.extractionFilter || 'all';
@@ -336,7 +343,7 @@ export function createExtractionDialog({
               const checked = draft.selected.has(item.id),
                 range = draft.selected.get(item.id)?.range || item.range,
                 badges = materialExtractionBadges(item);
-              return `<tr><td><input type="checkbox" data-extract-select="${e(item.id)}" aria-label="选择 ${e(item.title)}" ${checked ? 'checked' : ''} ${item.eligible ? '' : 'disabled'}></td><td><span class="list-name">${e(item.title)}</span><span class="row-summary">${e(kinds[item.kind])}${item.selected ? ' · 已关联本体' : ''}${badges ? ' ' + badges : ''}</span>${!item.eligible ? `<span class="row-summary">不可选择：${e(item.reason)}</span>` : ''}</td><td>${materialVersion(item)}</td><td>${materialGaps(item) || '—'}</td><td>${metadata(item)}${!fromSelection && item.kind === 'chat' && checked ? rangeEditor(item, range) : ''}</td></tr>`;
+              return `<tr><td><input type="checkbox" data-extract-select="${e(item.id)}" aria-label="选择 ${e(item.title)}" ${checked ? 'checked' : ''} ${item.eligible ? '' : 'disabled'}></td><td><span class="list-name">${e(item.title)}</span><span class="row-summary">${e(kinds[item.kind])}${item.selected ? ' · 已关联本体' : ''}</span>${badges ? `<div class="record-tags">${badges}</div>` : ''}${!item.eligible ? `<div class="record-tags"><span class="badge is-error">不可选择</span><span class="small muted">${e(item.reason)}</span></div>` : ''}</td><td>${materialVersion(item)}</td><td>${materialGaps(item) || '—'}</td><td>${metadata(item)}${!fromSelection && item.kind === 'chat' && checked ? rangeEditor(item, range) : ''}</td></tr>`;
             })
             .join('') ||
           '<tr><td colspan="5"><div class="empty">没有符合条件的资料。可以切换类型或调整关键词。</div></td></tr>'
@@ -359,7 +366,7 @@ export function createExtractionDialog({
     const maxPage = Math.max(0, Math.ceil(matchCount / KNOWLEDGE_PAGE_SIZE) - 1);
     draft.knowledgePage = Math.min(Math.max(0, Number(draft.knowledgePage) || 0), maxPage);
     if (!node.querySelector('.extraction-search')) {
-      node.innerHTML = `<div class="work-heading"><h3>本次核对的知识</h3><span class="small muted" data-knowledge-count></span></div><p class="small muted">勾选知识后带入可用依据，可在下方调整本次资料。</p><div class="extraction-search"><label for="knowledge-query">查找知识</label><input ${searchAttributes} id="knowledge-query" value="${e(draft.knowledgeQuery || '')}" placeholder="知识名称或正文"><button type="button" class="query-action" data-extract="knowledge-search">查找</button><button type="button" class="inline-action" data-extract="knowledge-reload">重新读取</button></div><div class="agent-knowledge-options"></div>`;
+      node.innerHTML = `<div class="work-heading"><h3>本次核对的知识</h3><span class="small muted" data-knowledge-count></span></div><p class="small muted">勾选知识后带入可用依据，可在下方调整本次资料。</p><div class="extraction-search"><label for="knowledge-query">查找知识</label>${searchInput({ id: 'knowledge-query', value: draft.knowledgeQuery || '', placeholder: '知识名称或正文', label: '查找知识' })}<button type="button" class="query-action" data-extract="knowledge-search">查找</button><button type="button" class="inline-action" data-extract="knowledge-reload">重新读取</button></div><div class="agent-knowledge-options"></div>`;
     }
     node.querySelector('[data-knowledge-count]').textContent =
       `已选 ${draft.knowledgeIds.length} 条`;
@@ -491,24 +498,25 @@ export function createExtractionDialog({
   function showError(error) {
     const node = modal.querySelector('.form-error[role="alert"]');
     if (node) {
+      node.hidden = false;
       node.textContent = error.message;
       node.tabIndex = -1;
       node.focus();
     }
   }
   function render() {
-    modal.classList.toggle('extraction-orchestration', draft.taskType === 'extract' && !onBack);
+    modal.classList.toggle('extraction-orchestration', !onBack);
     const scope = fromSelection
       ? `<section class="scope-workspace" aria-labelledby="scope-heading"><div class="work-heading scope-heading"><h3 id="scope-heading">本次资料 <span data-picked-count aria-live="polite"></span></h3><button type="button" class="inline-action" data-extract="toggle-picker" aria-controls="extraction-catalog"></button></div><div data-selection-summary></div><div id="extraction-catalog" class="extraction-picker" data-material-picker></div></section>`
       : '<fieldset class="extraction-picker"><legend>本次资料</legend><div data-material-picker></div></fieldset><section class="extraction-confirm" data-selection-summary aria-live="polite"></section>';
-    modal.innerHTML = `<header class="modal-head"><h2 id="extraction-title">${draft.taskType === 'maintenance' ? '核对已有知识' : '提炼业务知识'}</h2><button type="button" data-extract="close" aria-label="关闭对话框">关闭</button></header><form id="extraction-form"><div class="modal-body">${onBack ? taskSteps(2) : ''}<p class="scope" data-publication-hint role="status">${e(draft.publicationHint || '正在读取发布设置…')}</p><div class="field-pair"><div class="fields"><label class="field"><span>目标本体</span><select name="ontologyId">${getOntologies()
+    modal.innerHTML = `<header class="modal-head"><h2 id="extraction-title">${draft.taskType === 'maintenance' ? '核对已有知识' : '提炼业务知识'}</h2><button type="button" class="icon-only dialog-close" data-extract="close" aria-label="关闭对话框">${icon('close')}</button></header><form id="extraction-form"><div class="modal-body">${onBack ? taskSteps(2) : ''}<p class="scope" data-publication-hint role="status">${e(draft.publicationHint || '正在读取发布设置…')}</p><div class="field-pair"><div class="fields"><label class="field"><span>目标本体</span><select name="ontologyId">${getOntologies()
       .map(
         item =>
           `<option value="${e(item.id)}" ${item.id === draft.ontologyId ? 'selected' : ''}>${e(item.name)}</option>`
       )
       .join(
         ''
-      )}</select></label>${onBack ? '' : `<label class="field"><span>任务类型</span><select name="taskType"><option value="extract" ${draft.taskType === 'extract' ? 'selected' : ''}>提炼业务知识</option><option value="maintenance" ${draft.taskType === 'maintenance' ? 'selected' : ''}>核对已有知识</option></select></label>`}</div><label class="field"><span data-instruction-label>${fromSelection ? (draft.taskType === 'maintenance' ? '核对要求' : '提炼主题') : '本次选题与要求'}</span><textarea name="instruction" required rows="2" placeholder="${fromSelection ? '例如，整理大促期间的备货规则和交接责任' : '这次希望提炼什么问题、主题或业务规则？'}">${e(draft.instruction)}</textarea></label></div><section class="agent-task-basis" data-knowledge-picker></section>${scope}${renderConcurrency({ agents: draft.agents, mode: draft.concurrencyMode, itemCount: draft.selected.size })}<div class="orchestration-key"><span>综述更新</span><label class="checkbox"><input type="checkbox" name="updateOverview"${draft.updateOverview ? ' checked' : ''}><span>本次提炼并发布完成后，顺带自动更新业务综述</span></label></div><p class="form-error" role="alert"></p></div><footer class="extraction-footer"><label class="checkbox"><input type="checkbox" name="forceFullRecheck"${draft.force ? ' checked' : ''}><span>重新全量核对已提炼过的无变化段落</span></label><label class="checkbox"><input type="checkbox" name="confirmSourceScope" required><span data-scope-consent>我已核对本次使用的资料和时段，同意把尚未关联的资料加入目标本体。</span></label><div class="form-actions extraction-submit-row"><span class="small muted" data-submit-hint>${e(progressHint)}</span>${onBack ? '<button type="button" data-extract="back">上一步</button>' : '<button type="button" data-extract="close">取消</button>'}<button type="submit" class="primary">生成候选</button></div></footer></form>`;
+      )}</select></label>${onBack ? '' : `<label class="field"><span>任务类型</span><select name="taskType"><option value="extract" ${draft.taskType === 'extract' ? 'selected' : ''}>提炼业务知识</option><option value="maintenance" ${draft.taskType === 'maintenance' ? 'selected' : ''}>核对已有知识</option></select></label>`}</div><label class="field"><span data-instruction-label>${fromSelection ? (draft.taskType === 'maintenance' ? '核对要求' : '提炼主题') : '本次选题与要求'}</span><textarea name="instruction" required rows="2" placeholder="${fromSelection ? '例如，整理大促期间的备货规则和交接责任' : '这次希望提炼什么问题、主题或业务规则？'}">${e(draft.instruction)}</textarea></label></div><section class="agent-task-basis" data-knowledge-picker></section>${scope}<div class="extraction-options-group">${renderConcurrency({ agents: draft.agents, mode: draft.concurrencyMode, itemCount: draft.selected.size })}<div class="orchestration-key"><span>综述更新</span><label class="checkbox"><input type="checkbox" name="updateOverview"${draft.updateOverview ? ' checked' : ''}><span>本次提炼并发布完成后，顺带自动更新业务综述</span></label></div></div><p class="form-error" role="alert" hidden></p></div><footer class="extraction-footer"><label class="checkbox"><input type="checkbox" name="forceFullRecheck"${draft.force ? ' checked' : ''}><span>重新全量核对已提炼过的无变化段落</span></label><label class="checkbox"><input type="checkbox" name="confirmSourceScope" required><span data-scope-consent>我已核对本次使用的资料和时段，同意把尚未关联的资料加入目标本体。</span></label><div class="form-actions extraction-submit-row"><span class="small muted" data-submit-hint>${e(progressHint)}</span>${onBack ? '<button type="button" data-extract="back">上一步</button>' : '<button type="button" data-extract="close">取消</button>'}<button type="submit" class="primary">生成候选</button></div></footer></form>`;
     modal.setAttribute('aria-labelledby', 'extraction-title');
     renderList();
     renderKnowledge();
@@ -898,6 +906,7 @@ export function createExtractionDialog({
   });
   modal.addEventListener('keydown', event => {
     if (!draft || isComposingKey(event)) return;
+    trapDialogFocus(modal, event);
     if (event.target.id === 'knowledge-query' && event.key === 'Enter') {
       event.preventDefault();
       modal.querySelector('[data-extract="knowledge-search"]').click();
@@ -937,7 +946,11 @@ export function createExtractionDialog({
       force = formData.has('forceFullRecheck'),
       submit = modal.querySelector('[type="submit"]');
     submit.disabled = true;
-    modal.querySelector('.form-error[role="alert"]').textContent = '';
+    const errorNode = modal.querySelector('.form-error[role="alert"]');
+    if (errorNode) {
+      errorNode.textContent = '';
+      errorNode.hidden = true;
+    }
     try {
       if (!draft.instruction.trim()) throw Error('请填写本次要提炼的主题或业务问题');
       if (!draft.selected.size) throw Error('请至少选择一份资料');

@@ -19,6 +19,9 @@ export function createMaterials({ catalog, ...options }) {
     hasLocation() {
       return host.hasLocation();
     },
+    hasWarmCache(route) {
+      return host.hasWarmCache?.(route) || false;
+    },
     scroll() {
       return host.scroll();
     },
