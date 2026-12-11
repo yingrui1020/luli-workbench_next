@@ -192,14 +192,15 @@ export class OrganizationDirectory {
       return {
         id: p.id,
         name: p.name,
-        ...(avatars && p.accounts?.length ? { hasAvatar: true } : {}),
+        ...(avatars ? { hasAvatar: this.people.hasAvatar(p) } : {}),
       };
     });
   }
   withAvatars(people) {
-    return people.map(p =>
-      this.people.resolve(p.id).accounts?.length ? { ...p, hasAvatar: true } : p
-    );
+    return people.map(p => ({
+      ...p,
+      hasAvatar: this.people.hasAvatar(this.people.resolve(p.id)),
+    }));
   }
   publicJob(b, j, details = false) {
     const { id, status, createdAt, finishedAt, error, model, snapshotId } = j;
@@ -334,7 +335,7 @@ export class OrganizationDirectory {
       )
         continue;
       if (!leaders.has(teamId)) leaders.set(teamId, new Map());
-      for (const p of this.personLabels(item)) leaders.get(teamId).set(p.id, p);
+      for (const p of this.personLabels(item, true)) leaders.get(teamId).set(p.id, p);
     }
     return Object.fromEntries([...leaders].map(([id, people]) => [id, [...people.values()]]));
   }
@@ -352,6 +353,7 @@ export class OrganizationDirectory {
     reviewJob,
     leadersOn,
     documents,
+    includeDefault,
   } = {}) {
     if ([activeOn, leadersOn].some(day => day && !validDate(day))) fail('分工日期无效');
     const inPeriod = v => !activeOn || !roleKinds.includes(v.kind) || inDutyPeriod(v, activeOn);
@@ -386,28 +388,30 @@ export class OrganizationDirectory {
       ? this.pending(books, pending === 'details')
       : {};
     const leaderDay = leadersOn || activeOn || dateInZone();
+    const companyOrganizations = () =>
+      books
+        .filter(b => b.type === 'company')
+        .flatMap(b => {
+          const items = this.currentItems(b),
+            leaders = this.teamLeaders(items, leaderDay);
+          return items
+            .filter(n => n.kind === 'node' && !n.parentId)
+            .map(n => ({
+              bookId: b.id,
+              id: n.id,
+              name: n.name,
+              leaders: leaders[n.id] || [],
+            }));
+        });
+    if (!bookId && (type === 'company' || includeDefault === '1' || includeDefault === true)) {
+      const firstCompany = books.find(b => b.type === 'company');
+      if (firstCompany) bookId = firstCompany.id;
+    }
     if (!bookId)
       return {
         books,
         ...summary,
-        ...(pending
-          ? {
-              organizations: books
-                .filter(b => b.type === 'company')
-                .flatMap(b => {
-                  const items = this.currentItems(b),
-                    leaders = this.teamLeaders(items, leaderDay);
-                  return items
-                    .filter(n => n.kind === 'node' && !n.parentId)
-                    .map(n => ({
-                      bookId: b.id,
-                      id: n.id,
-                      name: n.name,
-                      leaders: leaders[n.id] || [],
-                    }));
-                }),
-            }
-          : {}),
+        ...(pending ? { organizations: companyOrganizations() } : {}),
       };
     const book = this.book(bookId);
     const current = this.currentItems(book, bookVersion),
@@ -465,7 +469,12 @@ export class OrganizationDirectory {
       ...summary,
       items: all.map(v => presented(v, Boolean(bookVersion), documents === '1')),
       jobs: jobs.map(j => this.publicJob(book, j, true)),
-      ...(book.type === 'company' ? { teamLeaders: this.teamLeaders(current, leaderDay) } : {}),
+      ...(book.type === 'company'
+        ? {
+            teamLeaders: this.teamLeaders(current, leaderDay),
+            organizations: companyOrganizations(),
+          }
+        : {}),
       followSource:
         book.type === 'project' && this.active(book.sourceId, snapshotId)
           ? { snapshotId, confirmed: book.acceptedSource === sourceScope(book) }

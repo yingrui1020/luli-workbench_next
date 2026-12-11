@@ -186,20 +186,17 @@ export async function homeOverview(
   const range = normalizeRange(params, now);
   const { fromUtc, toUtc } = beijingDayRangeUtc(range.start, range.end);
 
-  // 1. Fetch material metrics from data-service over HTTP (architecture boundary)
-  let dataMetrics = null;
-  let dataUnavailable = false;
-  try {
-    const qs = new URLSearchParams({
-      mode: range.mode,
-      date: range.date,
-      start: range.start,
-      end: range.end,
-    });
-    dataMetrics = await client.request('/v1/home/metrics?' + qs);
-  } catch {
-    dataUnavailable = true;
-  }
+  // 1. Start fetching material metrics from data-service over HTTP in parallel with local SQLite aggregation
+  const qs = new URLSearchParams({
+    mode: range.mode,
+    date: range.date,
+    start: range.start,
+    end: range.end,
+  });
+  const dataMetricsPromise = client
+    .request('/v1/home/metrics?' + qs)
+    .then(value => ({ value, unavailable: false }))
+    .catch(() => ({ value: null, unavailable: true }));
 
   // 2. Build unified time buckets (24 hours for day, by-day for summary)
   const keys =
@@ -207,20 +204,18 @@ export async function homeOverview(
       ? Array.from({ length: 24 }, (_, h) => String(h).padStart(2, '0'))
       : enumerateDays(range.start, range.end);
 
-  const dataBucketMap = new Map((dataMetrics?.buckets || []).map(b => [b.key, b]));
   const bucketMap = new Map();
   const buckets = keys.map(key => {
-    const dbk = dataBucketMap.get(key) || {};
     const entry = {
       key,
       xLabel: range.mode === 'day' ? `${key}时` : key.slice(5).replace('-', '/'),
       titleLabel: range.mode === 'day' ? `${range.date} · ${key}:00–${key}:59` : key,
       date: range.mode === 'day' ? range.date : key,
-      syncDoc: dbk.syncDoc || 0,
-      syncChat: dbk.syncChat || 0,
-      syncMeet: dbk.syncMeet || 0,
-      syncManual: dbk.syncManual || 0,
-      syncTotal: dbk.syncTotal || 0,
+      syncDoc: 0,
+      syncChat: 0,
+      syncMeet: 0,
+      syncManual: 0,
+      syncTotal: 0,
       runs: 0,
       agentInstances: 0,
       peakConcurrency: 0,
@@ -467,6 +462,34 @@ export async function homeOverview(
     }
   }
 
+  // Collect local actionable issues & projects before awaiting cross-process dataMetrics
+  const ontologies = store.snapshot.records
+    .filter(r => r.kind === 'ontology')
+    .map(r => ({ id: r.id, name: r.name }));
+  const ontNameById = new Map(ontologies.map(o => [o.id, o.name]));
+  const issues =
+    typeof actionableIssues === 'function'
+      ? actionableIssues()
+      : { decisions: [], publishables: [], systems: [] };
+  const activeProjectsCount = projects?.list
+    ? projects.list().filter(p => p.status === '进行中').length
+    : 0;
+  const rKey = range.mode === 'day' ? `day:${range.date}` : `summary:${range.start}_${range.end}`;
+  const savedReport = readHomeReport(rKey, { db });
+
+  // Await parallel data-service metrics and merge sync counts into buckets
+  const { value: dataMetrics, unavailable: dataUnavailable } = await dataMetricsPromise;
+  const dataBucketMap = new Map((dataMetrics?.buckets || []).map(b => [b.key, b]));
+  for (const b of buckets) {
+    const dbk = dataBucketMap.get(b.key);
+    if (!dbk) continue;
+    b.syncDoc = dbk.syncDoc || 0;
+    b.syncChat = dbk.syncChat || 0;
+    b.syncMeet = dbk.syncMeet || 0;
+    b.syncManual = dbk.syncManual || 0;
+    b.syncTotal = dbk.syncTotal || 0;
+  }
+
   // Finalize buckets
   const finalBuckets = buckets.map(b => {
     const freshTokens = Math.max(0, b.totalTokens - b.cachedInputTokens);
@@ -536,9 +559,6 @@ export async function homeOverview(
   const activeAgentsCount = agentsRank.filter(a => a.active).length;
 
   // 4. Ontologies, automation status, and core To-Do aggregation
-  const ontologies = store.snapshot.records
-    .filter(r => r.kind === 'ontology')
-    .map(r => ({ id: r.id, name: r.name }));
   const syncSettings = dataMetrics?.syncSettings || null;
   const followUp = syncSettings?.ontologyFollowUp || {};
   const primaryOntology =
@@ -556,11 +576,6 @@ export async function homeOverview(
   const peakConcurrencyPct = Math.round((peakConcurrency / concurrencyLimit) * 100);
 
   // Pending To-Do counts & representative items — single source of truth from actionableIssues() + org_leads
-  const ontNameById = new Map(ontologies.map(o => [o.id, o.name]));
-  const issues =
-    typeof actionableIssues === 'function'
-      ? actionableIssues()
-      : { decisions: [], publishables: [], systems: [] };
   const decisionList = Array.isArray(issues?.decisions) ? issues.decisions : [];
   const publishList = Array.isArray(issues?.publishables) ? issues.publishables : [];
   const systemList = Array.isArray(issues?.systems) ? issues.systems : [];
@@ -568,35 +583,49 @@ export async function homeOverview(
   const todoItems = [];
   for (const d of decisionList.slice(0, 3)) {
     if (todoItems.length >= 5) break;
+    const targetParams = d.batchId
+      ? `&batch=1&id=${encodeURIComponent(d.batchId)}&batchId=${encodeURIComponent(d.batchId)}`
+      : d.runIds?.[0]
+        ? `&runId=${encodeURIComponent(d.runIds[0])}`
+        : '';
     todoItems.push({
       id: `dec-${d.id || todoItems.length}`,
       type: 'decision',
       tag: '业务裁决',
       target: ontNameById.get(d.ontologyId) || d.ontologyId || '',
       title: d.knowledgeTitle || d.description || '待确认业务分歧',
-      route: `#module=agents&view=agents&ontology=${encodeURIComponent(d.ontologyId || 'ops')}&status=decision`,
+      route: `#module=agents&view=agents&agentTab=runs&ontology=${encodeURIComponent(d.ontologyId || 'ops')}&status=decision${targetParams}`,
     });
   }
   for (const p of publishList.slice(0, 2)) {
     if (todoItems.length >= 5) break;
+    const targetParams = p.batchId
+      ? `&batch=1&id=${encodeURIComponent(p.batchId)}&batchId=${encodeURIComponent(p.batchId)}`
+      : p.runId
+        ? `&runId=${encodeURIComponent(p.runId)}`
+        : '';
     todoItems.push({
       id: `pub-${p.proposalId || p.id || todoItems.length}`,
       type: 'publish',
       tag: '待发布',
       target: ontNameById.get(p.ontologyId) || p.ontologyId || '',
       title: p.title || '待确认发布知识',
-      route: `#module=agents&view=agents&ontology=${encodeURIComponent(p.ontologyId || 'ops')}&status=publish`,
+      route: `#module=agents&view=agents&agentTab=runs&ontology=${encodeURIComponent(p.ontologyId || 'ops')}&status=publish${targetParams}`,
     });
   }
   for (const s of systemList.slice(0, 2)) {
     if (todoItems.length >= 5) break;
+    const targetParams =
+      (s.batchId
+        ? `&batch=1&id=${encodeURIComponent(s.batchId)}&batchId=${encodeURIComponent(s.batchId)}`
+        : '') + (s.runId ? `&runId=${encodeURIComponent(s.runId)}` : '');
     todoItems.push({
       id: `sys-${s.runId || s.id || todoItems.length}`,
       type: 'system',
       tag: '异常任务',
       target: ontNameById.get(s.ontologyId) || s.ontologyId || '',
       title: s.title || s.phase || '待处理异常任务',
-      route: `#module=agents&view=agents&ontology=${encodeURIComponent(s.ontologyId || 'ops')}${s.runId ? `&runId=${encodeURIComponent(s.runId)}` : ''}`,
+      route: `#module=agents&view=agents&agentTab=runs&ontology=${encodeURIComponent(s.ontologyId || 'ops')}&status=system${targetParams}`,
     });
   }
 
@@ -622,10 +651,6 @@ export async function homeOverview(
   const decisionCount = decisionList.length;
   const publishCount = publishList.length;
   const systemCount = systemList.length;
-
-  const activeProjectsCount = projects?.list
-    ? projects.list().filter(p => p.status === '进行中').length
-    : 0;
 
   const sourceHealth = dataMetrics?.sourceHealth || {
     total: 0,
@@ -691,8 +716,6 @@ export async function homeOverview(
     },
   };
 
-  const rKey = range.mode === 'day' ? `day:${range.date}` : `summary:${range.start}_${range.end}`;
-  const savedReport = readHomeReport(rKey, { db });
   overview.report = {
     key: rKey,
     saved: Boolean(savedReport),

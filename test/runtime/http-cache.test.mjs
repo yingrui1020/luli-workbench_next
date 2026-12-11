@@ -11,6 +11,7 @@ import {
   etagMatches,
   selectEncoding,
   sendCompressed,
+  stampHtmlAssets,
 } from '../../src/runtime/http-cache.mjs';
 
 function listen(server) {
@@ -71,25 +72,41 @@ test('sendCompressed negotiates brotli, gzip, and skips tiny payloads', async t 
   assert.equal(smallRes.body.toString('utf8'), small);
 });
 
-test('static asset responder caches, compresses, and returns 304 on matching ETag', async t => {
+test('static asset responder caches, compresses, stamps HTML version, and returns 304 on matching ETag', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'luli-static-cache-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const content = 'export const x = "' + 'hello-world-'.repeat(200) + '";\n';
+  const html =
+    '<!doctype html><html><head><link rel="stylesheet" href="/styles/tokens.css"></head><body><script type="module" src="/core/app.mjs"></script></body></html>';
   writeFileSync(join(dir, 'app.mjs'), content);
+  writeFileSync(join(dir, 'index.html'), html);
 
-  const sendStatic = createStaticAssetResponder(dir);
+  const sendStatic = createStaticAssetResponder(dir, { assetVersion: 'abc123def456' });
   const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (pathname === '/') return sendStatic(req, res, 'index.html', 'text/html');
     sendStatic(req, res, 'app.mjs', 'text/javascript');
   });
   const port = await listen(server);
   t.after(() => new Promise(r => server.close(r)));
 
+  const htmlRes = await rawGet(port, '/', { 'Accept-Encoding': 'identity' });
+  assert.equal(htmlRes.status, 200);
+  assert.equal(htmlRes.headers['cache-control'], 'no-cache');
+  const htmlBody = htmlRes.body.toString('utf8');
+  assert.match(htmlBody, /\/styles\/tokens\.css\?v=abc123def456/);
+  assert.match(htmlBody, /\/core\/app\.mjs\?v=abc123def456/);
+
   const first = await rawGet(port, '/app.mjs', { 'Accept-Encoding': 'br' });
   assert.equal(first.status, 200);
   assert.equal(first.headers['content-encoding'], 'br');
   assert.ok(first.headers.etag);
-  assert.equal(first.headers['cache-control'], 'no-cache');
+  assert.equal(first.headers['cache-control'], 'public, max-age=300');
   assert.equal(brotliDecompressSync(first.body).toString('utf8'), content);
+
+  const versioned = await rawGet(port, '/app.mjs?v=abc123def456', { 'Accept-Encoding': 'br' });
+  assert.equal(versioned.status, 200);
+  assert.equal(versioned.headers['cache-control'], 'public, max-age=31536000, immutable');
 
   const second = await rawGet(port, '/app.mjs', {
     'Accept-Encoding': 'br',
@@ -97,6 +114,11 @@ test('static asset responder caches, compresses, and returns 304 on matching ETa
   });
   assert.equal(second.status, 304);
   assert.equal(second.body.length, 0);
+
+  assert.equal(
+    stampHtmlAssets('<link href="/a.css"><script src="/b.mjs?v=keep"></script>', 'v9'),
+    '<link href="/a.css?v=v9"><script src="/b.mjs?v=keep"></script>'
+  );
 });
 
 test('response memo skips compute on 304 and reuses compressed payload on repeat hits', async t => {

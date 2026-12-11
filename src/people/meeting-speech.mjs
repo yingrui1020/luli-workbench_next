@@ -299,6 +299,7 @@ export function recordingList(people, params) {
       person: {
         id: person.id,
         name: person.name,
+        hasAvatar: people.hasAvatar ? people.hasAvatar(person) : !!person.accounts?.length,
         accounts: person.accounts.map(a => ({ displayName: a.displayName || '' })),
       },
       count: 0,

@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 export function selectEncoding(acceptEncoding) {
@@ -85,18 +86,63 @@ export function sendCompressed(
   res.end(payload);
 }
 
+export function computeBootAssetHash(baseDir, releaseSha = process.env.LULI_RELEASE_SHA || '') {
+  const hash = createHash('sha256');
+  if (releaseSha) hash.update(`release:${releaseSha}\n`);
+  const probeFiles = [
+    'public/index.html',
+    'public/materials.html',
+    'public/core/app.mjs',
+    'public/core/materials.mjs',
+    'public/styles/tokens.css',
+    'public/styles/controls.css',
+    'public/styles/styles.css',
+  ];
+  for (const rel of probeFiles) {
+    const full = join(baseDir, rel);
+    if (!existsSync(full)) continue;
+    try {
+      const stat = statSync(full);
+      hash.update(`${rel}:${stat.size}:${Math.trunc(stat.mtimeMs)}\n`);
+    } catch {
+      // Ignore stat errors for missing/unreadable files.
+    }
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
+export function stampHtmlAssets(html, version) {
+  if (!version) return html;
+  return String(html).replace(
+    /(<(?:link|script)\b[^>]*?\b(?:href|src)=["'])(\/[^"'?#]+\.(?:css|mjs|js))(["'])/gi,
+    (_, prefix, path, quote) => `${prefix}${path}?v=${version}${quote}`
+  );
+}
+
 export function createStaticAssetResponder(
   baseDir,
-  { defaultHeaders = {}, cacheControl = 'no-cache', minBytes = 1024 } = {}
+  {
+    defaultHeaders = {},
+    cacheControl = 'public, max-age=300',
+    htmlCacheControl = 'no-cache',
+    immutableCacheControl = 'public, max-age=31536000, immutable',
+    assetVersion = null,
+    minBytes = 1024,
+  } = {}
 ) {
   const cache = new Map();
+  const bootHash = assetVersion ?? computeBootAssetHash(baseDir);
   return function sendStaticAsset(req, res, relativePath, contentType) {
     const fullPath = join(baseDir, relativePath);
     const stat = statSync(fullPath);
+    const isHtml = contentType === 'text/html';
     let entry = cache.get(fullPath);
     if (!entry || entry.mtimeMs !== stat.mtimeMs || entry.size !== stat.size) {
-      const raw = readFileSync(fullPath);
-      const etag = `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
+      let raw = readFileSync(fullPath);
+      if (isHtml && bootHash) {
+        raw = Buffer.from(stampHtmlAssets(raw.toString('utf8'), bootHash), 'utf8');
+      }
+      const etag = `W/"${raw.length.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}${isHtml && bootHash ? '-' + bootHash : ''}"`;
       entry = {
         mtimeMs: stat.mtimeMs,
         size: stat.size,
@@ -107,10 +153,22 @@ export function createStaticAssetResponder(
       };
       cache.set(fullPath, entry);
     }
+    const reqUrl = String(req?.url || '');
+    const isVersioned =
+      !isHtml &&
+      (/[?&]v=[A-Za-z0-9._-]+/.test(reqUrl) ||
+        reqUrl.startsWith('/assets/') ||
+        reqUrl.startsWith('/vendor/') ||
+        reqUrl.startsWith('/materials/assets/vendor/'));
+    const effectiveCacheControl = isHtml
+      ? htmlCacheControl
+      : isVersioned
+        ? immutableCacheControl
+        : cacheControl;
     const baseHeaders = {
       ...defaultHeaders,
       'Content-Type': `${contentType}; charset=utf-8`,
-      'Cache-Control': cacheControl,
+      'Cache-Control': effectiveCacheControl,
       ETag: entry.etag,
     };
     if (checkNotModified(req, res, entry.etag, baseHeaders)) return;

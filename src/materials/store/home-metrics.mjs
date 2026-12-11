@@ -62,10 +62,30 @@ function tableExists(db, name) {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
 }
 
+const homeMetricsCache = new WeakMap();
+
 export function readHomeMetrics(params, { store, registry }, now = new Date()) {
   const range = normalizeHomeRange(params, now);
   const { fromUtc, toUtc } = beijingDayRangeUtc(range.start, range.end);
   const db = store.db;
+  let dbVersionKey = null;
+  if (db && !db.isTransaction) {
+    try {
+      const state = db
+        .prepare(
+          'SELECT total_changes() AS writes, data_version AS external FROM pragma_data_version'
+        )
+        .get();
+      dbVersionKey = `${state.writes}:${state.external}`;
+      const cacheKey = `${range.mode}:${range.date}:${range.start}:${range.end}:${range.today}`;
+      const entry = homeMetricsCache.get(db);
+      if (entry && entry.version === dbVersionKey && entry.results.has(cacheKey)) {
+        return entry.results.get(cacheKey);
+      }
+    } catch {
+      dbVersionKey = null;
+    }
+  }
 
   // 1. Registered sources within scope
   const sourceRows = db.prepare('SELECT id, payload FROM sources').all();
@@ -229,7 +249,7 @@ export function readHomeMetrics(params, { store, registry }, now = new Date()) {
   // 5. Sync settings
   const syncSettings = registry?.syncSettings ? registry.syncSettings() : null;
 
-  return {
+  const result = {
     range,
     syncSettings,
     sourceHealth: {
@@ -253,4 +273,15 @@ export function readHomeMetrics(params, { store, registry }, now = new Date()) {
     buckets,
     orgBooks,
   };
+  if (db && dbVersionKey) {
+    const cacheKey = `${range.mode}:${range.date}:${range.start}:${range.end}:${range.today}`;
+    let entry = homeMetricsCache.get(db);
+    if (!entry || entry.version !== dbVersionKey) {
+      entry = { version: dbVersionKey, results: new Map() };
+      homeMetricsCache.set(db, entry);
+    }
+    if (entry.results.size >= 16) entry.results.delete(entry.results.keys().next().value);
+    entry.results.set(cacheKey, result);
+  }
+  return result;
 }

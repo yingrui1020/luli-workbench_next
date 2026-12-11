@@ -1075,7 +1075,7 @@ export class SourceRegistry {
     };
   }
   list({ kind = '', q = '', offset = 0, limit = 50, includeOutside = false } = {}) {
-    const all = this.store
+    const filtered = this.store
       .sources()
       .filter(
         source =>
@@ -1085,15 +1085,14 @@ export class SourceRegistry {
             (source.title + ' ' + source.url)
               .toLocaleLowerCase()
               .includes(String(q).toLocaleLowerCase()))
-      )
-      .map(source => this.detail(source.id));
+      );
     offset = Math.max(0, Number(offset) || 0);
     limit = Math.min(100, Math.max(1, Number(limit) || 50));
     return {
-      items: all.slice(offset, offset + limit),
-      total: all.length,
+      items: filtered.slice(offset, offset + limit).map(source => this.detail(source.id)),
+      total: filtered.length,
       offset,
-      nextOffset: offset + limit < all.length ? offset + limit : null,
+      nextOffset: offset + limit < filtered.length ? offset + limit : null,
     };
   }
 }

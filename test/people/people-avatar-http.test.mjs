@@ -69,7 +69,7 @@ test('person and candidate avatar routes return images through the existing acce
     const response = await fetch(base + path.replace('/v1/', '/materials/api/'));
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('cross-origin-resource-policy'), 'same-origin');
-    assert.equal(response.headers.get('cache-control'), 'private, max-age=300');
+    assert.equal(response.headers.get('cache-control'), 'public, max-age=86400');
     const candidates = await client.request('/v1/contacts?q=甲'),
       selectionId = candidates.items[0].selectionId;
     assert.equal(

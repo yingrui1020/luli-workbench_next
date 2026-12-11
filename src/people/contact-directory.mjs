@@ -5,12 +5,38 @@ import { AppError } from '../shared/storage-utils.mjs';
 import { AvatarImages } from './avatar-images.mjs';
 
 export class ContactDirectory extends AvatarImages {
-  constructor(codeRoot, { reader, avatarReader } = {}) {
-    super();
+  constructor(
+    codeRoot,
+    { reader, avatarReader, cacheDir = null, positiveTtlMs, negativeTtlMs } = {}
+  ) {
+    super({ cacheDir, positiveTtlMs, negativeTtlMs });
     this.codeRoot = codeRoot;
     this.reader = reader;
     this.avatarReader = avatarReader;
     this.candidates = new Map();
+  }
+  eligibleAccounts(accounts) {
+    if (!Array.isArray(accounts) || !accounts.length || accounts.length > 20) return [];
+    return accounts
+      .filter(
+        value =>
+          value &&
+          value.provider === 'feishu' &&
+          ['provider', 'tenant', 'scope', 'openId'].every(
+            key => typeof value[key] === 'string' && value[key] && value[key].length <= 200
+          )
+      )
+      .map(({ provider, tenant, scope, openId }) => ({ provider, tenant, scope, openId }));
+  }
+  avatarBaseKey(accounts) {
+    const scoped = this.eligibleAccounts(accounts);
+    if (!scoped.length) return '';
+    return JSON.stringify({ accounts: scoped });
+  }
+  hasAvatar(accounts) {
+    const baseKey = this.avatarBaseKey(accounts);
+    if (!baseKey) return false;
+    return this.cachedState(baseKey) !== 'miss';
   }
   async search(query) {
     if (typeof query !== 'string' || !query.trim() || [...query].length > 50)
@@ -87,10 +113,12 @@ export class ContactDirectory extends AvatarImages {
       scope,
       openId,
     }));
+    const baseKey = JSON.stringify({ accounts: scoped });
     return this.getAvatar(
       JSON.stringify({ accounts: scoped, size }),
       () => this.readAvatar(scoped, size),
-      size
+      size,
+      { baseKey }
     );
   }
   async readAvatar(accounts, size) {

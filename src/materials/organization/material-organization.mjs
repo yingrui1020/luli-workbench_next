@@ -54,7 +54,12 @@ function speakerContext(people, source, snapshotId) {
       candidates.set(id, {
         key: id,
         name,
-        ...(person ? { personId: person.id, hasAvatar: !!person.accounts?.length } : {}),
+        ...(person
+          ? {
+              personId: person.id,
+              hasAvatar: people.hasAvatar ? people.hasAvatar(person) : !!person.accounts?.length,
+            }
+          : {}),
       });
     return id;
   }

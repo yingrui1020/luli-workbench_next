@@ -33,6 +33,7 @@ import {
 } from './ontology-governance.mjs';
 import { randomUUID } from 'node:crypto';
 import { Store, AppError, sha, canonical } from './store.mjs';
+import { KNOWLEDGE_TYPES } from './knowledge-schema.mjs';
 import {
   SCHEMA_VERSION,
   BUILTIN_TYPES,
@@ -3524,28 +3525,32 @@ export class KnowledgeStore extends Store {
     return { proposals, work };
   }
 
-  workspacePage(ontologyId, section, review = null, candidateId = '') {
+  workspacePage(ontologyId, section, review = null, candidateId = '', options = {}) {
     const records = this.snapshot.records.filter(
       record => record.kind === 'ontology' || inOntology(record, ontologyId)
     );
+    const types = registry(records);
     const common = {
       schemaVersion: SCHEMA_VERSION,
       sharedIdentities: this.sharedIdentities,
       publication: this.publication(),
-      types: registry(records),
+      types,
       records: [],
-      sources: this.sources(ontologyId).map(
-        ({ id, title, kind, snapshotId, url, archiveOnly, ontologyId, consumerAllowed }) => ({
-          id,
-          title,
-          kind,
-          snapshotId,
-          url,
-          archiveOnly,
-          ontologyId,
-          consumerAllowed,
-        })
-      ),
+      sources:
+        section === 'structure'
+          ? []
+          : this.sources(ontologyId).map(
+              ({ id, title, kind, snapshotId, url, archiveOnly, ontologyId, consumerAllowed }) => ({
+                id,
+                title,
+                kind,
+                snapshotId,
+                url,
+                archiveOnly,
+                ontologyId,
+                consumerAllowed,
+              })
+            ),
       proposals: [],
       claims: [],
       jobs: [],
@@ -3554,18 +3559,119 @@ export class KnowledgeStore extends Store {
       record.kind === 'ontology'
         ? record
         : { id: record.id, kind: record.kind, name: record.name, projectId: record.projectId };
+    const deriveRelationRules = typeList =>
+      typeList.flatMap(t =>
+        (t.relations || []).flatMap(r =>
+          (r.targetTypes || []).map(target => ({
+            id: [t.typeKey, r.key, target].join(':'),
+            from: t.typeKey,
+            to: target,
+            key: r.key,
+            label: r.label,
+          }))
+        )
+      );
+    const computeCounts = (allRecords, allClaims, rulesList = []) => {
+      const typeKeys = new Set(types.map(t => t.typeKey));
+      const objectsByKind = {};
+      const byId = new Map();
+      let totalObjects = 0;
+      for (const r of allRecords) {
+        byId.set(r.id, r);
+        if (typeKeys.has(r.kind) && !r.mergedInto) {
+          objectsByKind[r.kind] = (objectsByKind[r.kind] || 0) + 1;
+          totalObjects++;
+        }
+      }
+      const claimsByType = {};
+      let totalClaims = 0;
+      let usableClaims = 0;
+      let organizationHistoryCount = 0;
+      const rules = Object.fromEntries(
+        rulesList.map(rule => [rule.id, { total: 0, usable: 0, examples: [] }])
+      );
+      for (const c of allClaims) {
+        if (c.organizationHistory) {
+          organizationHistoryCount++;
+          continue;
+        }
+        totalClaims++;
+        if (c.usable) usableClaims++;
+        const ct = c.claimType || 'fact';
+        claimsByType[ct] = (claimsByType[ct] || 0) + 1;
+        if (rulesList.length && c.claimType === 'relation' && c.relationType) {
+          const fromKind = byId.get(c.fromId)?.kind;
+          const toKind = byId.get(c.toId)?.kind;
+          if (fromKind && toKind) {
+            const ruleId = `${fromKind}:${c.relationType}:${toKind}`;
+            const bucket = rules[ruleId];
+            if (bucket) {
+              bucket.total++;
+              if (c.usable) bucket.usable++;
+              if (bucket.examples.length < 3) {
+                bucket.examples.push({ id: c.id, name: c.name || '', usable: !!c.usable });
+              }
+            }
+          }
+        }
+      }
+      return {
+        objectsByKind,
+        claimsByType,
+        ...(rulesList.length ? { rules } : {}),
+        totalObjects,
+        totalClaims,
+        usableClaims,
+        organizationHistoryCount,
+      };
+    };
 
     const books = this.organizationBooks(ontologyId);
-    if (section === 'review' || section === 'guide')
+    if (section === 'review' || section === 'guide' || section === 'structure')
       Object.assign(
         common,
         organizationPolicy(
           ontologyId,
           books,
-          common.sources,
+          section === 'structure' ? [] : common.sources,
           records.filter(r => r.kind === 'claim')
         )
       );
+    if (section === 'structure') {
+      const relationRules = deriveRelationRules(types);
+      const drafts = pendingClaimDrafts(this, ontologyId);
+      const allClaims = [null, ...records.filter(r => r.kind === 'project').map(r => r.id)].flatMap(
+        projectId => assessedClaims(this, { ontologyId, projectId, includeAll: true }, drafts)
+      );
+      const { claims: readingClaims, ...readingPolicy } = organizationReading(
+        { ...common, records: [], claims: allClaims },
+        books,
+        ontologyId
+      );
+      const ontologies = records
+        .filter(r => r.kind === 'ontology')
+        .map(({ id, kind, name, companyBookId }) => ({
+          id,
+          kind,
+          name,
+          companyBookId: companyBookId || null,
+        }));
+      const schemaRecords = [
+        ...ontologies,
+        ...records.filter(r => r.kind === 'type').map(currentKnowledgeRecord),
+      ];
+      const counts = computeCounts(records, readingClaims, relationRules);
+      return {
+        ...readingPolicy,
+        objectTypes: types,
+        knowledgeTypes: KNOWLEDGE_TYPES,
+        relationRules,
+        ontologies,
+        records: schemaRecords,
+        claims: [],
+        counts,
+      };
+    }
     if (section === 'review') {
       const { proposals, work } = review;
       const full = work.legacy || ontologyId !== 'ops';
@@ -3595,11 +3701,10 @@ export class KnowledgeStore extends Store {
     if (section === 'guide') {
       const entries = records.map(directory);
       const position = entries.findIndex(r => r.id === ontologyId);
+      const allClaims = assessedClaims(this, { ontologyId, projectId: 'all', includeAll: true });
       if (entries[position]?.overviewQuestions?.length) {
         const usable = new Set(
-          assessedClaims(this, { ontologyId, projectId: 'all', includeAll: true })
-            .filter(c => c.usable && c.answerPolicy === 'usable')
-            .map(c => c.id)
+          allClaims.filter(c => c.usable && c.answerPolicy === 'usable').map(c => c.id)
         );
         entries[position] = {
           ...entries[position],
@@ -3609,7 +3714,7 @@ export class KnowledgeStore extends Store {
           })),
         };
       }
-      const { sections } = this.topicCatalog(ontologyId);
+      const { sections } = this.topicCatalog(ontologyId, allClaims);
       return {
         ...common,
         topicSections: sections,
@@ -3625,11 +3730,368 @@ export class KnowledgeStore extends Store {
       projectId => assessedClaims(this, { ontologyId, projectId, includeAll: true }, drafts)
     );
     if (section === 'knowledge') common.topicCatalog = this.topicCatalog(ontologyId, claims);
-    return organizationReading(
+    const fullResult = organizationReading(
       { ...common, records: records.map(currentKnowledgeRecord), claims },
       books,
       ontologyId
     );
+    if (section === 'graph' && options.slim) {
+      const typeKeys = new Set(types.map(t => t.typeKey));
+      const slimOntologies = records
+        .filter(r => r.kind === 'ontology')
+        .map(({ id, kind, name, companyBookId }) => ({
+          id,
+          kind,
+          name,
+          companyBookId: companyBookId || null,
+        }));
+      const slimTypes = fullResult.records.filter(r => r.kind === 'type');
+      const slimObjects = fullResult.records
+        .filter(r => typeKeys.has(r.kind) && !r.mergedInto)
+        .map(
+          ({
+            id,
+            kind,
+            name,
+            aliases,
+            ontologyId: oid,
+            projectId,
+            status,
+            mergedInto,
+            fields,
+          }) => ({
+            id,
+            kind,
+            name,
+            ...(aliases?.length ? { aliases } : {}),
+            ontologyId: oid,
+            ...(projectId ? { projectId } : {}),
+            ...(status ? { status } : {}),
+            ...(mergedInto ? { mergedInto } : {}),
+            ...(fields?.category ? { fields: { category: fields.category } } : {}),
+          })
+        );
+      const slimProjects = fullResult.records
+        .filter(r => r.kind === 'project')
+        .map(({ id, kind, name, ontologyId: oid, status }) => ({
+          id,
+          kind,
+          name,
+          ontologyId: oid,
+          status,
+        }));
+      const graphClaimAssessments = fullResult.claims.filter(
+        c =>
+          c.claimType === 'relation' || c.claimType === 'assignment' || c.organizationRefs?.length
+      );
+      const graphClaimIds = new Set(graphClaimAssessments.map(c => c.id));
+      const slimClaimRecords = fullResult.records
+        .filter(r => r.kind === 'claim' && graphClaimIds.has(r.id))
+        .map(
+          ({
+            id,
+            kind,
+            name,
+            claimType,
+            objectId,
+            fromId,
+            toId,
+            relationType,
+            personId,
+            roleId,
+            orgUnitId,
+            scope,
+            applicability,
+            projectId,
+            ontologyId: oid,
+            organizationRefs,
+          }) => ({
+            id,
+            kind,
+            name,
+            claimType,
+            ...(objectId ? { objectId } : {}),
+            ...(fromId ? { fromId } : {}),
+            ...(toId ? { toId } : {}),
+            ...(relationType ? { relationType } : {}),
+            ...(personId ? { personId } : {}),
+            ...(roleId ? { roleId } : {}),
+            ...(orgUnitId ? { orgUnitId } : {}),
+            ...(scope ? { scope } : {}),
+            ...(applicability ? { applicability } : {}),
+            ...(projectId ? { projectId } : {}),
+            ontologyId: oid,
+            ...(organizationRefs?.length ? { organizationRefs } : {}),
+          })
+        );
+      const nodeMap = new Map(slimObjects.map(o => [o.id, o]));
+      const degree = new Map();
+      const edges = [];
+      for (const c of graphClaimAssessments) {
+        if (
+          c.claimType === 'relation' &&
+          c.fromId &&
+          c.toId &&
+          nodeMap.has(c.fromId) &&
+          nodeMap.has(c.toId)
+        ) {
+          degree.set(c.fromId, (degree.get(c.fromId) || 0) + 1);
+          degree.set(c.toId, (degree.get(c.toId) || 0) + 1);
+          edges.push({
+            id: c.id,
+            from: c.fromId,
+            to: c.toId,
+            type: c.relationType || 'relation',
+            label: c.name || c.relationType || '',
+            usable: !!c.usable,
+          });
+        } else if (c.claimType === 'assignment' && c.personId && c.roleId && c.orgUnitId) {
+          if (nodeMap.has(c.personId) && nodeMap.has(c.roleId)) {
+            degree.set(c.personId, (degree.get(c.personId) || 0) + 1);
+            degree.set(c.roleId, (degree.get(c.roleId) || 0) + 1);
+            edges.push({
+              id: `${c.id}-person`,
+              from: c.personId,
+              to: c.roleId,
+              type: 'assignment',
+              label: `承担 · ${nodeMap.get(c.orgUnitId)?.name || ''}`,
+              usable: !!c.usable,
+            });
+          }
+          if (nodeMap.has(c.roleId) && nodeMap.has(c.orgUnitId)) {
+            degree.set(c.roleId, (degree.get(c.roleId) || 0) + 1);
+            degree.set(c.orgUnitId, (degree.get(c.orgUnitId) || 0) + 1);
+            edges.push({
+              id: `${c.id}-unit`,
+              from: c.roleId,
+              to: c.orgUnitId,
+              type: 'assignment',
+              label: '任职范围',
+              usable: !!c.usable,
+            });
+          }
+        }
+      }
+      return {
+        ...fullResult,
+        sources: [],
+        graphSlim: true,
+        records: [
+          ...slimOntologies,
+          ...slimTypes,
+          ...slimProjects,
+          ...slimObjects,
+          ...slimClaimRecords,
+        ],
+        claims: graphClaimAssessments,
+        graph: {
+          nodes: slimObjects.map(({ id, kind, name }) => ({
+            id,
+            kind,
+            name,
+            degree: degree.get(id) || 0,
+          })),
+          edges,
+        },
+      };
+    }
+    if (section === 'knowledge' && (options.slim || options.limit != null)) {
+      const typeKeys = new Set(types.map(t => t.typeKey));
+      const limit = Math.min(200, Math.max(1, Math.trunc(Number(options.limit)) || 50));
+      const offset = Math.max(0, Math.trunc(Number(options.offset)) || 0);
+      const q = String(options.q || '')
+        .trim()
+        .toLocaleLowerCase();
+      const filterKind = options.kind && options.kind !== 'all' ? options.kind : '';
+      const filterClaimType =
+        options.claimType && options.claimType !== 'all' ? options.claimType : '';
+      const filterStatus =
+        options.claimStatus && options.claimStatus !== 'all' ? options.claimStatus : '';
+      const filterObjectId = options.objectId || '';
+      const filterTopicSection = options.topicSection || '';
+      const filterTopic = options.topic || '';
+
+      const counts = computeCounts(fullResult.records, fullResult.claims);
+      const slimOntologies = records
+        .filter(r => r.kind === 'ontology')
+        .map(({ id, kind, name, companyBookId }) => ({
+          id,
+          kind,
+          name,
+          companyBookId: companyBookId || null,
+        }));
+      const slimTypes = fullResult.records.filter(r => r.kind === 'type');
+      const slimProjects = fullResult.records
+        .filter(r => r.kind === 'project')
+        .map(({ id, kind, name, ontologyId: oid, status }) => ({
+          id,
+          kind,
+          name,
+          ontologyId: oid,
+          status,
+        }));
+      const allObjects = fullResult.records
+        .filter(r => typeKeys.has(r.kind) && !r.mergedInto)
+        .map(
+          ({
+            id,
+            kind,
+            name,
+            aliases,
+            summary,
+            ontologyId: oid,
+            projectId,
+            status,
+            mergedInto,
+            updatedAt,
+            fields,
+          }) => ({
+            id,
+            kind,
+            name,
+            ...(aliases?.length ? { aliases } : {}),
+            ...(summary ? { summary: String(summary).slice(0, 240) } : {}),
+            ontologyId: oid,
+            ...(projectId ? { projectId } : {}),
+            ...(status ? { status } : {}),
+            ...(mergedInto ? { mergedInto } : {}),
+            ...(updatedAt ? { updatedAt } : {}),
+            ...(fields?.category ? { fields: { category: fields.category } } : {}),
+          })
+        );
+      const filteredObjects = filterKind
+        ? allObjects.filter(o => o.kind === filterKind)
+        : allObjects;
+      const objectIdsByKind = filterKind ? new Set(filteredObjects.map(o => o.id)) : null;
+
+      const topicClaimIds =
+        filterTopicSection || filterTopic
+          ? new Set(
+              (fullResult.topicCatalog?.groups || [])
+                .filter(
+                  g =>
+                    (!filterTopicSection || g.section === filterTopicSection) &&
+                    (!filterTopic || g.topic === filterTopic)
+                )
+                .flatMap(g => g.claimIds || [])
+            )
+          : null;
+
+      const claimById = new Map(
+        fullResult.records.filter(r => r.kind === 'claim').map(r => [r.id, r])
+      );
+      const filteredClaims = fullResult.claims.filter(c => {
+        if (filterClaimType && c.claimType !== filterClaimType) return false;
+        if (filterStatus === 'usable' && !c.usable) return false;
+        if (filterStatus === 'inactive' && c.usable) return false;
+        if (filterStatus === 'pending' && !c.pendingReview) return false;
+        if (
+          filterObjectId &&
+          ![c.objectId, c.fromId, c.toId, c.personId, c.roleId, c.orgUnitId].includes(
+            filterObjectId
+          )
+        )
+          return false;
+        if (
+          objectIdsByKind &&
+          ![c.objectId, c.fromId, c.toId, c.personId, c.roleId, c.orgUnitId].some(id =>
+            objectIdsByKind.has(id)
+          )
+        )
+          return false;
+        if (topicClaimIds && !topicClaimIds.has(c.id)) return false;
+        if (q) {
+          const rec = claimById.get(c.id);
+          const hay =
+            `${c.name || ''} ${rec?.text || ''} ${c.scope?.region || ''}`.toLocaleLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      const pageClaims = filteredClaims.slice(offset, offset + limit);
+      const pageClaimRecords = pageClaims
+        .map(c => claimById.get(c.id))
+        .filter(Boolean)
+        .map(
+          ({
+            id,
+            kind,
+            name,
+            text,
+            claimType,
+            objectId,
+            fromId,
+            toId,
+            relationType,
+            personId,
+            roleId,
+            orgUnitId,
+            scope,
+            applicability,
+            ontologyId: oid,
+            projectId,
+            state,
+            termDefinition,
+            organizationRefs,
+            evidence,
+            updatedAt,
+            version,
+          }) => ({
+            id,
+            kind,
+            name,
+            text,
+            claimType,
+            ...(objectId ? { objectId } : {}),
+            ...(fromId ? { fromId } : {}),
+            ...(toId ? { toId } : {}),
+            ...(relationType ? { relationType } : {}),
+            ...(personId ? { personId } : {}),
+            ...(roleId ? { roleId } : {}),
+            ...(orgUnitId ? { orgUnitId } : {}),
+            ...(scope ? { scope } : {}),
+            ...(applicability ? { applicability } : {}),
+            ontologyId: oid,
+            ...(projectId ? { projectId } : {}),
+            ...(state ? { state } : {}),
+            ...(termDefinition != null ? { termDefinition } : {}),
+            ...(organizationRefs?.length ? { organizationRefs } : {}),
+            evidenceCount: Array.isArray(evidence) ? evidence.length : 0,
+            evidence: Array.isArray(evidence)
+              ? evidence.slice(0, 2).map(({ sourceId, snapshotId, blockId, quote }) => ({
+                  sourceId,
+                  snapshotId,
+                  ...(blockId ? { blockId } : {}),
+                  ...(quote ? { quote: String(quote).slice(0, 240) } : {}),
+                }))
+              : [],
+            ...(updatedAt ? { updatedAt } : {}),
+            ...(version != null ? { version } : {}),
+          })
+        );
+      return {
+        ...fullResult,
+        slim: true,
+        records: [
+          ...slimOntologies,
+          ...slimTypes,
+          ...slimProjects,
+          ...allObjects,
+          ...pageClaimRecords,
+        ],
+        claims: pageClaims,
+        counts,
+        pagination: {
+          total: filteredClaims.length,
+          offset,
+          limit,
+          nextOffset: offset + limit < filteredClaims.length ? offset + limit : null,
+          objectsTotal: filteredObjects.length,
+          claimsTotal: filteredClaims.length,
+        },
+      };
+    }
+    return fullResult;
   }
 
   bootstrap(ontologyId = 'ops', { agentWorkspace = false, includeHistoryProposals = false } = {}) {

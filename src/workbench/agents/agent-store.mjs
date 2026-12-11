@@ -404,6 +404,7 @@ function ensureAgentRunsStorageV2(db) {
   db.exec(`
     CREATE INDEX IF NOT EXISTS agent_runs_active ON agent_runs(ontology,status,archived_at,revoked_material,legacy);
     CREATE INDEX IF NOT EXISTS agent_runs_epoch ON agent_runs(ontology,epoch,archived_at,revoked_material);
+    CREATE INDEX IF NOT EXISTS agent_runs_batch_id ON agent_runs(json_extract(payload,'$.batchId')) WHERE json_extract(payload,'$.batchId') IS NOT NULL;
     CREATE TRIGGER IF NOT EXISTS agent_runs_sync_payload AFTER UPDATE OF payload ON agent_runs
     WHEN OLD.payload IS NOT NEW.payload
       AND (
@@ -1042,6 +1043,36 @@ export class AgentRepository {
       updatedAt: row.updated_at,
     };
   }
+  getRunsByIds(ids, { includeSnapshot = false } = {}) {
+    const result = new Map();
+    const uniqueIds = [...new Set((ids || []).filter(Boolean))];
+    if (!uniqueIds.length) return result;
+    const chunkSize = 400;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT id,status,payload,created_at,updated_at FROM agent_runs WHERE id IN (${placeholders})`
+        )
+        .all(...chunk);
+      for (const row of rows) {
+        const light = JSON.parse(row.payload);
+        const snapshot = includeSnapshot ? this.#getCachedSnapshot(row.id) : null;
+        if (includeSnapshot && TERMINAL_STATES.includes(row.status)) {
+          this.#evictCachedSnapshot(row.id);
+        }
+        result.set(row.id, {
+          ...(snapshot ? { ...snapshot, ...light } : light),
+          id: row.id,
+          status: row.status,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+        });
+      }
+    }
+    return result;
+  }
   updateRun(id, patch) {
     const current = this.getRun(id, { includeSnapshot: false });
     const status = patch.status || current.status;
@@ -1122,10 +1153,23 @@ export class AgentRepository {
     }
     return this.db
       .prepare(
-        `SELECT id FROM agent_runs ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC,id DESC LIMIT ?`
+        `SELECT id,status,payload,created_at,updated_at FROM agent_runs ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC,id DESC LIMIT ?`
       )
       .all(...args, Math.min(100, Math.max(1, Number(limit) || 30)))
-      .map(r => this.getRun(r.id, { includeSnapshot }));
+      .map(row => {
+        const light = JSON.parse(row.payload);
+        const snapshot = includeSnapshot ? this.#getCachedSnapshot(row.id) : null;
+        if (includeSnapshot && TERMINAL_STATES.includes(row.status)) {
+          this.#evictCachedSnapshot(row.id);
+        }
+        return {
+          ...(snapshot ? { ...snapshot, ...light } : light),
+          id: row.id,
+          status: row.status,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+        };
+      });
   }
   nextRun(exclude = []) {
     const excluded = exclude.length

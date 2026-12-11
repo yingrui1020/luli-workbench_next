@@ -10,6 +10,7 @@ const SHARED_MATERIALS_JS = [
   'core/image-viewer.mjs',
   'core/markdown-editor.mjs',
   'core/reading-markdown.mjs',
+  'core/workspace-cache.mjs',
   'materials/source-list.mjs',
   'materials/catalog-ui.mjs',
   'materials/material-search-results.mjs',
@@ -33,7 +34,6 @@ const SHARED_MATERIALS_CSS = ['styles/tokens.css', 'styles/controls.css', 'style
 const WORKBENCH_ONLY_JS = [
   'core/app.mjs',
   'core/search.mjs',
-  'core/workspace-cache.mjs',
   'core/workspace-state.mjs',
   'home/home-workspace.mjs',
   'home/home-charts.mjs',
@@ -67,7 +67,6 @@ const WORKBENCH_ONLY_JS = [
   'projects/project-brief.mjs',
   'agents/agents-ui.mjs',
   'agents/agent-view.mjs',
-  'agents/agent-detail.mjs',
   'agents/agent-task-dialog.mjs',
   'agents/agent-model-settings.mjs',
   'agents/agent-run-view.mjs',

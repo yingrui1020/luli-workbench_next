@@ -238,16 +238,16 @@ const agentModels = new AgentModelService(agent.repo, { cwd: here });
 // TEMP triggers are scoped to this connection. data_version also covers external commits.
 store.db.exec(`
   CREATE TEMP TABLE workspace_revision(scope TEXT PRIMARY KEY, value INTEGER NOT NULL);
-  INSERT INTO workspace_revision VALUES('knowledge', 0), ('review', 0), ('agents', 0);
+  INSERT INTO workspace_revision VALUES('knowledge', 0), ('proposals', 0), ('review', 0), ('agents', 0);
 `);
 const revisionTableScopes = {
-  publication: ['knowledge', 'review'],
-  source_links: ['knowledge', 'review'],
-  material_record_links: ['knowledge', 'review'],
+  publication: ['knowledge', 'proposals', 'review'],
+  source_links: ['knowledge', 'proposals', 'review'],
+  material_record_links: ['knowledge', 'proposals', 'review'],
   agent_versions: ['knowledge', 'review', 'agents'],
-  proposals: ['review'],
-  contributions: ['review'],
-  reviewed_publication: ['review'],
+  proposals: ['proposals', 'review'],
+  contributions: ['proposals', 'review'],
+  reviewed_publication: ['proposals', 'review'],
   agent_runs: ['review', 'agents'],
   goal_runs: ['agents'],
 };
@@ -265,11 +265,13 @@ const readRevisionScopes = store.db.prepare('SELECT scope, value FROM workspace_
 function workspaceRevision(section = null) {
   const counts = Object.fromEntries(readRevisionScopes.all().map(row => [row.scope, row.value]));
   const external = store.db.prepare('PRAGMA data_version').get().data_version;
-  const local = ['guide', 'knowledge', 'graph'].includes(section)
+  const local = ['guide', 'knowledge', 'graph', 'structure'].includes(section)
     ? `k${counts.knowledge}`
-    : section === 'review'
-      ? `k${counts.knowledge}-r${counts.review}`
-      : `k${counts.knowledge}-r${counts.review}-a${counts.agents}`;
+    : section === 'proposals'
+      ? `k${counts.knowledge}-p${counts.proposals}`
+      : section === 'review'
+        ? `k${counts.knowledge}-r${counts.review}`
+        : `k${counts.knowledge}-r${counts.review}-a${counts.agents}`;
   return [
     local,
     external,
@@ -528,7 +530,38 @@ function diffRecordEvidence(beforeList, afterList, resolveRef) {
   return [...removed, ...added, ...kept];
 }
 
-function actionableIssues(ontologyId) {
+const actionableIssuesCache = new Map();
+const HOME_ISSUES_SWR_MS = 15_000;
+
+function actionableIssues(ontologyId, { allowStaleOnAgentTick = false } = {}) {
+  const cacheKey = ontologyId || '*';
+  const reviewRev = workspaceRevision('review');
+  const proposalsRev = workspaceRevision('proposals');
+  const cached = actionableIssuesCache.get(cacheKey);
+  if (cached && cached.reviewRev === reviewRev && cached.materials === materialMirror.state) {
+    return cached.value;
+  }
+  if (
+    allowStaleOnAgentTick &&
+    cached &&
+    cached.proposalsRev === proposalsRev &&
+    cached.materials === materialMirror.state &&
+    Date.now() - cached.at < HOME_ISSUES_SWR_MS
+  ) {
+    if (!cached.refreshing) {
+      cached.refreshing = true;
+      setImmediate(() => {
+        try {
+          actionableIssues(ontologyId, { allowStaleOnAgentTick: false });
+        } catch {
+          // Ignore background refresh error.
+        } finally {
+          cached.refreshing = false;
+        }
+      });
+    }
+    return cached.value;
+  }
   const ontologies = ontologyId
     ? [ontologyId]
     : store.snapshot.records.filter(record => record.kind === 'ontology').map(record => record.id);
@@ -727,7 +760,45 @@ function actionableIssues(ontologyId) {
       });
     }
   }
-  return { decisions, systems, publishables };
+  const issueRunIds = [
+    ...decisions.flatMap(d => d.runIds || []),
+    ...publishables.map(p => p.runId).filter(Boolean),
+    ...systems.map(s => s.runId).filter(Boolean),
+  ];
+  if (issueRunIds.length) {
+    const issueRunMap = agent.repo.getRunsByIds(issueRunIds, { includeSnapshot: false });
+    for (const d of decisions) {
+      if (!d.batchId && d.runIds?.length) {
+        const matched = d.runIds.map(id => issueRunMap.get(id)).find(r => r?.batchId);
+        if (matched?.batchId) d.batchId = matched.batchId;
+      }
+    }
+    for (const p of publishables) {
+      if (!p.batchId && p.runId) {
+        const matched = issueRunMap.get(p.runId);
+        if (matched?.batchId) p.batchId = matched.batchId;
+      }
+    }
+    for (const s of systems) {
+      if (!s.batchId && s.runId) {
+        const matched = issueRunMap.get(s.runId);
+        if (matched?.batchId) s.batchId = matched.batchId;
+      }
+    }
+  }
+  const result = { decisions, systems, publishables };
+  if (actionableIssuesCache.size >= 8 && !actionableIssuesCache.has(cacheKey)) {
+    actionableIssuesCache.delete(actionableIssuesCache.keys().next().value);
+  }
+  actionableIssuesCache.set(cacheKey, {
+    reviewRev,
+    proposalsRev,
+    materials: materialMirror.state,
+    at: Date.now(),
+    refreshing: false,
+    value: result,
+  });
+  return result;
 }
 
 function batchHistory(batch) {
@@ -814,17 +885,33 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
         batch.sourceIds?.includes(source)
     );
   const directory = new Map(agent.repo.listAgents().map(agent => [agent.id, agent]));
+  const batchRunIdsByBatch = new Map();
+  const allBatchRunIds = new Set();
+  for (const batch of entries) {
+    const ids = orchestrator.runIds(batch);
+    batchRunIdsByBatch.set(batch.id, ids);
+    for (const id of ids) allBatchRunIds.add(id);
+    for (const lane of batch.lanes || []) {
+      const laneRuns = lane.runIds?.length
+        ? lane.runIds
+        : lane.currentRunId
+          ? [lane.currentRunId]
+          : [];
+      for (const rid of laneRuns) allBatchRunIds.add(rid);
+    }
+  }
+  const allRunsMap = agent.repo.getRunsByIds([...allBatchRunIds], { includeSnapshot: false });
+  const allTokenSummaries = agent.repo.tokens.summariesByRunIds([...allRunsMap.values()]);
   const batches = entries
     .map(batch => {
       const agents = new Map();
       const sourceIds = new Set();
       let totalTokens = null;
-      const ids = orchestrator.runIds(batch);
+      const ids = batchRunIdsByBatch.get(batch.id) || [];
       const idSet = new Set(ids);
-      const runMap = new Map();
       for (const id of ids) {
-        const run = agent.repo.getRun(id, { includeSnapshot: false });
-        runMap.set(id, run);
+        const run = allRunsMap.get(id);
+        if (!run) continue;
         for (const sid of run.sourceIds || []) sourceIds.add(sid);
         const kind =
           run.batchStage === 'light'
@@ -854,7 +941,7 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
             durationMs: nextDurationMs,
           });
         };
-        const tokenSummary = agent.repo.tokens.summary(run);
+        const tokenSummary = allTokenSummaries.get(id) || { turns: [], totals: null };
         const turns = tokenSummary.turns || [];
         let execTokens = null;
         let reviewTokens = null;
@@ -939,7 +1026,7 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
             laneRuns.every(
               rid =>
                 !['queued', 'reading', 'running', 'waiting'].includes(
-                  (runMap.get(rid) || agent.repo.getRun(rid, { includeSnapshot: false })).status
+                  allRunsMap.get(rid)?.status || ''
                 )
             )
           );
@@ -952,7 +1039,7 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
     );
   const managed = new Set(
     store.db
-      .prepare("SELECT id FROM agent_runs WHERE payload->>'$.batchId' IS NOT NULL")
+      .prepare("SELECT id FROM agent_runs WHERE json_extract(payload,'$.batchId') IS NOT NULL")
       .all()
       .map(row => row.id)
   );
@@ -1229,6 +1316,13 @@ const server = http.createServer(async (req, res) => {
             'content-disposition',
           ])
             if (response.headers.has(key)) headers[key] = response.headers.get(key);
+          if (
+            endpoint.endsWith('/avatar') &&
+            response.status === 404 &&
+            (!headers['cache-control'] || headers['cache-control'].includes('no-store'))
+          ) {
+            headers['cache-control'] = 'public, max-age=3600';
+          }
           res.writeHead(response.status, headers);
           if (response.body) {
             const stream = Readable.fromWeb(response.body);
@@ -1256,10 +1350,11 @@ const server = http.createServer(async (req, res) => {
             .map(record => record.id);
           value.versions = value.versions.map(version => {
             const sourceId = version.sourceId || value.source.id;
-            const count = ontologyIds.reduce((sum, id) => {
-              const impact = store.materialRelations.impact(id, sourceId, version.snapshotId);
-              return sum + impact.claims.length + impact.sections.length;
-            }, projects.recordReferences(sourceId, version.snapshotId).citations.length);
+            const count = ontologyIds.reduce(
+              (sum, id) =>
+                sum + store.materialRelations.referenceCount(id, sourceId, version.snapshotId),
+              projects.recordReferences(sourceId, version.snapshotId).citations.length
+            );
             return { ...version, referenceCount: count };
           });
         }
@@ -1325,7 +1420,7 @@ const server = http.createServer(async (req, res) => {
         agent,
         projects,
         currentReview,
-        actionableIssues,
+        actionableIssues: oid => actionableIssues(oid, { allowStaleOnAgentTick: true }),
       });
       return json(res, 200, { ...overview, session: nonce });
     }
@@ -1659,18 +1754,47 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/api/workspace') {
       const section = url.searchParams.get('section');
-      if (!['guide', 'knowledge', 'graph', 'review'].includes(section))
+      if (!['guide', 'knowledge', 'graph', 'review', 'structure'].includes(section))
         throw new AppError('页面类别无效');
       const selectedId = url.searchParams.get('id') || '';
+      const slim = url.searchParams.get('slim') === '1' || url.searchParams.get('slim') === 'true';
+      const hasLimit = url.searchParams.has('limit');
+      const queryOptions =
+        section === 'knowledge' && (slim || hasLimit)
+          ? {
+              slim: true,
+              limit: url.searchParams.get('limit'),
+              offset: url.searchParams.get('offset'),
+              kind: url.searchParams.get('kind') || 'all',
+              claimType: url.searchParams.get('claimType') || 'all',
+              claimStatus: url.searchParams.get('claimStatus') || 'all',
+              q: url.searchParams.get('q') || '',
+              objectId: url.searchParams.get('objectId') || '',
+              topicSection: url.searchParams.get('topicSection') || '',
+              topic: url.searchParams.get('topic') || '',
+              mode: url.searchParams.get('mode') || 'both',
+            }
+          : section === 'graph' && slim
+            ? { slim: true }
+            : {};
+      const queryKey = Object.keys(queryOptions).length
+        ? sha(canonical(queryOptions)).slice(0, 16)
+        : '';
       const revision = workspaceRevision(section);
       const hasActiveRuns = activeWorkspaceRuns(ontology);
-      const etag = `W/"${sha(canonical([ontology, section, selectedId, revision, hasActiveRuns, nonce.slice(0, 12)])).slice(0, 32)}"`;
+      const etag = `W/"${sha(canonical([ontology, section, selectedId, queryKey, revision, hasActiveRuns, nonce.slice(0, 12)])).slice(0, 32)}"`;
       return await sendWorkspaceMemo(req, res, {
-        key: `${ontology}:${section}:${selectedId}`,
+        key: `${ontology}:${section}:${selectedId}:${queryKey}`,
         etag,
         compute: async () => {
           const review = section === 'review' ? currentReview(ontology) : null;
-          const value = store.workspacePage(ontology, section, review?.value, selectedId);
+          const value = store.workspacePage(
+            ontology,
+            section,
+            review?.value,
+            selectedId,
+            queryOptions
+          );
           let teamScopes = [],
             organizationError = null;
           const needsTeams =
@@ -2070,14 +2194,26 @@ const server = http.createServer(async (req, res) => {
           .map(runListItem),
       });
     if (req.method === 'GET' && url.pathname === '/api/agent/workspace') {
-      const records = store.snapshot.records
-        .filter(r => r.kind === 'ontology' || inOntology(r, ontology))
-        .map(({ id, kind, name, overview }) =>
-          kind === 'ontology'
-            ? { id, kind, name, ...(id === ontology ? { overview } : {}) }
-            : { id, kind }
-        );
-      const reviewState = currentReview(ontology);
+      const deferPending =
+        url.searchParams.get('deferPending') === '1' ||
+        url.searchParams.get('deferPending') === 'true';
+      const records = deferPending
+        ? store.snapshot.records
+            .filter(r => r.kind === 'ontology')
+            .map(({ id, kind, name, overview }) => ({
+              id,
+              kind,
+              name,
+              ...(id === ontology ? { overview } : {}),
+            }))
+        : store.snapshot.records
+            .filter(r => r.kind === 'ontology' || inOntology(r, ontology))
+            .map(({ id, kind, name, overview }) =>
+              kind === 'ontology'
+                ? { id, kind, name, ...(id === ontology ? { overview } : {}) }
+                : { id, kind }
+            );
+      const reviewState = deferPending ? null : currentReview(ontology);
       const rawPolicy = store.publicationPolicy(ontology) || { enabled: 0, overviewEnabled: false };
       return json(res, 200, {
         records,
@@ -2089,7 +2225,8 @@ const server = http.createServer(async (req, res) => {
           error: rawPolicy.error || null,
         },
         publicationPolicies: publicationPoliciesList(),
-        pendingCount: reviewState.count,
+        pendingCount: reviewState ? reviewState.count : null,
+        pendingDeferred: deferPending,
         agentWorkspace: true,
         agents: agent.repo.listAgents(),
         hasActiveRuns: activeWorkspaceRuns(ontology),

@@ -105,7 +105,6 @@ createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line)
       assert.equal(effective.definition.modelConfiguration.execute.source, 'default');
       for (const module of [
         'agents/agent-model-settings',
-        'agents/agent-detail',
         'agents/agent-task-dialog',
         'materials/extraction-dialog',
       ])

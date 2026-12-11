@@ -36,7 +36,59 @@ export class MaterialRelations {
     this.db = store.db;
     this.db
       .exec(`CREATE TABLE IF NOT EXISTS material_record_links(ontology TEXT NOT NULL,source_id TEXT NOT NULL,snapshot_id TEXT NOT NULL,active INTEGER NOT NULL,epoch INTEGER NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(ontology,source_id,snapshot_id));
+      CREATE INDEX IF NOT EXISTS material_record_links_source_snap ON material_record_links(source_id,snapshot_id);
       CREATE TABLE IF NOT EXISTS material_record_events(id INTEGER PRIMARY KEY,ontology TEXT NOT NULL,source_id TEXT NOT NULL,snapshot_id TEXT NOT NULL,action TEXT NOT NULL,created_at TEXT NOT NULL);`);
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='agent_events'").get()) {
+      try {
+        this.db.exec(
+          'CREATE INDEX IF NOT EXISTS agent_events_ontology_type ON agent_events(ontology,type)'
+        );
+      } catch {
+        // Ignore if schema differs in a minimal test fixture.
+      }
+    }
+    this._indexRecords = null;
+    this._claimsByOntologySnap = null;
+    this._evidenceKeys = null;
+    this._ontologies = null;
+    this._legacyFirstSnap = new Map();
+  }
+  _ensureRecordIndex() {
+    const records = this.store.snapshot?.records;
+    if (this._indexRecords === records && this._claimsByOntologySnap) return;
+    this._indexRecords = records;
+    const claimsByOntologySnap = new Map();
+    const evidenceKeys = new Set();
+    const ontologies = [];
+    for (const r of records || []) {
+      if (r.kind === 'ontology') {
+        ontologies.push(r);
+        continue;
+      }
+      if (!r.ontologyId || !r.evidence?.length) continue;
+      const seenSnaps = new Set();
+      for (const e of r.evidence) {
+        if (!e?.snapshotId) continue;
+        const src = e.sourceId || e.id;
+        if (src) {
+          const resolved = this.store.data?.resolveId ? this.store.data.resolveId(src) : src;
+          evidenceKeys.add(`${r.ontologyId}\0${resolved}\0${e.snapshotId}`);
+        }
+        if (r.kind === 'claim' && !seenSnaps.has(e.snapshotId)) {
+          seenSnaps.add(e.snapshotId);
+          const snapKey = `${r.ontologyId}\0${e.snapshotId}`;
+          let list = claimsByOntologySnap.get(snapKey);
+          if (!list) {
+            list = [];
+            claimsByOntologySnap.set(snapKey, list);
+          }
+          list.push(r);
+        }
+      }
+    }
+    this._claimsByOntologySnap = claimsByOntologySnap;
+    this._evidenceKeys = evidenceKeys;
+    this._ontologies = ontologies;
   }
   edge(ontology, sourceId, snapshotId) {
     if (!ontology || !sourceId || !snapshotId) return null;
@@ -56,25 +108,26 @@ export class MaterialRelations {
   linked(ontology, sourceId, snapshotId) {
     const edge = this.edge(ontology, sourceId, snapshotId);
     if (edge) return !!edge.active;
-    if (
-      this.store.snapshot.records.some(
-        r =>
-          r.ontologyId === ontology && r.evidence?.some(e => this.matches(e, sourceId, snapshotId))
-      )
-    )
-      return true;
+    this._ensureRecordIndex();
+    const resolved = this.store.data?.resolveId ? this.store.data.resolveId(sourceId) : sourceId;
+    if (this._evidenceKeys.has(`${ontology}\0${resolved}\0${snapshotId}`)) return true;
     const source = this.store.getSource(sourceId, ontology);
     if (!source || source.archiveOnly || !this.store.hasSource(ontology, sourceId)) return false;
     // A legacy follow registered a source before per-version links existed.
     // Keep the first observed version pinned; a subsequent sync does not create a link.
-    const first = this.db
-      .prepare(
-        "SELECT json_extract(payload,'$.snapshotId') AS snapshotId FROM agent_events WHERE ontology=? AND type='source' AND json_extract(payload,'$.sourceId')=? ORDER BY created_at,rowid LIMIT 1"
-      )
-      .get(ontology, source.id);
-    return (
-      (first?.snapshotId || this.store.data.versions(source.id).at(-1)?.snapshotId) === snapshotId
-    );
+    const cacheKey = `${ontology}\0${source.id}`;
+    let firstSnap = this._legacyFirstSnap.get(cacheKey);
+    if (firstSnap === undefined) {
+      const first = this.db
+        .prepare(
+          "SELECT json_extract(payload,'$.snapshotId') AS snapshotId FROM agent_events WHERE ontology=? AND type='source' AND json_extract(payload,'$.sourceId')=? ORDER BY created_at,rowid LIMIT 1"
+        )
+        .get(ontology, source.id);
+      firstSnap = first?.snapshotId || null;
+      if (this._legacyFirstSnap.size > 4000) this._legacyFirstSnap.clear();
+      this._legacyFirstSnap.set(cacheKey, firstSnap);
+    }
+    return (firstSnap || this.store.data.versions(source.id).at(-1)?.snapshotId) === snapshotId;
   }
   citations(sourceId, snapshotId) {
     const refs = [];
@@ -94,8 +147,9 @@ export class MaterialRelations {
     return refs;
   }
   lists(sourceId, snapshotId) {
-    return this.store.snapshot.records
-      .filter(r => r.kind === 'ontology' && this.linked(r.id, sourceId, snapshotId))
+    this._ensureRecordIndex();
+    return this._ontologies
+      .filter(r => this.linked(r.id, sourceId, snapshotId))
       .map(({ id, name }) => ({ id, name }));
   }
   set(ontology, sourceId, snapshotId, on) {
@@ -185,13 +239,12 @@ export class MaterialRelations {
     if (readingReferences(paragraph).records.some(id => affectedIds.has(id))) return true;
     return overviewEvidence(paragraph, basis).some(ref => this.matches(ref, sourceId, snapshotId));
   }
-  impact(ontology, sourceId, snapshotId) {
+  impact(ontology, sourceId, snapshotId, { includeRuns = true } = {}) {
+    this._ensureRecordIndex();
     const store = this.store,
-      affected = store.snapshot.records.filter(
-        r =>
-          r.ontologyId === ontology &&
-          r.kind === 'claim' &&
-          r.evidence?.some(e => this.matches(e, sourceId, snapshotId))
+      candidates = this._claimsByOntologySnap.get(`${ontology}\0${snapshotId}`) || [],
+      affected = candidates.filter(r =>
+        r.evidence?.some(e => this.matches(e, sourceId, snapshotId))
       );
     const claims = affected.map(r => {
       const remaining = r.evidence.filter(e => !this.matches(e, sourceId, snapshotId));
@@ -218,17 +271,25 @@ export class MaterialRelations {
         remaining,
       };
     });
-    const record = store.snapshot.records.find(r => r.id === ontology),
+    const record = this._ontologies.find(r => r.id === ontology),
       affectedIds = new Set(claims.filter(c => c.outcome !== 'keep').map(c => c.id));
     const paragraphs = (record?.overview || '').split(/\n\s*\n/);
     let heading = '';
     const sections = paragraphs.flatMap((paragraph, index) => {
       for (const match of paragraph.matchAll(/^#{1,6}\s+([^\n]+)/gm)) heading = match[1].trim();
-      return this.cites(paragraph, sourceId, snapshotId, affectedIds, record.overviewMeta?.basis)
+      return this.cites(paragraph, sourceId, snapshotId, affectedIds, record?.overviewMeta?.basis)
         ? [{ index, text: paragraph, title: heading }]
         : [];
     });
-    return { claims, sections, runs: this.runs(ontology, sourceId, snapshotId) };
+    return {
+      claims,
+      sections,
+      runs: includeRuns ? this.runs(ontology, sourceId, snapshotId) : [],
+    };
+  }
+  referenceCount(ontology, sourceId, snapshotId) {
+    const impact = this.impact(ontology, sourceId, snapshotId, { includeRuns: false });
+    return impact.claims.length + impact.sections.length;
   }
   checkOverviewRepair(current, body) {
     const changes = current.overviewMeta?.materialChanges;

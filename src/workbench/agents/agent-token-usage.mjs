@@ -120,6 +120,36 @@ export class TokenLedger {
     const rows = this.db
       .prepare('SELECT * FROM agent_usage_turns WHERE run_id=? ORDER BY rowid')
       .all(run.id);
+    return this.summaryFromRows(run, rows, { includeReports });
+  }
+  summariesByRunIds(runs) {
+    const result = new Map();
+    const list = (runs || []).filter(Boolean);
+    if (!list.length) return result;
+    const rowsByRunId = new Map();
+    const uniqueIds = [...new Set(list.map(r => r.id).filter(Boolean))];
+    const chunkSize = 400;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(`SELECT * FROM agent_usage_turns WHERE run_id IN (${placeholders}) ORDER BY rowid`)
+        .all(...chunk);
+      for (const row of rows) {
+        let bucket = rowsByRunId.get(row.run_id);
+        if (!bucket) {
+          bucket = [];
+          rowsByRunId.set(row.run_id, bucket);
+        }
+        bucket.push(row);
+      }
+    }
+    for (const run of list) {
+      result.set(run.id, this.summaryFromRows(run, rowsByRunId.get(run.id) || []));
+    }
+    return result;
+  }
+  summaryFromRows(run, rows, { includeReports = false } = {}) {
     const reviews = completedReviews(run);
     if (run.status === 'running' && run.qualityReview?.verdict === 'running')
       reviews.push(run.qualityReview);

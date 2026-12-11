@@ -5,8 +5,8 @@ import { AvatarImages } from './avatar-images.mjs';
 import { chatIdPattern } from '../shared/source-list.mjs';
 
 export class ChatAvatars extends AvatarImages {
-  constructor(codeRoot, { store, registry, reader } = {}) {
-    super();
+  constructor(codeRoot, { store, registry, reader, cacheDir = null } = {}) {
+    super({ cacheDir });
     this.codeRoot = codeRoot;
     this.store = store;
     this.registry = registry;
@@ -27,7 +27,8 @@ export class ChatAvatars extends AvatarImages {
     return this.getAvatar(
       JSON.stringify({ ...input, size }),
       () => this.readAvatar(input, size),
-      size
+      size,
+      { baseKey: JSON.stringify(input) }
     );
   }
   async readAvatar(source, size) {

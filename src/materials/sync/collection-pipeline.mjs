@@ -94,6 +94,8 @@ export class CollectionPipeline {
     this.controllers = new Map();
     this.work = new Map();
     this.activeSources = new Map();
+    this._taskDigestCache = new Map();
+    this._latestIssuesCache = null;
     this.db
       .exec(`CREATE TABLE IF NOT EXISTS scoped_collection_tasks(id TEXT PRIMARY KEY,request_key TEXT NOT NULL UNIQUE,input_hash TEXT NOT NULL,payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS source_import_requests(request_key TEXT PRIMARY KEY,input_hash TEXT NOT NULL,payload TEXT NOT NULL);
@@ -156,40 +158,266 @@ export class CollectionPipeline {
     this.db
       .prepare('UPDATE scoped_collection_tasks SET payload=? WHERE id=?')
       .run(JSON.stringify(task), task.id);
+    this._taskDigestCache.delete(task.id);
+    this._latestIssuesCache = null;
     return task;
   }
   diagnostic(code) {
     return lookupChatDiagnostic(this.store, this.registry, code);
   }
+  _openPendingBySource(sourceId, openBySource) {
+    if (!openBySource.has(sourceId)) {
+      openBySource.set(
+        sourceId,
+        this.store.sync
+          .pendingItems(sourceId)
+          .filter(
+            entry =>
+              !entry.detail.messageDiagnosticIds &&
+              (!entry.detail.code || canReadIssue(this.registry, entry))
+          )
+      );
+    }
+    return openBySource.get(sourceId);
+  }
+  _remainingForItem(item, taskId, entries) {
+    const open = entries.filter(entry => entry.status === 'open');
+    const findings = item.findingIds && new Set(item.findingIds);
+    const repair = item.repairFindingIds && new Set(item.repairFindingIds);
+    const ids = findings || repair;
+    return open.filter(entry =>
+      ids
+        ? ids.has(entry.id)
+        : (item.source?.kind ?? item.sourceKind) !== 'chat' ||
+          (item.range
+            ? overlaps(item.range, entry.detail.range || entry.detail)
+            : entry.detectedRunId === taskId)
+    );
+  }
+  _digestTask(task) {
+    const items = Array.isArray(task.items) ? task.items : [];
+    const seenSources = new Set();
+    const targetTitles = [];
+    const targetKinds = new Set();
+    const latestSourceIssues = new Map();
+    const inactivePhase = ['queued', 'running', 'waiting', 'cancelled'].includes(task.phase);
+    const itemDigests = items.map(item => {
+      const sourceId = item.sourceId;
+      const sourceTitle = String(item.source?.title || item.source?.name || '').trim();
+      const sourceKind = item.source?.kind || '';
+      if (sourceId && !seenSources.has(sourceId)) {
+        seenSources.add(sourceId);
+        if (sourceTitle && targetTitles.length < 3) targetTitles.push(sourceTitle);
+      }
+      if (sourceKind) targetKinds.add(sourceKind);
+      if (
+        !inactivePhase &&
+        !item.removedBy &&
+        !['queued', 'running', 'waiting', 'cancelled'].includes(item.state)
+      ) {
+        const issue =
+          item.outcome === 'unverifiable' || item.unverifiedSegments
+            ? '最近核对未能核实'
+            : ['failed', 'partial', 'blocked', 'interrupted'].includes(item.state)
+              ? '最近更新异常'
+              : null;
+        latestSourceIssues.set(sourceId, latestSourceIssues.get(sourceId) || issue);
+      }
+      const chatPartialMeta =
+        sourceKind === 'chat' && item.state === 'partial'
+          ? {
+              targetMessage: item.targetMessage ? { id: item.targetMessage.id } : null,
+              coverage: item.coverage?.warnings ? { warnings: item.coverage.warnings } : null,
+              pendingItems: (item.pendingItems || []).map(({ id, detectedRunId }) => ({
+                id,
+                detectedRunId,
+              })),
+              readback: item.readback
+                ? {
+                    status: item.readback.status,
+                    issues: (item.readback.issues || []).map(({ diagnostic, reason }) => ({
+                      diagnostic,
+                      reason,
+                    })),
+                  }
+                : null,
+            }
+          : null;
+      return {
+        sourceId,
+        sourceKind,
+        state: item.state,
+        outcome: item.outcome || null,
+        unverifiedSegments: !!item.unverifiedSegments,
+        automaticallyRepaired: !!item.automaticallyRepaired,
+        readbackStatus: item.readback?.status || 'skipped',
+        reason: item.reason || null,
+        findingIds: item.findingIds || null,
+        repairFindingIds: item.repairFindingIds || null,
+        range: item.range || null,
+        ...(chatPartialMeta ? { chatPartialMeta } : {}),
+      };
+    });
+    const targetCount = seenSources.size;
+    const targetSummary =
+      targetCount === 0
+        ? ''
+        : targetTitles.length === 0
+          ? `${targetCount} 个来源`
+          : targetCount <= 2
+            ? targetTitles.join('、')
+            : `${targetTitles.slice(0, 2).join('、')} 等 ${targetCount} 项`;
+    const {
+      items: _omitItems,
+      messageDiagnostics: _omitDiag,
+      remoteJobs: _omitRemote,
+      ...base
+    } = task;
+    return {
+      updatedAt: task.updatedAt || task.createdAt || '',
+      base,
+      itemDigests,
+      targetCount,
+      targetTitles,
+      targetSummary,
+      targetKinds: [...targetKinds],
+      step1ItemCount: Array.isArray(task.step1Items) ? task.step1Items.length : null,
+      latestSourceIssues,
+    };
+  }
+  _loadDigests() {
+    const rows = this.db
+      .prepare(
+        "SELECT id, json_extract(payload,'$.updatedAt') AS updatedAt, json_extract(payload,'$.createdAt') AS createdAt FROM scoped_collection_tasks ORDER BY rowid DESC"
+      )
+      .all();
+    const activeIds = new Set();
+    const digests = [];
+    for (const row of rows) {
+      activeIds.add(row.id);
+      const stamp = row.updatedAt || row.createdAt || '';
+      let cached = this._taskDigestCache.get(row.id);
+      if (!cached || cached.updatedAt !== stamp) {
+        const fullRow = this.db
+          .prepare('SELECT payload FROM scoped_collection_tasks WHERE id=?')
+          .get(row.id);
+        if (!fullRow) continue;
+        cached = this._digestTask(taskRow(fullRow));
+        this._taskDigestCache.set(row.id, cached);
+      }
+      digests.push(cached);
+    }
+    for (const id of this._taskDigestCache.keys()) {
+      if (!activeIds.has(id)) this._taskDigestCache.delete(id);
+    }
+    return digests;
+  }
+  summaryView(taskOrDigest, openBySource = new Map()) {
+    const digest = taskOrDigest?.itemDigests ? taskOrDigest : this._digestTask(taskOrDigest);
+    const task = digest.base;
+    const bySource = new Map();
+    let failedCount = 0;
+    let remainingPendingCount = 0;
+    let anyAutoRepaired = false;
+    let allRepairedOrDone = digest.itemDigests.length > 0;
+    let itemAttention = false;
+    for (const item of digest.itemDigests) {
+      const entries = this._openPendingBySource(item.sourceId, openBySource);
+      const remaining = this._remainingForItem(item, task.id, entries);
+      let automaticallyRepaired = item.automaticallyRepaired;
+      if (item.chatPartialMeta) {
+        const chatDetails = chatItemDetails(
+          {
+            state: item.state,
+            range: item.range,
+            ...item.chatPartialMeta,
+          },
+          task,
+          entries
+        );
+        if (chatDetails.automaticallyRepaired) automaticallyRepaired = true;
+      }
+      remainingPendingCount += remaining.length;
+      if (automaticallyRepaired) anyAutoRepaired = true;
+      if ((!done.has(item.state) && !automaticallyRepaired) || remaining.length)
+        allRepairedOrDone = false;
+      if (['failed', 'partial', 'blocked', 'interrupted'].includes(item.state)) failedCount++;
+      if (
+        item.reason ||
+        item.outcome === 'missing_found' ||
+        item.outcome === 'unverifiable' ||
+        remaining.length
+      )
+        itemAttention = true;
+      const group = bySource.get(item.sourceId) || [];
+      group.push({ ...item, automaticallyRepaired, remainingCount: remaining.length });
+      bySource.set(item.sourceId, group);
+    }
+    const summary = {
+      sources: bySource.size,
+      completed: 0,
+      missing: 0,
+      unverified: 0,
+      attention: 0,
+      totalItems: digest.itemDigests.length,
+      failedCount,
+      remainingPendingCount,
+    };
+    const issueStates = new Set(['partial', 'failed', 'blocked', 'interrupted']);
+    for (const group of bySource.values()) {
+      if (group.some(item => item.outcome === 'missing_found')) summary.missing++;
+      if (group.some(item => item.outcome === 'unverifiable' || item.unverifiedSegments))
+        summary.unverified++;
+      if (
+        group.some(
+          item =>
+            !item.automaticallyRepaired &&
+            (issueStates.has(item.state) || item.readbackStatus === 'failed')
+        )
+      )
+        summary.attention++;
+      if (group.every(item => item.automaticallyRepaired || done.has(item.state)))
+        summary.completed++;
+    }
+    const currentPhase =
+      task.phase === 'partial' && anyAutoRepaired && allRepairedOrDone
+        ? 'completed'
+        : task.currentPhase;
+    const effectivePhase = currentPhase || task.phase;
+    const hasAttention =
+      ['partial', 'failed', 'blocked', 'interrupted'].includes(effectivePhase) || itemAttention;
+    const step1Summary =
+      task.step1?.summary ||
+      (task.runType === 'full_check'
+        ? `漏存 ${summary.missing} 个 · 未能核实 ${summary.unverified} 个`
+        : `已完成 ${summary.completed} 个 · 异常 ${summary.attention} 个`);
+    return {
+      ...task,
+      ...(currentPhase ? { currentPhase } : {}),
+      summary,
+      step1: {
+        ...(task.step1 || {}),
+        status: task.step1?.status || effectivePhase,
+        scope: task.step1?.scope || `${summary.sources} 个来源`,
+        summary: step1Summary,
+      },
+      targetCount: digest.targetCount,
+      targetTitles: digest.targetTitles,
+      targetSummary: digest.targetSummary,
+      targetKinds: digest.targetKinds,
+      itemCount: digest.itemDigests.length,
+      step1ItemCount: digest.step1ItemCount ?? summary.completed,
+      hasAttention,
+    };
+  }
   view(task) {
     const openBySource = new Map();
+    const digest = this._digestTask(task);
     const view = {
       ...task,
       items: task.items.map(item => {
-        if (!openBySource.has(item.sourceId))
-          openBySource.set(
-            item.sourceId,
-            this.store.sync
-              .pendingItems(item.sourceId)
-              .filter(
-                entry =>
-                  !entry.detail.messageDiagnosticIds &&
-                  (!entry.detail.code || canReadIssue(this.registry, entry))
-              )
-          );
-        const entries = openBySource.get(item.sourceId);
-        const open = entries.filter(entry => entry.status === 'open');
-        const findings = item.findingIds && new Set(item.findingIds);
-        const repair = item.repairFindingIds && new Set(item.repairFindingIds);
-        const ids = findings || repair;
-        const remaining = open.filter(entry =>
-          ids
-            ? ids.has(entry.id)
-            : item.source.kind !== 'chat' ||
-              (item.range
-                ? overlaps(item.range, entry.detail.range || entry.detail)
-                : entry.detectedRunId === task.id)
-        );
+        const entries = this._openPendingBySource(item.sourceId, openBySource);
+        const remaining = this._remainingForItem(item, task.id, entries);
         return {
           ...item,
           ...(item.source.kind === 'chat' && chatItemDetails(item, task, entries)),
@@ -207,6 +435,12 @@ export class CollectionPipeline {
       )
     )
       view.currentPhase = 'completed';
+    const light = this.summaryView(digest, openBySource);
+    view.summary = light.summary;
+    view.targetCount = light.targetCount;
+    view.targetTitles = light.targetTitles;
+    view.targetSummary = light.targetSummary;
+    view.targetKinds = light.targetKinds;
     return view;
   }
   detail(id, { runType } = {}) {
@@ -217,55 +451,42 @@ export class CollectionPipeline {
     return this.view(task);
   }
   latestIssues() {
+    const countRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS count, MAX(rowid) AS maxRow, MAX(json_extract(payload,'$.updatedAt')) AS maxUpdated FROM scoped_collection_tasks"
+      )
+      .get();
+    const stamp = `${countRow.count}:${countRow.maxRow ?? 0}:${countRow.maxUpdated || ''}`;
+    if (this._latestIssuesCache?.stamp === stamp) return this._latestIssuesCache.value;
     const latest = new Map();
-    for (const task of this.all()) {
-      if (['queued', 'running', 'waiting', 'cancelled'].includes(task.phase)) continue;
-      const sources = new Map();
-      for (const item of task.items) {
-        if (item.removedBy || ['queued', 'running', 'waiting', 'cancelled'].includes(item.state))
-          continue;
-        const issue =
-          item.outcome === 'unverifiable' || item.unverifiedSegments
-            ? '最近核对未能核实'
-            : ['failed', 'partial', 'blocked', 'interrupted'].includes(item.state)
-              ? '最近更新异常'
-              : null;
-        sources.set(item.sourceId, sources.get(item.sourceId) || issue);
+    for (const digest of this._loadDigests()) {
+      for (const [id, issue] of digest.latestSourceIssues) {
+        if (!latest.has(id)) latest.set(id, issue);
       }
-      for (const [id, issue] of sources) if (!latest.has(id)) latest.set(id, issue);
     }
+    this._latestIssuesCache = { stamp, value: latest };
     return latest;
   }
   list({ offset = 0, limit = 20, runType, attention } = {}) {
     if (runType === 'all') runType = undefined;
     if (runType && !runTypes.has(runType)) throw new AppError('运行类型无效');
-    let all = this.all().filter(task => !runType || task.runType === runType);
+    const openBySource = new Map();
+    let digests = this._loadDigests().filter(d => !runType || d.base.runType === runType);
     const needsAttention = attention === '1' || attention === true;
-    if (needsAttention)
-      all = all
-        .map(task => this.view(task))
-        .filter(
-          task =>
-            ['partial', 'failed', 'blocked', 'interrupted'].includes(
-              task.currentPhase || task.phase
-            ) ||
-            task.items.some(
-              item =>
-                item.reason ||
-                item.outcome === 'missing_found' ||
-                item.outcome === 'unverifiable' ||
-                item.remainingPending.length
-            )
-        );
+    let items;
+    if (needsAttention) {
+      items = digests.map(d => this.summaryView(d, openBySource)).filter(task => task.hasAttention);
+    } else {
+      items = digests;
+    }
     offset = Math.max(0, Number(offset) || 0);
     limit = Math.min(100, Math.max(1, Number(limit) || 20));
+    const page = items.slice(offset, offset + limit);
     return {
-      items: all
-        .slice(offset, offset + limit)
-        .map(task => (needsAttention ? task : this.view(task))),
-      total: all.length,
+      items: needsAttention ? page : page.map(d => this.summaryView(d, openBySource)),
+      total: items.length,
       offset,
-      nextOffset: offset + limit < all.length ? offset + limit : null,
+      nextOffset: offset + limit < items.length ? offset + limit : null,
     };
   }
   create(

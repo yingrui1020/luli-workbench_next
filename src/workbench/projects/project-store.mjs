@@ -93,6 +93,26 @@ export class ProjectStore {
       )
       .run(project.id, (version || 0) + 1, JSON.stringify(body));
   }
+  #peopleNameMap() {
+    const people = this.mirror?.state?.manifest?.people || [];
+    const byId = new Map();
+    for (const p of people) {
+      if (p?.id) byId.set(p.id, p);
+    }
+    const resolveName = id => {
+      if (!id) return null;
+      const seen = new Set();
+      let cur = byId.get(id);
+      while (cur?.mergedInto && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        const next = byId.get(cur.mergedInto);
+        if (!next) break;
+        cur = next;
+      }
+      return cur ? cur.name || cur.displayName || null : null;
+    };
+    return { resolveName };
+  }
   list() {
     const positions = new Map(
       this.db
@@ -100,6 +120,7 @@ export class ProjectStore {
         .all()
         .map(r => [r.id, r.position])
     );
+    const { resolveName } = this.#peopleNameMap();
     const goals = this.db
       .prepare('SELECT body FROM goal_projects ORDER BY rowid')
       .all()
@@ -111,6 +132,7 @@ export class ProjectStore {
           name: p.name,
           status: p.status,
           owner: p.owner,
+          ownerName: resolveName(p.owner) || p.ownerName || null,
           goal: projectTerms(p).goal,
           latest: latest?.title || '',
         };
@@ -270,8 +292,10 @@ export class ProjectStore {
       ...p.sources,
       ...p.history.flatMap(projectEventRefs).map(ref => ref.source),
     ]);
+    const { resolveName } = this.#peopleNameMap();
     return {
       ...p,
+      ownerName: resolveName(p.owner) || p.ownerName || null,
       materials: [...originIds].map(id => {
         const s = this.mirror.getSource(id);
         return {

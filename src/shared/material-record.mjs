@@ -139,7 +139,10 @@ export function recordRoster(source, snapshot, people, blocks, bindings = [], me
       ...(id ? { accountId: id } : {}),
       name: known?.name || name || named(appearances.get(id)) || '',
       ...(known
-        ? { id: known.id, hasAvatar: !!known.accounts?.length }
+        ? {
+            id: known.id,
+            hasAvatar: people.hasAvatar ? people.hasAvatar(known) : !!known.accounts?.length,
+          }
         : scoped
           ? { appearance: id }
           : {}),
@@ -196,7 +199,7 @@ export function recordRoster(source, snapshot, people, blocks, bindings = [], me
       key: p.id,
       id: p.id,
       name: p.name,
-      hasAvatar: !!p.accounts?.length,
+      hasAvatar: people.hasAvatar ? people.hasAvatar(p) : !!p.accounts?.length,
     }))
   );
   const marked = new Set(speakers.map(p => p.key)),

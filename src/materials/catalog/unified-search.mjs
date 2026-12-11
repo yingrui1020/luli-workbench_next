@@ -20,6 +20,101 @@ import {
 } from './material-search-fields.mjs';
 
 const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' });
+
+function ensureChatMetaCache(catalog) {
+  if (!catalog._chatMetaCache) catalog._chatMetaCache = new Map();
+  if (!catalog._chatMetaTableReady && catalog.store?.db) {
+    try {
+      catalog.store.db.exec(
+        'CREATE TABLE IF NOT EXISTS chat_snapshot_meta(snapshot_id TEXT PRIMARY KEY, recent_message_at INTEGER)'
+      );
+      catalog._chatMetaTableReady = true;
+    } catch {
+      catalog._chatMetaTableReady = false;
+    }
+  }
+}
+
+function chatSnapshotRecentAt(catalog, row) {
+  ensureChatMetaCache(catalog);
+  const sid = row.snapshotId;
+  if (!sid) return null;
+  let cached = catalog._chatMetaCache.get(sid);
+  if (cached === undefined && catalog._chatMetaTableReady) {
+    try {
+      const dbRow = catalog.store.db
+        .prepare('SELECT recent_message_at FROM chat_snapshot_meta WHERE snapshot_id=?')
+        .get(sid);
+      if (dbRow) cached = dbRow.recent_message_at ?? null;
+    } catch {
+      // Ignore read errors on optional derived cache table.
+    }
+  }
+  if (cached === undefined) {
+    let maxAt = null;
+    try {
+      const snapshot = catalog.store.readSnapshot(sid);
+      for (const b of snapshot.blocks || []) {
+        if (!b.messageId && b.type !== 'message') continue;
+        const t = materialTime(b.createdAt);
+        if (t !== null && (maxAt === null || t > maxAt)) maxAt = t;
+      }
+    } catch {
+      maxAt = null;
+    }
+    cached = maxAt;
+    if (catalog._chatMetaCache.size > 4096) catalog._chatMetaCache.clear();
+    catalog._chatMetaCache.set(sid, cached);
+    if (catalog._chatMetaTableReady && !catalog.store.db.isTransaction) {
+      try {
+        catalog.store.db
+          .prepare(
+            'INSERT OR REPLACE INTO chat_snapshot_meta(snapshot_id, recent_message_at) VALUES(?,?)'
+          )
+          .run(sid, cached);
+      } catch {
+        // Non-fatal: in-memory cache still works.
+      }
+    }
+  } else {
+    if (catalog._chatMetaCache.size > 4096) catalog._chatMetaCache.clear();
+    catalog._chatMetaCache.set(sid, cached);
+  }
+  return cached;
+}
+
+function chatRecentMessageAt(catalog, dated) {
+  let latest = null;
+  for (const r of dated) {
+    const t = chatSnapshotRecentAt(catalog, r);
+    if (t === null) continue;
+    const effRange = catalog.registry.effective(r.sourceId)?.range;
+    const fromT = effRange?.from ? materialTime(effRange.from) : null;
+    const toT = effRange?.to ? materialTime(effRange.to) : null;
+    if ((fromT !== null && t < fromT) || (toT !== null && t >= toT)) {
+      // Snapshot contains messages outside effective range; fall back to exact range scan for this row.
+      try {
+        const snapshot = catalog.library.readableSnapshot(r.source, r.snapshotId);
+        const range = recordedRange(snapshot, effRange);
+        const rFrom = range.from ? materialTime(range.from) : null;
+        const rTo = range.to ? materialTime(range.to) : null;
+        for (const b of snapshot.blocks || []) {
+          if (!b.messageId && b.type !== 'message') continue;
+          const bt = materialTime(b.createdAt);
+          if (bt === null) continue;
+          if (rFrom !== null && bt < rFrom) continue;
+          if (rTo !== null && bt >= rTo) continue;
+          if (latest === null || bt > latest) latest = bt;
+        }
+      } catch {
+        // Ignore unreadable snapshot during sort-key estimation.
+      }
+      continue;
+    }
+    if (latest === null || t > latest) latest = t;
+  }
+  return latest ?? -Infinity;
+}
 const requiredUpdate = item =>
   item.awaitingContent ||
   item.lastReadError ||
@@ -241,24 +336,42 @@ export function unifiedSearch(catalog, options = {}) {
     };
     if (dated[0].source.kind === 'chat') {
       const chosen = dated[0];
-      const descriptions = dated.map(r => ({
-        ...describeRecord(r),
-        range: recordedRange(
-          catalog.library.readableSnapshot(r.source, r.snapshotId),
-          catalog.registry.effective(r.sourceId).range
-        ),
-      }));
       const chatUsage = ['active', 'pending', 'retained'].includes(tag) ? tag : usage;
       const restrictRecords = tag.startsWith('ontology:') || from || to;
-      const chat = catalog.conversation(chosen.source, {
-        usage: chatUsage,
-        sourceIds: entryIds,
-        ...(restrictRecords && { records: descriptions }),
-        showOtherStates: options.records === 'workspace',
-      });
-      const fields = tag === 'cited' ? citedMessages(catalog, dated, scope) : chat.items;
-      const hits = messageMatches(fields, terms);
-      const item = projectChat(catalog, show(chosen), chat, hits, descriptions);
+      const hydrateChat = () => {
+        const descriptions = dated.map(r => ({
+          ...describeRecord(r),
+          range: recordedRange(
+            catalog.library.readableSnapshot(r.source, r.snapshotId),
+            catalog.registry.effective(r.sourceId).range
+          ),
+        }));
+        const chat = catalog.conversation(chosen.source, {
+          usage: chatUsage,
+          sourceIds: entryIds,
+          ...(restrictRecords && { records: descriptions }),
+          showOtherStates: options.records === 'workspace',
+        });
+        const fields = tag === 'cited' ? citedMessages(catalog, dated, scope) : chat.items;
+        const hits = messageMatches(fields, terms);
+        const item = projectChat(catalog, show(chosen), chat, hits, descriptions);
+        const row = wrap(item, chosen, dated, hits);
+        if (historical && terms.length) {
+          const matched = new Set(hits.map(recordKey));
+          row.matchedVersions = row.records.filter(r => matched.has(recordKey(r)));
+        }
+        return { item, hits, row };
+      };
+      if (!terms.length && !coverage && tag !== 'brief' && tag !== 'updates' && tag !== 'cited') {
+        candidates.push({
+          rank: 0,
+          at: chatRecentMessageAt(catalog, dated),
+          key: materialId,
+          read: () => hydrateChat().row,
+        });
+        continue;
+      }
+      const { item, hits, row } = hydrateChat();
       const rank =
         terms.length && terms.every(t => normalized(item.title).includes(t))
           ? normalized(item.title) === terms.join(' ')
@@ -266,10 +379,6 @@ export function unifiedSearch(catalog, options = {}) {
             : 1
           : 0;
       if ((terms.length && !rank && !hits.length) || !allowRow(item, chosen)) continue;
-      const matched = new Set(hits.map(recordKey));
-      const row = wrap(item, chosen, dated, hits);
-      if (historical && terms.length)
-        row.matchedVersions = row.records.filter(r => matched.has(recordKey(r)));
       candidates.push({
         rank,
         at: materialTime(item.recentMessageAt) ?? -Infinity,

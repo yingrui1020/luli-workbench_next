@@ -68,10 +68,88 @@ export class PeopleStore {
       CREATE TABLE IF NOT EXISTS people_accounts(account_key TEXT PRIMARY KEY,person_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS people_operations(id TEXT PRIMARY KEY,input_hash TEXT NOT NULL,result TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS people_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,person_ids TEXT NOT NULL,payload TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS people_appearances(id TEXT PRIMARY KEY,source_id TEXT NOT NULL,snapshot_id TEXT NOT NULL,payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS people_event_index(person_id TEXT NOT NULL,sequence INTEGER NOT NULL,PRIMARY KEY(person_id,sequence));
+      CREATE TABLE IF NOT EXISTS people_appearances(id TEXT PRIMARY KEY,source_id TEXT NOT NULL,snapshot_id TEXT NOT NULL,payload TEXT NOT NULL,account_key TEXT);
       CREATE TABLE IF NOT EXISTS speaker_bindings(id TEXT PRIMARY KEY,person_id TEXT NOT NULL,source_id TEXT NOT NULL,snapshot_id TEXT NOT NULL,payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS voice_samples(id TEXT PRIMARY KEY,person_id TEXT NOT NULL,payload TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS voice_samples_person_id ON voice_samples(person_id);
+      CREATE INDEX IF NOT EXISTS speaker_bindings_person_id ON speaker_bindings(person_id);
+      CREATE INDEX IF NOT EXISTS people_appearances_source_id ON people_appearances(source_id);
     `);
+    this.#ensureAppearanceAndEventIndexes();
+  }
+  #safeAccountKey(value) {
+    if (!value) return '';
+    try {
+      return accountKey(value);
+    } catch {
+      return '';
+    }
+  }
+  #ensureAppearanceAndEventIndexes() {
+    const cols = this.db.prepare('PRAGMA table_info(people_appearances)').all();
+    if (!cols.some(c => c.name === 'account_key')) {
+      this.db.exec('ALTER TABLE people_appearances ADD COLUMN account_key TEXT');
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS people_appearances_account_key ON people_appearances(account_key)'
+    );
+    const unindexed = this.db
+      .prepare('SELECT id, payload FROM people_appearances WHERE account_key IS NULL')
+      .all();
+    if (unindexed.length) {
+      const update = this.db.prepare('UPDATE people_appearances SET account_key=? WHERE id=?');
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const row of unindexed) {
+          let key = '';
+          try {
+            const parsed = JSON.parse(row.payload);
+            key = this.#safeAccountKey(parsed.account);
+          } catch {
+            key = '';
+          }
+          update.run(key, row.id);
+        }
+        this.db.exec('COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+    }
+    const maxEventSeq =
+      this.db.prepare('SELECT MAX(sequence) AS seq FROM people_events').get()?.seq || 0;
+    const maxIndexedSeq =
+      this.db.prepare('SELECT MAX(sequence) AS seq FROM people_event_index').get()?.seq || 0;
+    if (maxEventSeq > maxIndexedSeq) {
+      const rows = this.db
+        .prepare('SELECT sequence, person_ids FROM people_events WHERE sequence > ?')
+        .all(maxIndexedSeq);
+      if (rows.length) {
+        const insert = this.db.prepare(
+          'INSERT OR IGNORE INTO people_event_index(person_id,sequence) VALUES(?,?)'
+        );
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          for (const row of rows) {
+            let ids = [];
+            try {
+              ids = JSON.parse(row.person_ids);
+            } catch {
+              ids = [];
+            }
+            if (Array.isArray(ids)) {
+              for (const pid of ids)
+                if (typeof pid === 'string' && pid) insert.run(pid, row.sequence);
+            }
+          }
+          this.db.exec('COMMIT');
+        } catch (error) {
+          this.db.exec('ROLLBACK');
+          throw error;
+        }
+      }
+    }
   }
   raw(id) {
     const row = this.db.prepare('SELECT payload FROM shared_people WHERE id=?').get(id);
@@ -87,6 +165,14 @@ export class PeopleStore {
       person = this.raw(person.mergedInto);
     }
     return person;
+  }
+  hasAvatar(personOrAccounts) {
+    const accounts = Array.isArray(personOrAccounts)
+      ? personOrAccounts
+      : personOrAccounts?.accounts;
+    if (!Array.isArray(accounts) || !accounts.length) return false;
+    if (typeof this.hasAvatarFor === 'function') return Boolean(this.hasAvatarFor(accounts));
+    return true;
   }
   lookup(input) {
     const row = this.db
@@ -130,7 +216,7 @@ export class PeopleStore {
     q = plain(q).toLocaleLowerCase();
     offset = Math.max(0, Number(offset) || 0);
     limit = Math.min(100, Math.max(1, Number(limit) || 50));
-    const items = this.db
+    const matched = this.db
       .prepare('SELECT payload FROM shared_people ORDER BY rowid')
       .all()
       .map(row => JSON.parse(row.payload))
@@ -142,24 +228,26 @@ export class PeopleStore {
               .join(' ')
               .toLocaleLowerCase()
               .includes(q))
-      )
-      .map(person => ({
-        ...person,
-        sampleCount: this.samples(person.id).filter(sample => sample.status === 'active').length,
-        engineReady: this.voiceStatus?.().ready === true,
-      }));
+      );
+    const engineReady = this.voiceStatus?.().ready === true;
+    const page = matched.slice(offset, offset + limit).map(person => ({
+      ...person,
+      hasAvatar: this.hasAvatar(person),
+      sampleCount: this.samples(person.id).filter(sample => sample.status === 'active').length,
+      engineReady,
+    }));
     return {
-      items: items.slice(offset, offset + limit),
-      total: items.length,
+      items: page,
+      total: matched.length,
       offset,
-      nextOffset: offset + limit < items.length ? offset + limit : null,
+      nextOffset: offset + limit < matched.length ? offset + limit : null,
     };
   }
   history(id) {
     this.raw(id);
     return this.db
       .prepare(
-        'SELECT payload FROM people_events WHERE EXISTS(SELECT 1 FROM json_each(person_ids) WHERE value=?) ORDER BY sequence DESC'
+        'SELECT e.payload FROM people_event_index i JOIN people_events e ON e.sequence=i.sequence WHERE i.person_id=? ORDER BY i.sequence DESC'
       )
       .all(id)
       .map(row => JSON.parse(row.payload));
@@ -249,7 +337,7 @@ export class PeopleStore {
   detail(id) {
     const person = this.resolve(id);
     return {
-      person,
+      person: { ...person, hasAvatar: this.hasAvatar(person) },
       requestedId: id,
       samples: this.samples(person.id),
       references: this.references(person.id),
@@ -259,17 +347,20 @@ export class PeopleStore {
     };
   }
   appearanceReferences(person) {
-    const latest = new Map();
-    for (const row of this.db
-      .prepare('SELECT payload FROM people_appearances ORDER BY rowid DESC')
-      .all()) {
-      const value = JSON.parse(row.payload);
-      if (
-        latest.has(value.sourceId) ||
-        !value.account ||
-        !person.accounts.some(account => accountKey(account) === accountKey(value.account))
+    const keys = [
+      ...new Set((person.accounts || []).map(a => this.#safeAccountKey(a)).filter(Boolean)),
+    ];
+    if (!keys.length) return [];
+    const placeholders = keys.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(
+        `SELECT payload FROM people_appearances WHERE account_key IN (${placeholders}) ORDER BY rowid DESC`
       )
-        continue;
+      .all(...keys);
+    const latest = new Map();
+    for (const row of rows) {
+      const value = JSON.parse(row.payload);
+      if (latest.has(value.sourceId) || !value.account) continue;
       latest.set(value.sourceId, {
         sourceId: value.sourceId,
         snapshotId: value.snapshotId,
@@ -397,9 +488,16 @@ export class PeopleStore {
         ...(before ? { before } : {}),
         result,
       };
-      this.db
+      const eventInfo = this.db
         .prepare('INSERT INTO people_events(person_ids,payload) VALUES(?,?)')
         .run(JSON.stringify(ids), JSON.stringify(event));
+      const eventSeq = Number(eventInfo.lastInsertRowid);
+      if (eventSeq) {
+        const insertIdx = this.db.prepare(
+          'INSERT OR IGNORE INTO people_event_index(person_id,sequence) VALUES(?,?)'
+        );
+        for (const pid of ids) insertIdx.run(pid, eventSeq);
+      }
       recordChange(this.db, 'people.' + input.action, result.personId || result.id, {
         version: result.version || null,
       });
@@ -747,13 +845,17 @@ export class PeopleStore {
           (context && value.openId
             ? { ...context, openId: value.openId, displayName: value.aliases?.[0] || '' }
             : null);
+      const key = this.#safeAccountKey(account);
       this.db
-        .prepare('INSERT OR IGNORE INTO people_appearances VALUES(?,?,?,?)')
+        .prepare(
+          'INSERT OR IGNORE INTO people_appearances(id,source_id,snapshot_id,payload,account_key) VALUES(?,?,?,?,?)'
+        )
         .run(
           id,
           sourceId,
           snapshotId,
-          JSON.stringify({ ...value, ...(account ? { account } : {}), id, sourceId, snapshotId })
+          JSON.stringify({ ...value, ...(account ? { account } : {}), id, sourceId, snapshotId }),
+          key
         );
     }
   }

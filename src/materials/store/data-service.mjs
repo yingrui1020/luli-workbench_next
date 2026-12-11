@@ -122,8 +122,17 @@ export async function startDataService({
       ...catalog.materialMetadata(version.sourceId, version.snapshotId),
     })),
   });
-  const contacts = new ContactDirectory(codeRoot, contactDirectoryOptions);
-  const chatAvatars = new ChatAvatars(codeRoot, { store, registry, reader: chatAvatarReader });
+  const contacts = new ContactDirectory(codeRoot, {
+    cacheDir: join(root, 'runtime', 'avatar-cache', 'contacts'),
+    ...contactDirectoryOptions,
+  });
+  const chatAvatars = new ChatAvatars(codeRoot, {
+    store,
+    registry,
+    reader: chatAvatarReader,
+    cacheDir: join(root, 'runtime', 'avatar-cache', 'chats'),
+  });
+  people.hasAvatarFor = accounts => contacts.hasAvatar(accounts);
   people.resolveAccountSelections = keys => contacts.resolve(keys);
   const sources = new SourceService(store, { codeRoot, runner, materialCatalog: catalog });
   const derivations = new MaterialDerivations(store, { registry });
@@ -671,28 +680,43 @@ export async function startDataService({
           '/v1/material/avatar',
         ].includes(url.pathname)
       ) {
-        const file =
-          url.pathname === '/v1/material/avatar'
-            ? await contacts.avatar(catalog.appearanceAccount(params), {
-                size: params.size || 'small',
-              })
-            : url.pathname === '/v1/chats/avatar'
-              ? await chatAvatars.avatar(params.id, { size: params.size || 'small' })
-              : await contacts.avatar(
-                  url.pathname === '/v1/people/avatar'
-                    ? people.resolve(params.id).accounts
-                    : contacts.resolve([params.selectionId]),
-                  { size: params.size || 'small' }
-                );
-        res.writeHead(200, {
-          'Content-Type': file.mime,
-          'Content-Length': file.bytes.length,
-          'Cache-Control': 'private, max-age=300',
-          'X-Content-Type-Options': 'nosniff',
-          'Cross-Origin-Resource-Policy': 'same-origin',
-        });
-        res.end(file.bytes);
-        return;
+        try {
+          const file =
+            url.pathname === '/v1/material/avatar'
+              ? await contacts.avatar(catalog.appearanceAccount(params), {
+                  size: params.size || 'small',
+                })
+              : url.pathname === '/v1/chats/avatar'
+                ? await chatAvatars.avatar(params.id, { size: params.size || 'small' })
+                : await contacts.avatar(
+                    url.pathname === '/v1/people/avatar'
+                      ? people.resolve(params.id).accounts
+                      : contacts.resolve([params.selectionId]),
+                    { size: params.size || 'small' }
+                  );
+          res.writeHead(200, {
+            'Content-Type': file.mime,
+            'Content-Length': file.bytes.length,
+            'Cache-Control': 'public, max-age=86400',
+            'X-Content-Type-Options': 'nosniff',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+          });
+          res.end(file.bytes);
+          return;
+        } catch (error) {
+          if (error?.status === 404) {
+            const payload = JSON.stringify({ error: error.message || '未找到头像' });
+            res.writeHead(404, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Content-Length': Buffer.byteLength(payload),
+              'Cache-Control': 'public, max-age=3600',
+              'X-Content-Type-Options': 'nosniff',
+            });
+            res.end(payload);
+            return;
+          }
+          throw error;
+        }
       }
       if (req.method === 'GET' && url.pathname === '/v1/person')
         return send(res, 200, people.detail(params.id));

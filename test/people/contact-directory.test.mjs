@@ -93,7 +93,7 @@ test('the same issued candidate supports selection and avatar reads; UI failures
   const manual = personAvatar({ id: 'manual', name: '<甲>', accounts: [] });
   assert.doesNotMatch(manual, /<img/);
   assert.match(manual, /&lt;/);
-  const linked = personAvatar({ id: 'p', name: '甲', accounts: [account] });
+  const linked = personAvatar({ id: 'p', name: '甲', accounts: [account], hasAvatar: true });
   assert.match(linked, /people\/avatar\?id=p/);
   assert.match(linked, /alt=""/);
   assert.match(linked, /loading="lazy"/);
