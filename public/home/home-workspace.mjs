@@ -118,9 +118,12 @@ export function createHome({ app, shell, navigate, isActive }) {
       if (token !== epoch || !isActive()) return;
       overview = data;
       session = data.session || session;
-      state.date = data.range.date;
-      state.start = data.range.start;
-      state.end = data.range.end;
+      if (data.range.mode === 'day') {
+        state.date = data.range.date;
+      } else {
+        state.start = data.range.start;
+        state.end = data.range.end;
+      }
       state.selectedIndex = defaultSelectedIndex(data.buckets || []);
       state.loading = false;
       state.editingReport = false;

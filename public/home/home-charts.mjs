@@ -295,13 +295,15 @@ export function renderHealthPanel(sourceHealth) {
           const pOk = (kReady / k.total) * 100;
           const pNew = (kNew / k.total) * 100;
           const pGap = (kGap / k.total) * 100;
+          const barSvg = `<svg class="home-bar-svg" viewBox="0 0 200 8" preserveAspectRatio="none" aria-hidden="true">
+              <rect x="0" y="0" width="200" height="8" rx="4" fill="var(--surface-secondary)"/>
+              ${pOk > 0 ? `<rect x="0" y="0" width="${(pOk * 2).toFixed(1)}" height="8" fill="var(--chart-ok)"/>` : ''}
+              ${pNew > 0 ? `<rect x="${(pOk * 2).toFixed(1)}" y="0" width="${(pNew * 2).toFixed(1)}" height="8" fill="var(--chart-steel)"/>` : ''}
+              ${pGap > 0 ? `<rect x="${((pOk + pNew) * 2).toFixed(1)}" y="0" width="${(pGap * 2).toFixed(1)}" height="8" fill="var(--chart-warn)"/>` : ''}
+            </svg>`;
           return `<div class="home-kind-row" data-kind-row="${e(k.kind)}" data-kind-label="${e(label)}" data-kind-total="${k.total}" data-kind-ready="${kReady}" data-kind-new="${kNew}" data-kind-gap="${kGap}">
             <div class="home-kind-head"><span>${e(label)}（${k.total} 份）</span><span>完整 ${kReady} · 新版 ${kNew} · 待补 ${kGap}</span></div>
-            <div class="home-kind-track">
-              <div class="home-kind-seg-ok" style="width:${pOk.toFixed(1)}%"></div>
-              <div class="home-kind-seg-new" style="width:${pNew.toFixed(1)}%"></div>
-              <div class="home-kind-seg-gap" style="width:${pGap.toFixed(1)}%"></div>
-            </div>
+            <div class="home-kind-track">${barSvg}</div>
           </div>`;
         })
         .join('')
@@ -325,17 +327,17 @@ export function renderAgentRankPanel(agentsRank) {
   const maxTokens = Math.max(1, ...agentsRank.map(a => a.tokens));
   const rows = agentsRank
     .map((a, idx) => {
-      const pctWidth = a.tokens > 0 ? Math.max(3, (a.tokens / maxTokens) * 100) : 0;
-      const fillCls =
+      const w = a.tokens > 0 ? Math.max(6, (a.tokens / maxTokens) * 200) : 0;
+      const fillVar =
         a.id === 'independent-reviewer'
-          ? 'home-agent-fill is-review'
+          ? 'var(--chart-steel)'
           : a.id === 'ontology-manager'
-            ? 'home-agent-fill'
-            : 'home-agent-fill is-other';
+            ? 'var(--chart-ink)'
+            : 'var(--chart-mist)';
       const valText = a.tokens > 0 ? `${formatTokensCompact(a.tokens)}` : '未触发';
       return `<div class="home-agent-row" data-agent-idx="${idx}">
         <span class="home-agent-name${a.active ? '' : ' is-idle'}"><span class="home-dot ${a.active ? 'is-on' : 'is-idle'}"></span><span>${e(a.name)}</span></span>
-        <div class="home-agent-track"><div class="${fillCls}" style="width:${pctWidth.toFixed(1)}%"></div></div>
+        <div class="home-agent-track"><svg class="home-bar-svg" viewBox="0 0 200 8" preserveAspectRatio="none" aria-hidden="true"><rect x="0" y="0" width="200" height="8" rx="4" fill="var(--surface-secondary)"/>${w > 0 ? `<rect x="0" y="0" width="${w.toFixed(1)}" height="8" rx="4" fill="${fillVar}"/>` : ''}</svg></div>
         <span class="home-agent-val">${e(valText)}</span>
       </div>`;
     })
