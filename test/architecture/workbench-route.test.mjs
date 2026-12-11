@@ -116,3 +116,17 @@ test('goal projects have their own workspace, while old project links keep their
   assert.equal(resolveWorkbenchRoute('#module=projects').owner, 'projects');
   assert.equal(resolveWorkbenchRoute('#view=projects&ontology=ops&id=workspace').owner, 'ontology');
 });
+
+test('empty root hash and explicit home route open the workbench home module', () => {
+  const root = resolveWorkbenchRoute('');
+  assert.deepEqual(
+    [root.module, root.view, root.owner, root.navSection],
+    ['home', 'home', 'home', 'home']
+  );
+  const explicit = resolveWorkbenchRoute('#module=home');
+  assert.deepEqual(
+    [explicit.module, explicit.view, explicit.owner, explicit.navSection],
+    ['home', 'home', 'home', 'home']
+  );
+  assert.equal(resolveWorkbenchRoute('#ontology=ops').module, 'ontology');
+});

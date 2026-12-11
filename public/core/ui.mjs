@@ -132,6 +132,7 @@ export function trapDialogFocus(dialog, event) {
   }
 }
 const paths = {
+  home: 'M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z',
   shield: 'M12 3l8 3v6c0 5-4 8-8 10-4-2-8-5-8-10V6z M8 12l3 3 5-6',
   edit: 'M4 20l4-1 12-12-3-3L5 16z M14 7l3 3',
   book: 'M4 4h7a3 3 0 0 1 3 3v14a4 4 0 0 0-4-3H4z M20 4h-3a3 3 0 0 0-3 3 M20 4v14h-2',

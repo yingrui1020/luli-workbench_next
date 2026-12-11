@@ -72,4 +72,15 @@
   --muted: var(--text-muted);
   --line: var(--border);
   --soft: var(--surface-secondary);
+  --chart-ink: #274863;
+  --chart-steel: #6a8aa6;
+  --chart-mist: #aec2d4;
+  --chart-ok: #2e7d5b;
+  --chart-warn: #c4841d;
+  --chart-err: #c2413a;
+  --chart-idle: #e2e6ec;
+  --chart-hover: rgba(53, 92, 123, 0.08);
+  --chart-select: rgba(53, 92, 123, 0.14);
+  --tooltip-border: #cfd5dd;
+  --tooltip-shadow: 0 8px 24px rgba(24, 34, 48, 0.14);
 }

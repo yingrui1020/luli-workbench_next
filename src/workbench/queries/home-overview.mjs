@@ -1,0 +1,657 @@
+// Cross-module aggregation for the workbench home dashboard (by-hour day view & by-day summary view).
+
+const BJ_OFFSET_MS = 8 * 60 * 60 * 1000;
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_SUMMARY_DAYS = 90;
+const REPORT_KEY_RE = /^(?:day:\d{4}-\d{2}-\d{2}|summary:\d{4}-\d{2}-\d{2}_\d{4}-\d{2}-\d{2})$/;
+const MAX_REPORT_LENGTH = 60000;
+
+export function beijingToday(now = new Date()) {
+  return new Date(now.getTime() + BJ_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+export function addDays(dayStr, delta) {
+  const [y, m, d] = dayStr.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
+}
+
+function enumerateDays(start, end) {
+  const out = [];
+  let cur = start;
+  while (cur <= end && out.length < MAX_SUMMARY_DAYS) {
+    out.push(cur);
+    cur = addDays(cur, 1);
+  }
+  return out;
+}
+
+function beijingDayRangeUtc(startDay, endDay) {
+  const [sy, sm, sd] = startDay.split('-').map(Number);
+  const [ey, em, ed] = endDay.split('-').map(Number);
+  return {
+    fromUtc: new Date(Date.UTC(sy, sm - 1, sd, 0, 0, 0) - BJ_OFFSET_MS).toISOString(),
+    toUtc: new Date(Date.UTC(ey, em - 1, ed + 1, 0, 0, 0) - BJ_OFFSET_MS).toISOString(),
+  };
+}
+
+function toBeijingDayAndHour(iso) {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  const bj = new Date(ms + BJ_OFFSET_MS).toISOString();
+  return { day: bj.slice(0, 10), hour: Number(bj.slice(11, 13)) };
+}
+
+export function normalizeRange(params = {}, now = new Date()) {
+  const today = beijingToday(now);
+  const mode = params.mode === 'summary' ? 'summary' : 'day';
+  if (mode === 'day') {
+    const raw = String(params.date || '').trim();
+    const date = DAY_RE.test(raw) ? raw : today;
+    return { mode, date, start: date, end: date, today };
+  }
+  let end = DAY_RE.test(String(params.end || '').trim()) ? String(params.end).trim() : today;
+  let start = DAY_RE.test(String(params.start || '').trim())
+    ? String(params.start).trim()
+    : addDays(end, -6);
+  if (start > end) [start, end] = [end, start];
+  const minStart = addDays(end, -(MAX_SUMMARY_DAYS - 1));
+  if (start < minStart) start = minStart;
+  return { mode, date: end, start, end, today };
+}
+
+function safeJson(text) {
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function turnDelta(reported, baseline) {
+  if (!reported || typeof reported !== 'object') return null;
+  const num = (obj, k) => (Number.isFinite(obj?.[k]) ? obj[k] : 0);
+  const totalTokens = Math.max(0, num(reported, 'totalTokens') - num(baseline, 'totalTokens'));
+  const inputTokens = Math.max(0, num(reported, 'inputTokens') - num(baseline, 'inputTokens'));
+  const cachedInputTokens = Math.max(
+    0,
+    num(reported, 'cachedInputTokens') - num(baseline, 'cachedInputTokens')
+  );
+  const outputTokens = Math.max(0, num(reported, 'outputTokens') - num(baseline, 'outputTokens'));
+  return { totalTokens, inputTokens, cachedInputTokens, outputTokens };
+}
+
+function stageToAgentId(stage, taskType) {
+  if (stage === 'review') return 'independent-reviewer';
+  if (stage === 'prep' || stage === 'wrap') return 'ontology-coordinator';
+  if (taskType === 'light-verify' || taskType === 'minor-verify') return 'light-verifier';
+  return 'ontology-manager';
+}
+
+function tableExists(db, name) {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+}
+
+export function formatTokensCompact(tokens) {
+  const n = Number(tokens || 0);
+  if (!n) return '0';
+  const wan = n / 10000;
+  if (wan >= 10000) return (wan / 10000).toFixed(2) + ' 亿';
+  if (wan >= 100) return Math.round(wan).toLocaleString('en-US') + ' 万';
+  if (wan >= 1) return wan.toFixed(1) + ' 万';
+  return n.toLocaleString('en-US');
+}
+
+function formatScheduleText(syncSettings) {
+  const global = syncSettings?.schedule?.global;
+  if (!global?.enabled) return '仅手动';
+  const days = Array.isArray(global.days) ? global.days : [];
+  const time = global.time || '08:00';
+  if (days.length === 7) return `每天 ${time}`;
+  if (days.length === 5 && [1, 2, 3, 4, 5].every(d => days.includes(d)))
+    return `工作日每天 ${time}`;
+  if (days.length === 1) {
+    const names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    return `每${names[days[0]] || ''} ${time}`;
+  }
+  return `定时 ${time}`;
+}
+
+export function buildDefaultReportMarkdown(overview) {
+  const { range, totals, sourceHealth, automation, todos } = overview;
+  const scheduleLabel = formatScheduleText(automation.syncSettings);
+  const step2Label = automation.step2Enabled
+    ? `${automation.step2OntologyName || '已开启'}（并发上限 ${automation.concurrencyLimit}）`
+    : '已关闭';
+
+  const lines = [];
+  if (range.mode === 'day') {
+    lines.push(`# 工作日报 · ${range.date}`);
+  } else {
+    lines.push(`# 周期工作汇总（${range.start} — ${range.end}，共 ${overview.buckets.length} 天）`);
+  }
+  lines.push('');
+  lines.push(
+    `> 自动更新配置：定时更新 **${scheduleLabel}** ｜ 更新后自动提炼 **${step2Label}** ｜ 普通通过自动发布 **${automation.autoPublishEnabled ? '开' : '关'}** ｜ 综述自动更新 **${automation.overviewAutoEnabled ? '开' : '关'}**`
+  );
+  lines.push('');
+  lines.push(range.mode === 'day' ? '## 一、当日运营汇总' : '## 一、周期运营汇总');
+  lines.push('');
+  lines.push('| 维度 | 统计结果 | 说明 |');
+  lines.push('| --- | --- | --- |');
+  lines.push(
+    `| 资料更新 | ${totals.syncTotal} ${range.mode === 'day' ? '份' : '份次'} | 文档 ${totals.syncDoc} · 群聊 ${totals.syncChat} · 会议 ${totals.syncMeet}；全库共 ${sourceHealth.total} 份（新版 ${sourceHealth.newVersionCount} · 待补 ${sourceHealth.gapCount}） |`
+  );
+  lines.push(
+    `| 任务与 Agent | ${totals.runs} 次（${totals.activeAgents}/${totals.totalAgents} 活跃） | ${automation.primaryOntologyName || '工作台'} · 当前版本 G${automation.generation || 0} |`
+  );
+  lines.push(
+    `| Token 消耗 | ${formatTokensCompact(totals.totalTokens)} | 缓存命中 ${totals.cachePct}% · 非缓存输入与输出 ${formatTokensCompact(totals.freshTokens)} |`
+  );
+  lines.push(
+    `| 待我确认 To-Do | ${todos.counts.total} 项 | 本体裁决 ${todos.counts.decision} · 三轮待定向 ${todos.counts.partial} · 待补证 ${todos.counts.evidence} · 名册线索 ${todos.counts.roster} |`
+  );
+  lines.push('');
+
+  if (overview.agentsRank.some(a => a.tokens > 0 || a.runs > 0)) {
+    lines.push('## 二、Agent 工作与消耗分布');
+    lines.push('');
+    for (const a of overview.agentsRank) {
+      if (!a.tokens && !a.runs) continue;
+      lines.push(
+        `- **${a.name}**：执行 ${a.runs} 次，消耗 ${formatTokensCompact(a.tokens)}（占 ${a.pct}%）`
+      );
+    }
+    lines.push('');
+  }
+
+  lines.push('## 核心待确认事项');
+  lines.push('');
+  if (!todos.items.length) {
+    lines.push('- 当前暂无待我确认事项。');
+  } else {
+    for (const item of todos.items) {
+      lines.push(`- **[${item.tag}]** ${item.title}（${item.target}）`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export async function homeOverview(
+  params,
+  { client, store, agent, projects, currentReview },
+  now = new Date()
+) {
+  const range = normalizeRange(params, now);
+  const { fromUtc, toUtc } = beijingDayRangeUtc(range.start, range.end);
+
+  // 1. Fetch material metrics from data-service over HTTP (architecture boundary)
+  let dataMetrics = null;
+  let dataUnavailable = false;
+  try {
+    const qs = new URLSearchParams({
+      mode: range.mode,
+      date: range.date,
+      start: range.start,
+      end: range.end,
+    });
+    dataMetrics = await client.request('/v1/home/metrics?' + qs);
+  } catch {
+    dataUnavailable = true;
+  }
+
+  // 2. Build unified time buckets (24 hours for day, by-day for summary)
+  const keys =
+    range.mode === 'day'
+      ? Array.from({ length: 24 }, (_, h) => String(h).padStart(2, '0'))
+      : enumerateDays(range.start, range.end);
+
+  const dataBucketMap = new Map((dataMetrics?.buckets || []).map(b => [b.key, b]));
+  const bucketMap = new Map();
+  const buckets = keys.map(key => {
+    const dbk = dataBucketMap.get(key) || {};
+    const entry = {
+      key,
+      xLabel: range.mode === 'day' ? `${key}时` : key.slice(5).replace('-', '/'),
+      titleLabel: range.mode === 'day' ? `${range.date} · ${key}:00–${key}:59` : key,
+      date: range.mode === 'day' ? range.date : key,
+      syncDoc: dbk.syncDoc || 0,
+      syncChat: dbk.syncChat || 0,
+      syncMeet: dbk.syncMeet || 0,
+      syncManual: dbk.syncManual || 0,
+      syncTotal: dbk.syncTotal || 0,
+      runs: 0,
+      activeAgentIds: new Set(),
+      totalTokens: 0,
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      agManagerTokens: 0,
+      agReviewTokens: 0,
+      agOtherTokens: 0,
+    };
+    bucketMap.set(key, entry);
+    return entry;
+  });
+
+  // 3. Read agent directory & aggregate runs + token usage
+  const repo = agent.repo;
+  const db = repo.db;
+  const directoryAgents = repo.listAgents();
+  const agentStatsMap = new Map(
+    directoryAgents.map(a => [
+      a.id,
+      {
+        id: a.id,
+        name: a.name,
+        role: a.role || '',
+        model: a.effectiveModel || a.model || '工作台默认',
+        effort: a.effectiveEffort || a.effort || '',
+        enabled: a.enabled !== false,
+        runs: 0,
+        tokens: 0,
+        active: false,
+      },
+    ])
+  );
+
+  // Map runId -> taskType & metadata
+  const runRows = db
+    .prepare(
+      'SELECT id, ontology, status, created_at, updated_at, payload FROM agent_runs WHERE updated_at >= ? AND created_at < ?'
+    )
+    .all(fromUtc, toUtc);
+  const runTaskType = new Map();
+  const runIdsWithTurns = new Set();
+
+  // First aggregate exact turn-level usage from agent_usage_turns (real timestamps + exact stage!)
+  if (tableExists(db, 'agent_usage_turns')) {
+    const turnRows = db
+      .prepare(
+        'SELECT run_id, stage, started_at, ended_at, baseline, reported FROM agent_usage_turns WHERE started_at >= ? AND started_at < ? AND reported IS NOT NULL'
+      )
+      .all(fromUtc, toUtc);
+
+    // Pre-fetch taskTypes for any run referenced by turns
+    for (const r of runRows) {
+      const p = safeJson(r.payload) || {};
+      runTaskType.set(r.id, p.taskType || 'extract');
+    }
+
+    for (const tr of turnRows) {
+      const delta = turnDelta(safeJson(tr.reported), safeJson(tr.baseline));
+      if (!delta || delta.totalTokens <= 0) continue;
+      const bj = toBeijingDayAndHour(tr.started_at || tr.ended_at);
+      if (!bj) continue;
+      const key = range.mode === 'day' ? String(bj.hour).padStart(2, '0') : bj.day;
+      const bucket = bucketMap.get(key);
+      if (!bucket) continue;
+
+      runIdsWithTurns.add(tr.run_id);
+      const agentId = stageToAgentId(tr.stage, runTaskType.get(tr.run_id));
+      bucket.activeAgentIds.add(agentId);
+      bucket.totalTokens += delta.totalTokens;
+      bucket.inputTokens += delta.inputTokens;
+      bucket.cachedInputTokens += delta.cachedInputTokens;
+      bucket.outputTokens += delta.outputTokens;
+
+      if (agentId === 'ontology-manager') bucket.agManagerTokens += delta.totalTokens;
+      else if (agentId === 'independent-reviewer') bucket.agReviewTokens += delta.totalTokens;
+      else bucket.agOtherTokens += delta.totalTokens;
+
+      const ag = agentStatsMap.get(agentId);
+      if (ag) {
+        ag.tokens += delta.totalTokens;
+        ag.active = true;
+      }
+    }
+  }
+
+  // Count runs per bucket & handle legacy runs without turn rows
+  const runStatusCounts = { completed: 0, running: 0, queued: 0, partial: 0, failed: 0, other: 0 };
+  for (const r of runRows) {
+    const p = safeJson(r.payload) || {};
+    const stamp = r.updated_at || r.created_at;
+    const bj = toBeijingDayAndHour(stamp);
+    if (!bj) continue;
+    const key = range.mode === 'day' ? String(bj.hour).padStart(2, '0') : bj.day;
+    const bucket = bucketMap.get(key);
+    if (!bucket) continue;
+
+    bucket.runs += 1;
+    const taskType = p.taskType || 'extract';
+    const primaryAgentId = stageToAgentId('execute', taskType);
+    bucket.activeAgentIds.add(primaryAgentId);
+
+    const ag = agentStatsMap.get(primaryAgentId);
+    if (ag) {
+      ag.runs += 1;
+      ag.active = true;
+    }
+
+    if (r.status === 'completed') runStatusCounts.completed += 1;
+    else if (r.status === 'running' || r.status === 'reading') runStatusCounts.running += 1;
+    else if (r.status === 'queued') runStatusCounts.queued += 1;
+    else if (r.status === 'partial') runStatusCounts.partial += 1;
+    else if (r.status === 'failed' || r.status === 'interrupted') runStatusCounts.failed += 1;
+    else runStatusCounts.other += 1;
+
+    // Fallback usage for runs that didn't record turn rows in this window
+    if (!runIdsWithTurns.has(r.id) && p.usage?.total?.totalTokens > 0) {
+      const u = p.usage.total;
+      const tot = Number(u.totalTokens || 0);
+      const inp = Number(u.inputTokens || 0);
+      const cac = Number(u.cachedInputTokens || 0);
+      const out = Number(u.outputTokens || 0);
+      bucket.totalTokens += tot;
+      bucket.inputTokens += inp;
+      bucket.cachedInputTokens += cac;
+      bucket.outputTokens += out;
+      if (primaryAgentId === 'ontology-manager') bucket.agManagerTokens += tot;
+      else bucket.agOtherTokens += tot;
+      if (ag) ag.tokens += tot;
+    }
+  }
+
+  // Also count review turns into independent-reviewer runs count
+  if (tableExists(db, 'agent_usage_turns')) {
+    const revRuns = db
+      .prepare(
+        "SELECT COUNT(DISTINCT run_id) AS c FROM agent_usage_turns WHERE stage='review' AND started_at >= ? AND started_at < ?"
+      )
+      .get(fromUtc, toUtc)?.c;
+    const revAg = agentStatsMap.get('independent-reviewer');
+    if (revAg && revRuns > 0) {
+      revAg.runs = revRuns;
+      revAg.active = true;
+    }
+    const coordRuns = db
+      .prepare(
+        "SELECT COUNT(DISTINCT run_id) AS c FROM agent_usage_turns WHERE stage IN ('prep','wrap') AND started_at >= ? AND started_at < ?"
+      )
+      .get(fromUtc, toUtc)?.c;
+    const coordAg = agentStatsMap.get('ontology-coordinator');
+    if (coordAg && coordRuns > 0) {
+      coordAg.runs = coordRuns;
+      coordAg.active = true;
+    }
+  }
+
+  // Include project follow-up runs if present
+  if (tableExists(db, 'goal_runs')) {
+    const gRows = db
+      .prepare('SELECT updated_at FROM goal_runs WHERE updated_at >= ? AND updated_at < ?')
+      .all(fromUtc, toUtc);
+    const projAg = agentStatsMap.get('project-agent');
+    for (const gr of gRows) {
+      const bj = toBeijingDayAndHour(gr.updated_at);
+      if (!bj) continue;
+      const key = range.mode === 'day' ? String(bj.hour).padStart(2, '0') : bj.day;
+      const bucket = bucketMap.get(key);
+      if (!bucket) continue;
+      bucket.runs += 1;
+      bucket.activeAgentIds.add('project-agent');
+      if (projAg) {
+        projAg.runs += 1;
+        projAg.active = true;
+      }
+    }
+  }
+
+  // Finalize buckets
+  const finalBuckets = buckets.map(b => {
+    const freshTokens = Math.max(0, b.totalTokens - b.cachedInputTokens);
+    const cachePct =
+      b.totalTokens > 0 ? Number(((b.cachedInputTokens / b.totalTokens) * 100).toFixed(1)) : 0;
+    return {
+      key: b.key,
+      xLabel: b.xLabel,
+      titleLabel: b.titleLabel,
+      date: b.date,
+      syncDoc: b.syncDoc,
+      syncChat: b.syncChat,
+      syncMeet: b.syncMeet,
+      syncManual: b.syncManual,
+      syncTotal: b.syncTotal,
+      runs: b.runs,
+      activeAgents: b.activeAgentIds.size,
+      totalTokens: b.totalTokens,
+      inputTokens: b.inputTokens,
+      cachedInputTokens: b.cachedInputTokens,
+      outputTokens: b.outputTokens,
+      freshTokens,
+      cachePct,
+      agManagerTokens: b.agManagerTokens,
+      agReviewTokens: b.agReviewTokens,
+      agOtherTokens: b.agOtherTokens,
+    };
+  });
+
+  // Totals
+  const totalTokens = finalBuckets.reduce((s, b) => s + b.totalTokens, 0);
+  const totalCached = finalBuckets.reduce((s, b) => s + b.cachedInputTokens, 0);
+  const totalOutput = finalBuckets.reduce((s, b) => s + b.outputTokens, 0);
+  const freshTokens = Math.max(0, totalTokens - totalCached);
+  const cachePct = totalTokens > 0 ? Number(((totalCached / totalTokens) * 100).toFixed(1)) : 0;
+
+  const totalSyncDoc =
+    range.mode === 'day'
+      ? dataMetrics?.updatedSummary?.distinctByKind?.document || 0
+      : finalBuckets.reduce((s, b) => s + b.syncDoc, 0);
+  const totalSyncChat =
+    range.mode === 'day'
+      ? dataMetrics?.updatedSummary?.distinctByKind?.chat || 0
+      : finalBuckets.reduce((s, b) => s + b.syncChat, 0);
+  const totalSyncMeet =
+    range.mode === 'day'
+      ? dataMetrics?.updatedSummary?.distinctByKind?.meeting || 0
+      : finalBuckets.reduce((s, b) => s + b.syncMeet, 0);
+  const totalSyncManual =
+    range.mode === 'day'
+      ? dataMetrics?.updatedSummary?.distinctByKind?.manual || 0
+      : finalBuckets.reduce((s, b) => s + b.syncManual, 0);
+  const totalSync =
+    range.mode === 'day'
+      ? dataMetrics?.updatedSummary?.distinctTotal || 0
+      : finalBuckets.reduce((s, b) => s + b.syncTotal, 0);
+
+  const agentsRank = [...agentStatsMap.values()]
+    .map(a => ({
+      ...a,
+      pct: totalTokens > 0 ? Number(((a.tokens / totalTokens) * 100).toFixed(1)) : 0,
+    }))
+    .sort((a, b) => b.tokens - a.tokens || b.runs - a.runs);
+
+  const activeAgentsCount = agentsRank.filter(a => a.active).length;
+
+  // 4. Ontologies, automation status, and core To-Do aggregation
+  const ontologies = store.snapshot.records
+    .filter(r => r.kind === 'ontology')
+    .map(r => ({ id: r.id, name: r.name }));
+  const syncSettings = dataMetrics?.syncSettings || null;
+  const followUp = syncSettings?.ontologyFollowUp || {};
+  const primaryOntology =
+    ontologies.find(o => o.id === followUp.ontologyId) || ontologies[0] || null;
+  const primaryPolicy = primaryOntology
+    ? store.publicationPolicy(primaryOntology.id) || { enabled: 0, overviewEnabled: false }
+    : { enabled: 0, overviewEnabled: false };
+  const coordinator = directoryAgents.find(a => a.id === 'ontology-coordinator');
+
+  // Pending To-Do counts & representative items
+  let decisionCount = 0;
+  let evidenceCount = 0;
+  const todoItems = [];
+
+  for (const ont of ontologies) {
+    try {
+      const rev = currentReview(ont.id)?.value;
+      if (!rev) continue;
+      const work = rev.work || {};
+      const qList = work.questions || [];
+      const evList = work.evidenceRequests || [];
+      decisionCount += work.pendingBusinessCount ?? qList.length;
+      evidenceCount += evList.length;
+      for (const q of qList.slice(0, 3)) {
+        if (todoItems.length >= 3) break;
+        todoItems.push({
+          id: `dec-${q.id || todoItems.length}`,
+          type: 'decision',
+          tag: '本体裁决',
+          target: ont.name,
+          title: q.title || q.question || '待确认业务分歧',
+          route: `#module=agents&view=agents&ontology=${encodeURIComponent(ont.id)}&status=decision`,
+        });
+      }
+    } catch {}
+  }
+
+  // Partial (3-round review waiting for directed handling)
+  const partialRows = db
+    .prepare(
+      "SELECT id, ontology, updated_at, payload FROM agent_runs WHERE status='partial' ORDER BY updated_at DESC LIMIT 50"
+    )
+    .all();
+  const partialCount = partialRows.length;
+  if (partialRows.length && todoItems.length < 4) {
+    const first = partialRows[0];
+    const p = safeJson(first.payload) || {};
+    const ontName = ontologies.find(o => o.id === first.ontology)?.name || first.ontology;
+    todoItems.push({
+      id: `par-${first.id}`,
+      type: 'partial',
+      tag: '三轮待定向',
+      target: ontName,
+      title: p.title || `任务 #${first.id.slice(0, 8)} ${p.phase || '等待定向处理'}`,
+      route: `#module=agents&view=agents&ontology=${encodeURIComponent(first.ontology)}&runId=${encodeURIComponent(first.id)}`,
+    });
+  }
+
+  // Roster leads
+  const orgBooks = dataMetrics?.orgBooks || {
+    total: 0,
+    autoFollowCount: 0,
+    pendingLeadsCount: 0,
+    books: [],
+  };
+  if (orgBooks.pendingLeadsCount > 0 && todoItems.length < 5) {
+    const bookName = orgBooks.books[0]?.name || '组织与分工名册';
+    todoItems.push({
+      id: 'roster-leads',
+      type: 'roster',
+      tag: '名册线索',
+      target: bookName,
+      title: `新识别 ${orgBooks.pendingLeadsCount} 条分工/接口人线索待核对`,
+      route: '#module=people&view=orgbooks',
+    });
+  }
+
+  const activeProjectsCount = projects?.list
+    ? projects.list().filter(p => p.status === '进行中').length
+    : 0;
+
+  const sourceHealth = dataMetrics?.sourceHealth || {
+    total: 0,
+    newVersionCount: 0,
+    gapCount: 0,
+    gapBreakdown: { readability: 0, document_comments: 0, document_attachments: 0, other: 0 },
+    newVersionTitles: [],
+    kinds: [],
+  };
+
+  const overview = {
+    range,
+    dataUnavailable,
+    totals: {
+      syncTotal: totalSync,
+      syncDoc: totalSyncDoc,
+      syncChat: totalSyncChat,
+      syncMeet: totalSyncMeet,
+      syncManual: totalSyncManual,
+      runs: finalBuckets.reduce((s, b) => s + b.runs, 0),
+      runStatusCounts,
+      activeAgents: activeAgentsCount,
+      totalAgents: directoryAgents.length,
+      totalTokens,
+      cachedInputTokens: totalCached,
+      outputTokens: totalOutput,
+      freshTokens,
+      cachePct,
+      activeProjectsCount,
+    },
+    sourceHealth,
+    automation: {
+      syncSettings,
+      ontologies,
+      scheduleLabel: formatScheduleText(syncSettings),
+      scheduleEnabled: Boolean(syncSettings?.schedule?.global?.enabled),
+      step2Enabled: Boolean(followUp.enabled),
+      step2OntologyId: primaryOntology?.id || null,
+      step2OntologyName: primaryOntology?.name || '未绑定本体',
+      primaryOntologyName: primaryOntology?.name || '默认业务本体',
+      generation: store.publication().generation || 0,
+      concurrencyLimit: coordinator?.rules?.concurrencyLimit || 8,
+      deferPendingGaps: followUp.deferPendingGaps !== false,
+      autoPublishEnabled: Boolean(primaryPolicy.enabled),
+      overviewAutoEnabled: Boolean(primaryPolicy.overviewEnabled),
+      orgBooks,
+    },
+    buckets: finalBuckets,
+    agentsRank,
+    todos: {
+      counts: {
+        decision: decisionCount,
+        partial: partialCount,
+        evidence: evidenceCount,
+        roster: orgBooks.pendingLeadsCount,
+        total: decisionCount + partialCount + evidenceCount + orgBooks.pendingLeadsCount,
+      },
+      items: todoItems.slice(0, 5),
+    },
+  };
+
+  const rKey = range.mode === 'day' ? `day:${range.date}` : `summary:${range.start}_${range.end}`;
+  const savedReport = readHomeReport(rKey, { db });
+  overview.report = {
+    key: rKey,
+    saved: Boolean(savedReport),
+    updatedAt: savedReport?.updatedAt || null,
+    markdown: savedReport?.markdown ?? buildDefaultReportMarkdown(overview),
+  };
+
+  return overview;
+}
+
+export function readHomeReport(key, { db }) {
+  if (!REPORT_KEY_RE.test(String(key || ''))) return null;
+  if (!tableExists(db, 'agent_meta')) return null;
+  const raw = db
+    .prepare('SELECT value FROM agent_meta WHERE key=?')
+    .get('home:report:' + key)?.value;
+  return safeJson(raw);
+}
+
+export function saveHomeReport({ key, markdown, reset = false }, { db }) {
+  if (!REPORT_KEY_RE.test(String(key || ''))) {
+    const err = new Error('报告日期标识无效');
+    err.status = 400;
+    throw err;
+  }
+  const metaKey = 'home:report:' + key;
+  if (reset) {
+    db.prepare('DELETE FROM agent_meta WHERE key=?').run(metaKey);
+    return { key, saved: false, updatedAt: null };
+  }
+  const text = String(markdown ?? '');
+  if (text.length > MAX_REPORT_LENGTH) {
+    const err = new Error('报告内容超出长度上限');
+    err.status = 400;
+    throw err;
+  }
+  const updatedAt = new Date().toISOString();
+  const payload = JSON.stringify({ markdown: text, updatedAt });
+  db.prepare(
+    'INSERT INTO agent_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'
+  ).run(metaKey, payload);
+  return { key, saved: true, updatedAt, markdown: text };
+}

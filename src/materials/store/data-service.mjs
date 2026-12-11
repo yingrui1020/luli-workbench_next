@@ -33,6 +33,7 @@ import { MaterialDerivations } from './material-derivations.mjs';
 import { MaterialOrganization } from '../organization/material-organization.mjs';
 import { MaterialRemovals } from './material-removals.mjs';
 import { MaterialConsumer } from './material-consumer.mjs';
+import { readHomeMetrics } from './home-metrics.mjs';
 
 import { DataClient } from '../../clients/data-client.mjs';
 export { DataClient };
@@ -552,6 +553,8 @@ export async function startDataService({
       }
       if (req.method === 'GET' && url.pathname === '/v1/policies')
         return send(res, 200, { items: registry.policies() });
+      if (req.method === 'GET' && url.pathname === '/v1/home/metrics')
+        return send(res, 200, readHomeMetrics(params, { store, registry }));
       if (url.pathname === '/v1/sync-settings') {
         if (req.method === 'GET') return send(res, 200, registry.syncSettings());
         if (req.method === 'POST') return send(res, 200, registry.setSyncSettings(await body(req)));

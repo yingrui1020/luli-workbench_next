@@ -1,5 +1,6 @@
 import { createWorkbenchShell } from './workbench-shell.mjs';
 import { resolveWorkbenchRoute, canonicalWorkbenchHash } from './workbench-route.mjs';
+import { createHome } from '../home/home-workspace.mjs';
 import { createWorkbench } from '../ontology/workbench.mjs';
 import { createProjects } from '../projects/project-workspace.mjs';
 import { createCatalog } from '../materials/catalog-ui.mjs';
@@ -42,6 +43,12 @@ const catalogHost = createCatalog({
   integrated: true,
   navigate,
   onExtract: options => workbenchHost.openExtraction(options),
+});
+controllers.home = createHome({
+  app: shell.home,
+  shell,
+  navigate,
+  isActive: () => owner === 'home',
 });
 controllers.ontology = workbenchHost;
 controllers.agents = createAgents({ workbench: workbenchHost });

@@ -57,6 +57,11 @@ import {
   createStaticAssetResponder,
 } from './src/runtime/http-cache.mjs';
 import { workspaceLibrary } from './src/workbench/queries/workspace-library.mjs';
+import {
+  homeOverview,
+  readHomeReport,
+  saveHomeReport,
+} from './src/workbench/queries/home-overview.mjs';
 import { SourceRemovalService } from './src/workbench/knowledge/source-removal-service.mjs';
 import { materialRelationRecords } from './src/workbench/queries/record-relations.mjs';
 import { OntologySources } from './src/workbench/knowledge/ontology-sources.mjs';
@@ -1306,6 +1311,24 @@ const server = http.createServer(async (req, res) => {
         cursor: manifest.cursor,
         sources: manifest.sources.length,
       });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/home/overview') {
+      const overview = await homeOverview(Object.fromEntries(url.searchParams), {
+        client: dataClient,
+        store,
+        agent,
+        projects,
+        currentReview,
+      });
+      return json(res, 200, { ...overview, session: nonce });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/home/report') {
+      const key = url.searchParams.get('key') || '';
+      return json(res, 200, { key, report: readHomeReport(key, { db: agent.repo.db }) });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/home/report') {
+      const input = await body(req);
+      return json(res, 200, saveHomeReport(input || {}, { db: agent.repo.db }));
     }
     if (req.method === 'GET' && url.pathname === '/api/projects')
       return json(res, 200, { items: projects.list(), session: nonce });

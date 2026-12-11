@@ -16,6 +16,7 @@ export function migrateOntologyFilters(route) {
 }
 
 export const workbenchModules = [
+  { id: 'home', name: '工作主页', icon: 'home', sections: [] },
   {
     id: 'ontology',
     name: '本体',
@@ -63,17 +64,21 @@ export function resolveWorkbenchRoute(hash, { legacyCatalog = false } = {}) {
   const params = Object.fromEntries(new URLSearchParams(hash.replace(/^#/, '')));
   let module = params.module;
   if (!workbenchModules.some(item => item.id === module)) {
-    module = legacyCatalog
-      ? catalogModule(params.view)
-      : ['people', 'orgbooks', 'person', 'voices'].includes(params.view)
-        ? 'people'
-        : ['material', 'source', 'collections', 'collection'].includes(params.view)
-          ? 'materials'
-          : ['projects', 'agents'].includes(params.view)
-            ? params.view
-            : 'ontology';
+    const emptyRoot = !legacyCatalog && !params.module && !params.view && !params.ontology;
+    module = emptyRoot
+      ? 'home'
+      : legacyCatalog
+        ? catalogModule(params.view)
+        : ['people', 'orgbooks', 'person', 'voices'].includes(params.view)
+          ? 'people'
+          : ['material', 'source', 'collections', 'collection'].includes(params.view)
+            ? 'materials'
+            : ['projects', 'agents', 'home'].includes(params.view)
+              ? params.view
+              : 'ontology';
   }
   const defaults = {
+    home: 'home',
     ontology: 'guide',
     materials: 'library',
     people: 'people',
@@ -81,6 +86,7 @@ export function resolveWorkbenchRoute(hash, { legacyCatalog = false } = {}) {
     agents: 'agents',
   };
   let view = params.view || defaults[module];
+  if (module === 'home') view = 'home';
   if (
     module === 'materials' &&
     !['library', 'material', 'sources', 'source', 'collections', 'collection'].includes(view)

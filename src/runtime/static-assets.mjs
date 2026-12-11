@@ -35,6 +35,8 @@ const WORKBENCH_ONLY_JS = [
   'core/search.mjs',
   'core/workspace-cache.mjs',
   'core/workspace-state.mjs',
+  'home/home-workspace.mjs',
+  'home/home-charts.mjs',
   'ontology/workbench.mjs',
   'ontology/workbench-editor.mjs',
   'ontology/ontology-workspace.mjs',
@@ -75,6 +77,7 @@ const WORKBENCH_ONLY_JS = [
 ];
 
 const WORKBENCH_ONLY_CSS = [
+  'styles/home-workspace.css',
   'styles/agent-run-history.css',
   'styles/project-workspace.css',
   'styles/relation-canvas.css',
