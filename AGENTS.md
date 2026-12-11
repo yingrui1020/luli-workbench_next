@@ -20,6 +20,6 @@
 - 后续页面、组件、交互与视觉设计必须遵循[通用设计规范](docs/design/workbench-design-system.md)。先确定任务与信息层级，再选布局；当前线上样式不作为规范依据。新建或继续开发的模块须复用公共变量、控件及页头、搜索区、工作区的分层方式。全局调整同步公共变量、组件、示例与必要检查，页面不得另建一套默认样式。
 - 架构调整和新增模块遵循[工作台架构与模块边界](docs/engineering/workbench-architecture.md)，按职责放置文件，并验收受影响的资料或知识流程。
 - 开发与维护遵循[工程与协作规范](docs/engineering/project-conventions.md)。工程结构、运行和验证入口见 [README.md](README.md)（英文见 [README.en.md](README.en.md)），产品与设计入口见 [DESIGN.md](DESIGN.md)。
-- 开源主仓库固定为 `https://github.com/yingrui1020/luli-workbench_next`（远程名 `origin`，默认分支 `main`）。所有 Agent 在推送前必须通过 `npm run check`、`npm run build`、`npm run format:check`（含开源防泄漏检查），仅向 `origin main` 常规推送，严禁提交本机私有配置/数据、严禁推送本地历史存档分支（`archive/*`）或强推重写公开历史。
+- 开源主仓库固定为 `https://github.com/yingrui1020/luli-workbench_next`（远程名 `origin`，默认分支 `main`）。所有 Agent 在推送前必须通过 `npm run check`、`npm run build`、`npm run format:check`（含开源防泄漏检查），仅向 `origin main` 常规推送，严禁提交本机私有配置/数据、严禁推送本地历史存档分支（`archive/*`）或强推重写公开历史。远端主机部署与开源仓库解耦，按[工程与协作规范](docs/engineering/project-conventions.md)经本机 SSH 直推流程发布（个人主机别名与快捷命令见未入库的 `AGENTS.local.md`）。
 - 开始任务时读取同目录下可选的 `AGENTS.local.md`。该文件只保存本项目个人协作偏好与本地操作授权，不提交到 Git；缺失不阻塞任务。
 - [规范索引与迁移说明](docs/README.md)列出当前有效规范和历史材料。历史材料中的旧架构、任务分工、授权和验收状态不自动成为 next 的现行规则。

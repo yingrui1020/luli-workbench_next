@@ -87,11 +87,7 @@ export function sendCompressed(
 
 export function createStaticAssetResponder(
   baseDir,
-  {
-    defaultHeaders = {},
-    cacheControl = 'public, max-age=300, stale-while-revalidate=86400',
-    minBytes = 1024,
-  } = {}
+  { defaultHeaders = {}, cacheControl = 'no-cache', minBytes = 1024 } = {}
 ) {
   const cache = new Map();
   return function sendStaticAsset(req, res, relativePath, contentType) {

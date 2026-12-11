@@ -88,7 +88,7 @@ test('static asset responder caches, compresses, and returns 304 on matching ETa
   assert.equal(first.status, 200);
   assert.equal(first.headers['content-encoding'], 'br');
   assert.ok(first.headers.etag);
-  assert.match(first.headers['cache-control'], /max-age=300/);
+  assert.equal(first.headers['cache-control'], 'no-cache');
   assert.equal(brotliDecompressSync(first.body).toString('utf8'), content);
 
   const second = await rawGet(port, '/app.mjs', {

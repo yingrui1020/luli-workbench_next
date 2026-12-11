@@ -62,6 +62,11 @@
 
 - 设计变量在 `public/styles/tokens.css`；控件尺寸、排版和状态在 `public/styles/controls.css`；页面在 `public/styles/styles.css` 组合布局。具体取值与交互规则统一按项目设计规范维护。
 - 本机长期服务由 `managing-local-services` 管理，状态按 next 的项目根隔离。先核对已有配置与状态，再按授权启动、停止或重启；启动后核对健康地址，不按端口结束未知进程。
+- **远端云主机部署与代码维护**：当工作台托管在远端 Linux 主机（通过本机 SSH 隧道暴露工作台与资料服务端口供浏览器和 MCP 使用）时，遵循以下维护边界：
+  1. **唯一修改源**：本机工作目录是唯一代码开发与修改源，不在远端主机直接改动业务代码。
+  2. **远端部署与 GitHub 开源仓解耦**：远端工作目录不配置 GitHub 远程地址，通过 `scripts/ops/deploy-remote.sh`（配置环境变量 `LULI_DEPLOY_HOST` 等，或由本机未入库的个人包装脚本调用）经 SSH 将本机已提交版本直推至远端私有裸仓库，自动检出、按需安装依赖、执行语法检查、按改动范围重启服务并完成健康检查，失败自动回滚到上一提交。
+  3. **公开仓库独立同步**：向公开主仓库 `origin main` 推送仍仅在本机通过 `npm run check`、`npm run build`（含 `check:opensource`）与 `npm run format:check` 后独立执行，不以远端主机中转。
+  4. **配置与数据保护**：远端的 `local.config.json`、`.private/`、运行日志、数据库与知识仓独立于代码检出目录之外或处于 Git 忽略清单内，部署不得覆盖私有配置与业务数据；具体主机别名、私钥、服务名与个人运维脚本只保存在本机用户目录与未入库的 `AGENTS.local.md` 中，不写入公开文档。
 - 前端统一由 `public/core/app.mjs` 协调路由，`workbench-shell.mjs` 创建一次公共导航、顶栏及内容承载区。`workbench.mjs` 和 `catalog-ui.mjs` 只维护各自模块内容与操作，停用时停止轮询和全局事件响应；资料接口、人员写入和本体写入边界继续独立。旧 `/materials/#…` 地址保留兼容，正式工作台统一在根地址承接。
 - 规范 Demo 只提供示例与规范阅读，不连接业务资料，也不代替实际功能验收。
 
