@@ -168,12 +168,42 @@ const gauge = (n, key, fmt) => {
 };
 const tokenHeading = 'Token（万）';
 const numericHeadings = new Set(['Agent 并发数', '耗时', '模型用时', tokenHeading]);
+const formatStampCell = value => {
+  const text = stamp(value);
+  const parts = String(text || '').split(' ');
+  if (parts.length === 2 && parts[0].includes('/')) {
+    return `<span class="rh-time-cell"><span>${e(parts[0])}</span><small>${e(parts[1])}</small></span>`;
+  }
+  return `<span class="rh-time-cell">${e(text)}</span>`;
+};
+const formatBatchSubtitle = row => {
+  const parts = [];
+  if (row.batch && row.totalCount > 0) parts.push(`${row.totalCount} 项任务`);
+  const preview = row.sourcePreview?.length
+    ? row.sourcePreview[0]
+    : row.sources?.length
+      ? row.sources[0]?.title
+      : '';
+  const totalSources = row.sourceCount || row.sources?.length || 0;
+  if (preview) {
+    parts.push(totalSources > 1 ? `${preview} 等 ${totalSources} 份` : preview);
+  } else if (totalSources > 0) {
+    parts.push(`${totalSources} 份资料`);
+  }
+  if (!parts.length) return '';
+  const summary = parts.join(' · ');
+  return `<small class="rh-batch-sub" title="${e(summary)}">${e(summary)}</small>`;
+};
 const table = (headings, body, name = '') =>
   `<div class="rh-table-wrap"><table class="rh-table ${name}"><thead><tr>${headings
-    .map(
-      label =>
-        `<th scope="col"${numericHeadings.has(label) ? ' class="rh-number"' : ''}>${label}</th>`
-    )
+    .map(label => {
+      const cls = numericHeadings.has(label)
+        ? ' class="rh-number"'
+        : label === '操作'
+          ? ' class="rh-actions-head"'
+          : '';
+      return `<th scope="col"${cls}>${label}</th>`;
+    })
     .join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
 const sourceButton = s =>
   s?.id
@@ -246,15 +276,16 @@ function list(state, tools, extra) {
       ];
       const progress =
         live && row.totalCount != null ? `进行中（${row.doneCount ?? 0}/${row.totalCount}）` : null;
-      return `<tr><td>${b(e(row.title || '执行记录'), action, attrs, 'content-link')}</td>
-      <td>${e(row.triggerLabel || (row.replay ? '隔离回放' : '单次运行'))}</td>
-      <td><div class="agent-identity-group">${participants
+      const subtitle = formatBatchSubtitle(row);
+      return `<tr><td class="rh-title-cell">${b(e(row.title || '执行记录'), action, attrs, 'content-link')}${subtitle}</td>
+      <td class="rh-source-col">${e(row.triggerLabel || (row.replay ? '隔离回放' : '单次运行'))}</td>
+      <td class="rh-agents-col"><div class="agent-identity-group">${participants
         .map(person => agentIdentity(resolveAgentIdentity(state, person, live), { usage: person }))
         .join('')}</div></td>
       <td class="rh-number">${e(row.concurrency ?? (row.batch ? '—' : 1))}</td>
-      <td>${runStatus(row.status, progress)}</td><td>${e(stamp(row.createdAt))}</td>
+      <td>${runStatus(row.status, progress)}</td><td>${formatStampCell(row.createdAt)}</td>
       <td class="rh-number">${duration(row.durationMs)}</td><td class="rh-number">${wan(row.totalTokens ?? row.totals?.tokens)}</td>
-      <td class="rh-actions">${
+      <td class="rh-actions"><div class="rh-actions-group">${
         row.firstDecisionId
           ? b(
               '去确认',
@@ -281,20 +312,29 @@ function list(state, tools, extra) {
               'inline-action danger'
             )
           : ''
-      }${b('详情', action, attrs, 'inline-action')}
-        ${row.batch && live ? b('停止', 'history-stop-batch', attrs, 'inline-action danger') : ''}</td></tr>`;
+      }${b('详情', action, attrs, 'inline-action')}${
+        row.batch && live ? b('停止', 'history-stop-batch', attrs, 'inline-action danger') : ''
+      }</div></td></tr>`;
     })
     .join('');
   const openDecisions = state.runIssues?.decisions || [];
   const openPublishables = state.runIssues?.publishables || [];
   const openSystems = state.runIssues?.systems || [];
   const policy = state.publicationPolicy || state.data?.publicationPolicy || null;
+  const policyTip = policy?.error
+    ? `自动发布已开启，最近提示：${policy.error}（点击配置规则）`
+    : '点击配置审查后自动发布规则';
+  const policyTone = policy?.enabled
+    ? policy?.error
+      ? ' is-warning'
+      : ' is-enabled'
+    : ' is-disabled';
   const policyPill = policy
     ? b(
         policy.enabled ? '自动发布：已开启' : '自动发布：已关闭',
         'agent-detail',
-        'data-id="independent-reviewer" title="点击配置审查后自动发布规则"',
-        'inline-action rh-policy-link'
+        `data-id="independent-reviewer" title="${e(policyTip)}"`,
+        `inline-action rh-policy-link${policyTone}`
       )
     : '';
   const quickSweep = openDecisions.length
@@ -325,6 +365,20 @@ function list(state, tools, extra) {
   ]);
   const ontologies =
     state.data.ontologies || state.data.records?.filter(r => r.kind === 'ontology') || [];
+  const secondaryActions = [quickSweep, quickPublish].filter(Boolean).join('');
+  const actionBar =
+    tools && typeof tools === 'object'
+      ? listActions({
+          tools: tools.tools || utilityButton('刷新记录', 'agent-refresh'),
+          secondary: [secondaryActions, tools.secondary || ''].filter(Boolean).join(''),
+          primary: tools.primary || '',
+        })
+      : typeof tools === 'string' && tools.includes('list-actions')
+        ? `<div class="list-actions" role="group" aria-label="列表操作">${secondaryActions}${tools}</div>`
+        : listActions({
+            tools: tools || utilityButton('刷新记录', 'agent-refresh'),
+            secondary: secondaryActions,
+          });
   return `<div class="workspace-body"><div class="rh-toolbar workspace-filter list-filter-row"><div class="rh-filter-controls">
     ${searchInput({ id: 'history-search', value: f.text, placeholder: '搜索任务批次' })}
     ${selector(
@@ -335,7 +389,7 @@ function list(state, tools, extra) {
     )}
     ${selector('history-source', sources, f.source, '触发来源')}${selector('history-status', statusOptions, f.status, '状态')}
     ${policyPill}
-    </div><div class="head-actions">${quickSweep}${quickPublish}${tools || listActions({ tools: utilityButton('刷新记录', 'agent-refresh') })}</div></div>
+    </div>${actionBar}</div>
     <section class="rh-paper rh-list">${table(
       [
         '任务批次',

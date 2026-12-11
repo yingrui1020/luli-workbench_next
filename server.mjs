@@ -525,7 +525,7 @@ function actionableIssues(ontologyId) {
       if (seenSystem.has(runId)) continue;
       let run;
       try {
-        run = agent.repo.getRun(runId);
+        run = agent.repo.getRun(runId, { includeSnapshot: false });
       } catch {
         continue;
       }
@@ -676,11 +676,15 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
   const batches = entries
     .map(batch => {
       const agents = new Map();
+      const sourceIds = new Set();
       let totalTokens = null;
       const ids = orchestrator.runIds(batch);
       const idSet = new Set(ids);
+      const runMap = new Map();
       for (const id of ids) {
-        const run = agent.repo.getRun(id);
+        const run = agent.repo.getRun(id, { includeSnapshot: false });
+        runMap.set(id, run);
+        for (const sid of run.sourceIds || []) sourceIds.add(sid);
         const kind =
           run.batchStage === 'light'
             ? 'light-verifier'
@@ -710,6 +714,12 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
         const tokens = agent.repo.tokens.summary(run).totals?.totalTokens;
         if (Number.isFinite(tokens)) totalTokens = (totalTokens || 0) + tokens;
       }
+      const sourceTitles = [];
+      for (const sid of sourceIds) {
+        if (sourceTitles.length >= 2) break;
+        const title = store.getSource(sid)?.title;
+        if (title) sourceTitles.push(title);
+      }
       const lanes = batch.lanes || [];
       const rowDecisions = allIssues.decisions.filter(d => d.runIds.some(id => idSet.has(id)));
       const rowPublishables = allIssues.publishables.filter(p => p.runId && idSet.has(p.runId));
@@ -731,6 +741,8 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
         ),
         totalTokens,
         agentIds: [...agents.values()],
+        sourceCount: sourceIds.size,
+        sourcePreview: sourceTitles,
         decisionCount: rowDecisions.length,
         publishCount: rowPublishables.length,
         systemCount: rowSystems.length,
@@ -749,7 +761,9 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
             !lane.jobs.length &&
             laneRuns.every(
               rid =>
-                !['queued', 'reading', 'running', 'waiting'].includes(agent.repo.getRun(rid).status)
+                !['queued', 'reading', 'running', 'waiting'].includes(
+                  (runMap.get(rid) || agent.repo.getRun(rid, { includeSnapshot: false })).status
+                )
             )
           );
         }).length,

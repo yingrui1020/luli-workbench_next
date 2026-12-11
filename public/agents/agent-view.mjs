@@ -47,10 +47,10 @@ export function agentView(state) {
     const extra = projects
       ? `<section class="section"><h2>项目跟进记录</h2><ul>${projects}</ul></section>`
       : '';
-    const tools = listActions({
+    const tools = {
       tools: utilityButton('刷新记录', 'agent-refresh'),
       primary: extractButton,
-    });
+    };
     return (
       header +
       `<div id="agent-panel-runs" role="tabpanel" aria-labelledby="agent-tab-runs">${historyView(state, tools, extra)}</div>`
