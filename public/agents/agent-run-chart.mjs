@@ -3,8 +3,17 @@ import { complete, stamp } from '../../src/workbench/agents/run-timing.mjs';
 export { complete, stamp };
 
 const fmt = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const intFmt = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 0 });
 export const wan = n =>
   !Number.isFinite(n) ? '未记录' : n > 0 && n < 100 ? '＜0.01' : fmt.format(n / 10000);
+export const compactWan = n =>
+  !Number.isFinite(n)
+    ? '未记录'
+    : n <= 0
+      ? '0'
+      : n < 10000
+        ? '＜1'
+        : intFmt.format(Math.round(n / 10000));
 export function duration(ms) {
   if (!Number.isFinite(ms)) return '未记录';
   const s = Math.round(ms / 1000),
@@ -13,6 +22,21 @@ export function duration(ms) {
   return [h ? h + ' 小时' : '', m ? m + ' 分' : '', s % 60 || (!h && !m) ? (s % 60) + ' 秒' : '']
     .filter(Boolean)
     .join(' ');
+}
+export function compactDuration(ms) {
+  if (!Number.isFinite(ms)) return '未记录';
+  if (ms < 60000) return '＜1 分钟';
+  const totalMins = Math.round(ms / 60000);
+  if (totalMins < 60) return `${totalMins} 分钟`;
+  if (totalMins < 24 * 60) {
+    const h = Math.floor(totalMins / 60);
+    const m = totalMins % 60;
+    return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
+  }
+  const totalHours = Math.round(ms / 3600000);
+  const d = Math.floor(totalHours / 24);
+  const h = totalHours % 24;
+  return h ? `${d} 天 ${h} 小时` : `${d} 天`;
 }
 export const roundLabel = r => (r ? '第 ' + r + ' 轮' : '轮次未记录');
 export function collect(calls, key) {

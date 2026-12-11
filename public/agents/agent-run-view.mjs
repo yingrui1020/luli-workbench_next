@@ -9,7 +9,9 @@ import {
 import {
   chart,
   wan,
+  compactWan,
   duration,
+  compactDuration,
   stamp,
   roundLabel,
   collect,
@@ -240,7 +242,8 @@ function renderRunAgentCell(state, participants, live, isBatch) {
       },
     };
   });
-  const visible = resolved.slice(0, 3);
+  const hasOverflow = resolved.length > 3;
+  const visible = hasOverflow ? resolved.slice(0, 2) : resolved;
   const overflow = resolved.length - visible.length;
   const itemsHtml = visible
     .map(({ info, usage, card }) => {
@@ -317,12 +320,18 @@ function list(state, tools, extra) {
       const progress =
         live && row.totalCount != null ? `进行中（${row.doneCount ?? 0}/${row.totalCount}）` : null;
       const subtitle = formatBatchSubtitle(row);
+      const rawDuration = row.durationMs;
+      const rawTokens = row.totalTokens ?? row.totals?.tokens;
+      const durationTitle = Number.isFinite(rawDuration)
+        ? ` title="${e(duration(rawDuration))}"`
+        : '';
+      const tokenTitle = Number.isFinite(rawTokens) ? ` title="${e(wan(rawTokens))} 万"` : '';
       return `<tr><td class="rh-title-cell">${b(e(row.title || '执行记录'), action, attrs, 'content-link')}${subtitle}</td>
       <td class="rh-source-col">${e(row.triggerLabel || (row.replay ? '隔离回放' : '单次运行'))}</td>
       <td class="rh-agents-col">${renderRunAgentCell(state, participants, live, Boolean(row.batch))}</td>
       <td class="rh-number">${e(row.concurrency ?? (row.batch ? '—' : 1))}</td>
       <td>${runStatus(row.status, progress)}</td><td>${formatStampCell(row.createdAt)}</td>
-      <td class="rh-number">${duration(row.durationMs)}</td><td class="rh-number">${wan(row.totalTokens ?? row.totals?.tokens)}</td>
+      <td class="rh-number"${durationTitle}>${compactDuration(rawDuration)}</td><td class="rh-number"${tokenTitle}>${compactWan(rawTokens)}</td>
       <td class="rh-actions"><div class="rh-actions-group">${
         row.firstDecisionId
           ? b(
@@ -1305,10 +1314,10 @@ export function createHistoryController({ state, go, render, reload, control, ro
       ['使用模型', card.model || '未记录'],
       ['推理强度', card.effort || '未记录'],
       ['本批执行', Number.isFinite(card.runs) ? `${card.runs} 次` : '—'],
-      ['消耗 Token', Number.isFinite(card.tokens) ? `${wan(card.tokens)} 万` : '未记录'],
+      ['消耗 Token', Number.isFinite(card.tokens) ? `${compactWan(card.tokens)} 万` : '未记录'],
     ];
     if (Number.isFinite(card.durationMs) && card.durationMs > 0) {
-      rows.push(['执行耗时', duration(card.durationMs)]);
+      rows.push(['执行耗时', compactDuration(card.durationMs)]);
     }
     return `<div class="rh-popover-head">${badge}${card.role ? `<p class="rh-popover-role">${e(card.role)}</p>` : ''}</div>
       <dl class="rh-popover-grid">${rows.map(([k, v]) => `<div><dt>${e(k)}</dt><dd>${e(v)}</dd></div>`).join('')}</dl>`;
@@ -1325,7 +1334,7 @@ export function createHistoryController({ state, go, render, reload, control, ro
         const meta = [
           card.model || '未记录',
           card.effort || null,
-          Number.isFinite(card.tokens) ? `${wan(card.tokens)} 万` : null,
+          Number.isFinite(card.tokens) ? `${compactWan(card.tokens)} 万` : null,
         ]
           .filter(Boolean)
           .join(' · ');

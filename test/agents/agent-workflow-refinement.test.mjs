@@ -12,6 +12,7 @@ import {
   historyIndex,
 } from '../../src/workbench/agents/agent-run-history.mjs';
 import { batchPublishDrawerView, historyView } from '../../public/agents/agent-run-view.mjs';
+import { compactDuration, compactWan } from '../../public/agents/agent-run-chart.mjs';
 import {
   adoptionPolicy,
   classifyPublishableRecords,
@@ -407,7 +408,7 @@ test('graduated auto-publish allows AI-owned non-shrinking claim enrichment whil
   assert.equal(clsShrunk.category, 'evidence_reduced');
 });
 
-test('执行记录 参与 Agent 列每行一个，超过 3 个折叠并展示丰富悬停数据', () => {
+test('执行记录 参与 Agent 列最多 3 行（超过 3 个第 3 行显示更多），耗时与 Token 精简展示', () => {
   const html = historyView({
     ontology: 'ops',
     data: { agents: [], records: [{ id: 'ops', kind: 'ontology', name: '活动运营本体' }] },
@@ -416,6 +417,8 @@ test('执行记录 参与 Agent 列每行一个，超过 3 个折叠并展示丰
         id: 'b-4agents',
         title: '多 Agent 批次',
         status: 'partial',
+        durationMs: (28 * 3600 + 4 * 60 + 48) * 1000,
+        totalTokens: 480337300,
         agentIds: [
           {
             id: 'ontology-coordinator',
@@ -451,13 +454,47 @@ test('执行记录 参与 Agent 列每行一个，超过 3 个折叠并展示丰
           },
         ],
       },
+      {
+        id: 'b-3agents',
+        title: '三 Agent 批次',
+        status: 'partial',
+        durationMs: (3 * 3600 + 18 * 60 + 14) * 1000,
+        totalTokens: 203028900,
+        agentIds: [
+          { id: 'ontology-coordinator', name: '本体统筹 Agent' },
+          { id: 'ontology-manager', name: '本体管理 Agent' },
+          { id: 'independent-reviewer', name: '独立审查员' },
+        ],
+      },
     ],
     runIndex: [],
   });
   assert.match(html, /class="rh-agents-stack"/);
   assert.match(html, /data-rich-popover="1"/);
-  assert.match(html, /\+1 更多（共 4 个）/);
+  // 4-agent row: 2 visible agents + line 3 "+2 更多（共 4 个）"
+  assert.match(html, /\+2 更多（共 4 个）/);
+  assert.doesNotMatch(html, /\+1 更多（共 4 个）/);
   assert.doesNotMatch(html, /<span>轻量核对 Agent<\/span>/);
+  // Compact duration & integer token with exact tooltips
+  assert.match(html, /title="28 小时 4 分 48 秒">1 天 4 小时</);
+  assert.match(html, /title="3 小时 18 分 14 秒">3 小时 18 分</);
+  assert.match(html, /title="48,033\.73 万">48,034</);
+  assert.match(html, /title="20,302\.89 万">20,303</);
+
+  assert.equal(compactDuration(null), '未记录');
+  assert.equal(compactDuration(15_000), '＜1 分钟');
+  assert.equal(compactDuration(125_000), '2 分钟');
+  assert.equal(compactDuration((9 * 3600 + 8) * 1000), '9 小时');
+  assert.equal(compactDuration((23 * 3600 + 45 * 60 + 59) * 1000), '23 小时 46 分');
+  assert.equal(compactDuration((23 * 3600 + 59 * 60 + 45) * 1000), '1 天');
+  assert.equal(compactDuration((27 * 3600 + 5 * 60 + 47) * 1000), '1 天 3 小时');
+  assert.equal(compactDuration((48 * 3600 + 10 * 60) * 1000), '2 天');
+
+  assert.equal(compactWan(null), '未记录');
+  assert.equal(compactWan(0), '0');
+  assert.equal(compactWan(5000), '＜1');
+  assert.equal(compactWan(68_700), '7');
+  assert.equal(compactWan(1_684_182_500), '168,418');
 });
 
 test('waiting/stalled runs normalize to 已暂停 status badge instead of dumping raw phase prose', async t => {
