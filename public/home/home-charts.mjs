@@ -39,7 +39,7 @@ function buildTimeSvg({
   const W = 540;
   const H = 176;
   const padL = 44;
-  const padR = rightAxis ? 34 : 12;
+  const padR = rightAxis ? 42 : 12;
   const padT = 14;
   const padB = 26;
   const plotW = W - padL - padR;
@@ -132,9 +132,11 @@ export function renderUpdatesChart(buckets, mode, selectedIndex) {
   });
 }
 
-export function renderTasksChart(buckets, mode, selectedIndex, totalAgents = 6) {
+export function renderTasksChart(buckets, mode, selectedIndex, concurrencyLimit = 8) {
   const maxRuns = niceMax(Math.max(0, ...buckets.map(b => b.runs)), 4);
-  const maxAg = Math.max(1, totalAgents || 6);
+  const peakMax = Math.max(0, ...buckets.map(b => b.peakConcurrency || 0));
+  const limit = Math.max(1, concurrencyLimit || 8);
+  const maxConc = Math.max(limit, peakMax);
   return buildTimeSvg({
     chartId: 'tasks',
     buckets,
@@ -142,8 +144,11 @@ export function renderTasksChart(buckets, mode, selectedIndex, totalAgents = 6) 
     selectedIndex,
     maxVal: maxRuns,
     yFormat: v => String(Math.round(v)),
-    rightAxis: { max: maxAg, format: v => `${v}个` },
+    rightAxis: { max: maxConc, format: v => `${v}并发` },
     renderSeries({ padL, padT, plotH, colW, barW, yOf }) {
+      const plotW = colW * Math.max(1, buckets.length);
+      const limitY = (padT + plotH - (limit / maxConc) * plotH).toFixed(1);
+      const limitLine = `<line x1="${padL}" y1="${limitY}" x2="${(padL + plotW).toFixed(1)}" y2="${limitY}" stroke="var(--chart-warn)" stroke-width="1" stroke-dasharray="3 3" opacity="0.55"/>`;
       const bars = buckets
         .map((b, i) => {
           if (!b.runs) return '';
@@ -155,8 +160,9 @@ export function renderTasksChart(buckets, mode, selectedIndex, totalAgents = 6) 
         .join('');
       const pts = buckets.map((b, i) => {
         const cx = padL + (i + 0.5) * colW;
-        const cy = padT + plotH - (Math.min(maxAg, b.activeAgents) / maxAg) * plotH;
-        return [cx, cy, b.activeAgents];
+        const val = b.peakConcurrency || 0;
+        const cy = padT + plotH - (Math.min(maxConc, val) / maxConc) * plotH;
+        return [cx, cy, val];
       });
       const poly = pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
       const dots = pts
@@ -165,7 +171,7 @@ export function renderTasksChart(buckets, mode, selectedIndex, totalAgents = 6) 
             `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${val > 0 ? 3 : 2}" fill="var(--surface)" stroke="var(--chart-warn)" stroke-width="1.8"/>`
         )
         .join('');
-      return `${bars}<polyline fill="none" stroke="var(--chart-warn)" stroke-width="1.8" points="${poly}"/>${dots}`;
+      return `${limitLine}${bars}<polyline fill="none" stroke="var(--chart-warn)" stroke-width="1.8" points="${poly}"/>${dots}`;
     },
   });
 }
@@ -345,8 +351,9 @@ export function renderAgentRankPanel(agentsRank) {
   return `<div class="home-agent-list">${rows}</div>`;
 }
 
-function buildBucketTooltipHtml(bucket, totalAgents) {
-  const hasActivity = bucket.syncTotal > 0 || bucket.runs > 0 || bucket.totalTokens > 0;
+function buildBucketTooltipHtml(bucket, totalAgents, concurrencyLimit) {
+  const hasActivity =
+    bucket.syncTotal > 0 || bucket.runs > 0 || bucket.totalTokens > 0 || bucket.peakConcurrency > 0;
   const syncParts = [
     bucket.syncDoc ? `文档 ${bucket.syncDoc}` : '',
     bucket.syncChat ? `群聊 ${bucket.syncChat}` : '',
@@ -355,6 +362,8 @@ function buildBucketTooltipHtml(bucket, totalAgents) {
   ]
     .filter(Boolean)
     .join(' · ');
+  const concPct =
+    concurrencyLimit > 0 ? Math.round(((bucket.peakConcurrency || 0) / concurrencyLimit) * 100) : 0;
 
   return `<div class="home-tt-head">
       <span class="home-tt-title">${e(bucket.titleLabel)}</span>
@@ -363,7 +372,9 @@ function buildBucketTooltipHtml(bucket, totalAgents) {
     <div class="home-tt-group">
       <div class="home-tt-row"><span class="home-tt-label">资料更新</span><span class="home-tt-val">${bucket.syncTotal} 份</span></div>
       ${syncParts ? `<div class="home-tt-row"><span class="home-tt-sub-label">构成</span><span class="home-tt-val is-muted">${e(syncParts)}</span></div>` : ''}
-      <div class="home-tt-row"><span class="home-tt-label">任务 / 活跃 Agent</span><span class="home-tt-val">${bucket.runs} 次 · ${bucket.activeAgents}/${totalAgents} 个</span></div>
+      <div class="home-tt-row"><span class="home-tt-label">执行任务数</span><span class="home-tt-val">${bucket.runs} 次</span></div>
+      <div class="home-tt-row"><span class="home-tt-label">动用 Agent 实例</span><span class="home-tt-val">${bucket.agentInstances || 0} 个（${bucket.activeAgents}/${totalAgents} 类）</span></div>
+      <div class="home-tt-row"><span class="home-tt-label">同时峰值并发</span><span class="home-tt-val is-primary">${bucket.peakConcurrency || 0} / ${concurrencyLimit}（${concPct}%）</span></div>
     </div>
     <div class="home-tt-group">
       <div class="home-tt-row"><span class="home-tt-label">总 Token（含缓存）</span><span class="home-tt-val">${e(formatTokensCompact(bucket.totalTokens))}</span></div>
@@ -396,6 +407,8 @@ function positionTooltip(tip, clientX, clientY) {
 export function bindHomeChartInteractions(root, tooltip, overview, { getSelected, onSelect }) {
   const buckets = overview.buckets || [];
   const totalAgents = overview.totals?.totalAgents || 6;
+  const concurrencyLimit =
+    overview.totals?.concurrencyLimit || overview.automation?.concurrencyLimit || 8;
   let hoveredIdx = -1;
 
   function applyHighlight() {
@@ -426,7 +439,8 @@ export function bindHomeChartInteractions(root, tooltip, overview, { getSelected
     if (b) {
       if (titleEl) titleEl.textContent = b.titleLabel;
       if (syncEl) syncEl.textContent = `${b.syncTotal} 份`;
-      if (runsEl) runsEl.textContent = `${b.runs} 次 · ${b.activeAgents}/${totalAgents} 活跃`;
+      if (runsEl)
+        runsEl.textContent = `${b.runs} 次 · ${b.agentInstances || 0} Agent · 峰值并发 ${b.peakConcurrency || 0}/${concurrencyLimit}`;
       if (tokEl)
         tokEl.textContent = `${formatTokensCompact(b.totalTokens)}（非缓存 ${formatTokensCompact(b.freshTokens)}）`;
       if (drillBtn) {
@@ -445,7 +459,7 @@ export function bindHomeChartInteractions(root, tooltip, overview, { getSelected
     if (titleEl) titleEl.textContent = allLabel;
     if (syncEl) syncEl.textContent = `${t.syncTotal || 0} ${isDay ? '份' : '份次'}`;
     if (runsEl)
-      runsEl.textContent = `${t.runs || 0} 次 · ${t.activeAgents || 0}/${totalAgents} 活跃`;
+      runsEl.textContent = `${t.runs || 0} 次 · ${t.agentInstances || 0} Agent · 峰值并发 ${t.peakConcurrency || 0}/${concurrencyLimit}`;
     if (tokEl)
       tokEl.textContent = `${formatTokensCompact(t.totalTokens)}（非缓存 ${formatTokensCompact(t.freshTokens)}）`;
     if (drillBtn) drillBtn.hidden = true;
@@ -480,7 +494,7 @@ export function bindHomeChartInteractions(root, tooltip, overview, { getSelected
         hoveredIdx = idx;
         applyHighlight();
         updateFocusBar(idx);
-        tooltip.innerHTML = buildBucketTooltipHtml(b, totalAgents);
+        tooltip.innerHTML = buildBucketTooltipHtml(b, totalAgents, concurrencyLimit);
       }
       positionTooltip(tooltip, event.clientX, event.clientY);
       return;

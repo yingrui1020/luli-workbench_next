@@ -222,9 +222,9 @@ export function createHome({ app, shell, navigate, isActive }) {
         <div class="home-kpi-sub">${e(syncBreakdown)}</div>
       </a>
       <a class="home-kpi-card" href="#module=agents&view=agents">
-        <div class="home-kpi-top"><span class="home-kpi-label">执行任务 / 活跃 Agent</span><span class="home-kpi-arrow">Agent 管理 →</span></div>
-        <div class="home-kpi-value-row"><span class="home-kpi-value">${t.runs}</span><span class="home-kpi-unit">次 · ${t.activeAgents}/${t.totalAgents} 活跃</span></div>
-        <div class="home-kpi-sub">${e(auto.primaryOntologyName)} · 当前版本 G${auto.generation || 0}</div>
+        <div class="home-kpi-top"><span class="home-kpi-label">执行任务 / 峰值并发</span><span class="home-kpi-arrow">Agent 管理 →</span></div>
+        <div class="home-kpi-value-row"><span class="home-kpi-value">${t.runs}</span><span class="home-kpi-unit">次</span><span class="home-kpi-tag ${t.peakConcurrencyPct >= 85 ? 'is-warn' : 'is-info'}">峰值并发 ${t.peakConcurrency || 0}/${t.concurrencyLimit || auto.concurrencyLimit || 8}</span></div>
+        <div class="home-kpi-sub">动用 ${t.agentInstances || 0} 个 Agent 实例 · ${t.activeAgents}/${t.totalAgents} 类角色活跃</div>
       </a>
       <a class="home-kpi-card" href="#module=agents&view=agents">
         <div class="home-kpi-top"><span class="home-kpi-label">Token 消耗</span><span class="home-kpi-arrow">执行记录 →</span></div>
@@ -250,13 +250,14 @@ export function createHome({ app, shell, navigate, isActive }) {
       <a class="home-link-btn" href="#module=materials&view=collections">前往采集管理 →</a>
     </section>`;
 
+    const concLimit = t.concurrencyLimit || auto.concurrencyLimit || 8;
     const focusTitle = focusBucket ? focusBucket.titleLabel : allSummaryLabel;
     const focusSync = focusBucket
       ? `${focusBucket.syncTotal} 份`
       : `${t.syncTotal} ${isDay ? '份' : '份次'}`;
     const focusRuns = focusBucket
-      ? `${focusBucket.runs} 次 · ${focusBucket.activeAgents}/${t.totalAgents} 活跃`
-      : `${t.runs} 次 · ${t.activeAgents}/${t.totalAgents} 活跃`;
+      ? `${focusBucket.runs} 次 · ${focusBucket.agentInstances || 0} Agent · 峰值并发 ${focusBucket.peakConcurrency || 0}/${concLimit}`
+      : `${t.runs} 次 · ${t.agentInstances || 0} Agent · 峰值并发 ${t.peakConcurrency || 0}/${concLimit}`;
     const focusTokens = focusBucket
       ? `${formatTokensCompact(focusBucket.totalTokens)}（非缓存 ${formatTokensCompact(focusBucket.freshTokens)}）`
       : `${formatTokensCompact(t.totalTokens)}（非缓存 ${formatTokensCompact(t.freshTokens)}）`;
@@ -297,16 +298,16 @@ export function createHome({ app, shell, navigate, isActive }) {
       <article class="home-chart-card">
         <div class="home-chart-head">
           <div>
-            <h2 class="home-chart-title">任务数 &amp; 活跃 Agent</h2>
-            <p class="home-chart-sub">${e(axisHint)} · 柱：执行次数 / 线：活跃 Agent 数</p>
+            <h2 class="home-chart-title">任务数 &amp; 峰值并发（上限 ${concLimit}）</h2>
+            <p class="home-chart-sub">${e(axisHint)} · 柱：任务数 / 线：同时在跑 Agent 峰值</p>
           </div>
           <a class="home-link-btn" href="#module=agents&view=agents">执行记录 →</a>
         </div>
         <div class="home-chart-legend">
           <span class="home-legend-item"><span class="home-swatch c-steel"></span>执行任务数</span>
-          <span class="home-legend-item"><span class="home-swatch is-line c-warn"></span>活跃 Agent（共 ${t.totalAgents} 个）</span>
+          <span class="home-legend-item"><span class="home-swatch is-line c-warn"></span>峰值并发（虚线为上限 ${concLimit}）</span>
         </div>
-        <div class="home-svg-wrap">${renderTasksChart(buckets, state.mode, selIdx, t.totalAgents)}</div>
+        <div class="home-svg-wrap">${renderTasksChart(buckets, state.mode, selIdx, concLimit)}</div>
       </article>
 
       <article class="home-chart-card">

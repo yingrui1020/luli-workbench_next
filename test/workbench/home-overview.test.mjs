@@ -289,7 +289,12 @@ test('homeOverview combines metrics, token splits, agent ranking, todos, and rep
   assert.equal(data.dataUnavailable, false);
   assert.equal(data.totals.syncTotal, 2);
   assert.equal(data.totals.runs, 2);
+  assert.equal(data.totals.agentInstances, 3);
+  assert.equal(data.totals.peakConcurrency, 1);
+  assert.equal(data.totals.concurrencyLimit, 6);
   assert.equal(data.buckets[11].runs, 1);
+  assert.equal(data.buckets[16].agentInstances, 2);
+  assert.equal(data.buckets[16].peakConcurrency, 1);
   assert.equal(data.totals.totalTokens, 150000);
   assert.equal(data.totals.cachedInputTokens, 135000);
   assert.equal(data.totals.freshTokens, 15000);

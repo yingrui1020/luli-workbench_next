@@ -144,7 +144,7 @@ export function buildDefaultReportMarkdown(overview) {
     `| 资料更新 | ${totals.syncTotal} ${range.mode === 'day' ? '份' : '份次'} | 文档 ${totals.syncDoc} · 群聊 ${totals.syncChat} · 会议 ${totals.syncMeet}；全库共 ${sourceHealth.total} 份（新版 ${sourceHealth.newVersionCount} · 待补 ${sourceHealth.gapCount}） |`
   );
   lines.push(
-    `| 任务与 Agent | ${totals.runs} 次（${totals.activeAgents}/${totals.totalAgents} 活跃） | ${automation.primaryOntologyName || '工作台'} · 当前版本 G${automation.generation || 0} |`
+    `| 任务与并发 | ${totals.runs} 次（出动 ${totals.agentInstances} 个 Agent 实例） | 峰值并发 ${totals.peakConcurrency}/${totals.concurrencyLimit}（${totals.peakConcurrencyPct}%）· ${totals.activeAgents}/${totals.totalAgents} 类角色活跃 |`
   );
   lines.push(
     `| Token 消耗 | ${formatTokensCompact(totals.totalTokens)} | 缓存命中 ${totals.cachePct}% · 非缓存输入与输出 ${formatTokensCompact(totals.freshTokens)} |`
@@ -222,6 +222,8 @@ export async function homeOverview(
       syncManual: dbk.syncManual || 0,
       syncTotal: dbk.syncTotal || 0,
       runs: 0,
+      agentInstances: 0,
+      peakConcurrency: 0,
       activeAgentIds: new Set(),
       totalTokens: 0,
       inputTokens: 0,
@@ -264,14 +266,17 @@ export async function homeOverview(
     .all(fromUtc, toUtc);
   const runTaskType = new Map();
   const runIdsWithTurns = new Set();
+  const runAgentRoles = new Map();
+  const concurrencyIntervals = [];
+  const nowMs = now.getTime();
 
   // First aggregate exact turn-level usage from agent_usage_turns (real timestamps + exact stage!)
   if (tableExists(db, 'agent_usage_turns')) {
     const turnRows = db
       .prepare(
-        'SELECT run_id, stage, started_at, ended_at, baseline, reported FROM agent_usage_turns WHERE started_at >= ? AND started_at < ? AND reported IS NOT NULL'
+        'SELECT run_id, stage, started_at, ended_at, baseline, reported FROM agent_usage_turns WHERE started_at < ? AND COALESCE(ended_at, started_at) >= ?'
       )
-      .all(fromUtc, toUtc);
+      .all(toUtc, fromUtc);
 
     // Pre-fetch taskTypes for any run referenced by turns
     for (const r of runRows) {
@@ -280,6 +285,22 @@ export async function homeOverview(
     }
 
     for (const tr of turnRows) {
+      const agentId = stageToAgentId(tr.stage, runTaskType.get(tr.run_id));
+      let roleSet = runAgentRoles.get(tr.run_id);
+      if (!roleSet) {
+        roleSet = new Set();
+        runAgentRoles.set(tr.run_id, roleSet);
+      }
+      roleSet.add(agentId);
+
+      // Record execution interval for exact sweep-line peak concurrency
+      const startMs = Date.parse(tr.started_at);
+      const rawEndMs = tr.ended_at ? Date.parse(tr.ended_at) : Math.min(nowMs, startMs + 600000);
+      if (Number.isFinite(startMs) && Number.isFinite(rawEndMs) && rawEndMs >= startMs) {
+        concurrencyIntervals.push([startMs, Math.max(startMs + 1000, rawEndMs)]);
+      }
+
+      if (!tr.reported || tr.started_at < fromUtc || tr.started_at >= toUtc) continue;
       const delta = turnDelta(safeJson(tr.reported), safeJson(tr.baseline));
       if (!delta || delta.totalTokens <= 0) continue;
       const bj = toBeijingDayAndHour(tr.started_at || tr.ended_at);
@@ -289,7 +310,6 @@ export async function homeOverview(
       if (!bucket) continue;
 
       runIdsWithTurns.add(tr.run_id);
-      const agentId = stageToAgentId(tr.stage, runTaskType.get(tr.run_id));
       bucket.activeAgentIds.add(agentId);
       bucket.totalTokens += delta.totalTokens;
       bucket.inputTokens += delta.inputTokens;
@@ -324,6 +344,10 @@ export async function homeOverview(
     const primaryAgentId = stageToAgentId('execute', taskType);
     bucket.activeAgentIds.add(primaryAgentId);
 
+    const usedRoles = new Set(runAgentRoles.get(r.id) || []);
+    usedRoles.add(primaryAgentId);
+    bucket.agentInstances += usedRoles.size;
+
     const ag = agentStatsMap.get(primaryAgentId);
     if (ag) {
       ag.runs += 1;
@@ -337,20 +361,27 @@ export async function homeOverview(
     else if (r.status === 'failed' || r.status === 'interrupted') runStatusCounts.failed += 1;
     else runStatusCounts.other += 1;
 
-    // Fallback usage for runs that didn't record turn rows in this window
-    if (!runIdsWithTurns.has(r.id) && p.usage?.total?.totalTokens > 0) {
-      const u = p.usage.total;
-      const tot = Number(u.totalTokens || 0);
-      const inp = Number(u.inputTokens || 0);
-      const cac = Number(u.cachedInputTokens || 0);
-      const out = Number(u.outputTokens || 0);
-      bucket.totalTokens += tot;
-      bucket.inputTokens += inp;
-      bucket.cachedInputTokens += cac;
-      bucket.outputTokens += out;
-      if (primaryAgentId === 'ontology-manager') bucket.agManagerTokens += tot;
-      else bucket.agOtherTokens += tot;
-      if (ag) ag.tokens += tot;
+    // Fallback usage & concurrency for legacy runs without turn rows
+    if (!runIdsWithTurns.has(r.id)) {
+      const sMs = Date.parse(r.created_at);
+      const eMs = Date.parse(r.updated_at || r.created_at);
+      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs >= sMs) {
+        concurrencyIntervals.push([sMs, Math.max(sMs + 1000, eMs)]);
+      }
+      if (p.usage?.total?.totalTokens > 0) {
+        const u = p.usage.total;
+        const tot = Number(u.totalTokens || 0);
+        const inp = Number(u.inputTokens || 0);
+        const cac = Number(u.cachedInputTokens || 0);
+        const out = Number(u.outputTokens || 0);
+        bucket.totalTokens += tot;
+        bucket.inputTokens += inp;
+        bucket.cachedInputTokens += cac;
+        bucket.outputTokens += out;
+        if (primaryAgentId === 'ontology-manager') bucket.agManagerTokens += tot;
+        else bucket.agOtherTokens += tot;
+        if (ag) ag.tokens += tot;
+      }
     }
   }
 
@@ -392,11 +423,47 @@ export async function homeOverview(
       const bucket = bucketMap.get(key);
       if (!bucket) continue;
       bucket.runs += 1;
+      bucket.agentInstances += 1;
       bucket.activeAgentIds.add('project-agent');
+      const sMs = Date.parse(parsed?.createdAt || stamp);
+      const eMs = Date.parse(parsed?.updatedAt || stamp);
+      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs >= sMs) {
+        concurrencyIntervals.push([sMs, Math.max(sMs + 1000, eMs)]);
+      }
       if (projAg) {
         projAg.runs += 1;
         projAg.active = true;
       }
+    }
+  }
+
+  // Compute exact sweep-line peak simultaneous Agent concurrency per bucket
+  function sweepPeak(winStart, winEnd) {
+    const evs = [];
+    for (const [s, e] of concurrencyIntervals) {
+      if (e <= winStart || s >= winEnd) continue;
+      evs.push([Math.max(s, winStart), 1], [Math.min(e, winEnd), -1]);
+    }
+    if (!evs.length) return 0;
+    evs.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let cur = 0;
+    let peak = 0;
+    for (const [, delta] of evs) {
+      cur += delta;
+      if (cur > peak) peak = cur;
+    }
+    return peak;
+  }
+
+  for (const b of buckets) {
+    const [yy, mm, dd] = b.date.split('-').map(Number);
+    if (range.mode === 'day') {
+      const h = Number(b.key);
+      const hStart = Date.UTC(yy, mm - 1, dd, h, 0, 0) - BJ_OFFSET_MS;
+      b.peakConcurrency = sweepPeak(hStart, hStart + 3600000);
+    } else {
+      const dStart = Date.UTC(yy, mm - 1, dd, 0, 0, 0) - BJ_OFFSET_MS;
+      b.peakConcurrency = sweepPeak(dStart, dStart + 86400000);
     }
   }
 
@@ -416,6 +483,8 @@ export async function homeOverview(
       syncManual: b.syncManual,
       syncTotal: b.syncTotal,
       runs: b.runs,
+      agentInstances: b.agentInstances,
+      peakConcurrency: b.peakConcurrency,
       activeAgents: b.activeAgentIds.size,
       totalTokens: b.totalTokens,
       inputTokens: b.inputTokens,
@@ -478,6 +547,13 @@ export async function homeOverview(
     ? store.publicationPolicy(primaryOntology.id) || { enabled: 0, overviewEnabled: false }
     : { enabled: 0, overviewEnabled: false };
   const coordinator = directoryAgents.find(a => a.id === 'ontology-coordinator');
+  const concurrencyLimit = Math.max(
+    1,
+    Number(coordinator?.rules?.concurrencyLimit) || Number(agent?.concurrency) || 8
+  );
+  const totalAgentInstances = finalBuckets.reduce((s, b) => s + b.agentInstances, 0);
+  const peakConcurrency = Math.max(0, ...finalBuckets.map(b => b.peakConcurrency));
+  const peakConcurrencyPct = Math.round((peakConcurrency / concurrencyLimit) * 100);
 
   // Pending To-Do counts & representative items — single source of truth from actionableIssues() + org_leads
   const ontNameById = new Map(ontologies.map(o => [o.id, o.name]));
@@ -570,6 +646,10 @@ export async function homeOverview(
       syncMeet: totalSyncMeet,
       syncManual: totalSyncManual,
       runs: finalBuckets.reduce((s, b) => s + b.runs, 0),
+      agentInstances: totalAgentInstances,
+      peakConcurrency,
+      concurrencyLimit,
+      peakConcurrencyPct,
       runStatusCounts,
       activeAgents: activeAgentsCount,
       totalAgents: directoryAgents.length,
@@ -591,7 +671,7 @@ export async function homeOverview(
       step2OntologyName: primaryOntology?.name || '未绑定本体',
       primaryOntologyName: primaryOntology?.name || '默认业务本体',
       generation: store.publication().generation || 0,
-      concurrencyLimit: coordinator?.rules?.concurrencyLimit || 8,
+      concurrencyLimit,
       deferPendingGaps: followUp.deferPendingGaps !== false,
       autoPublishEnabled: Boolean(primaryPolicy.enabled),
       overviewAutoEnabled: Boolean(primaryPolicy.overviewEnabled),
