@@ -658,20 +658,16 @@ export class KnowledgeAgent extends AgentRuntime {
   }
 
   async control(id, input) {
-    if (
-      ['continue', 'instruct', 'review-partial'].includes(input.action) &&
-      this.repo.getRun(id).revokedMaterial
-    )
+    let run = this.repo.getRun(id);
+    if (['continue', 'instruct', 'review-partial'].includes(input.action) && run.revokedMaterial)
       throw new AppError('本轮使用的材料已撤销，请新建提炼任务', 409);
     if (
       ['continue', 'review-partial'].includes(input.action) &&
-      (this.repo.getRun(id).legacy ||
-        (this.repo.getRun(id).epoch || 0) !==
-          (this.store.snapshot.records.find(r => r.id === this.repo.getRun(id).ontologyId)?.epoch ||
-            0))
+      (run.legacy ||
+        (run.epoch || 0) !==
+          (this.store.snapshot.records.find(r => r.id === run.ontologyId)?.epoch || 0))
     )
       throw new AppError('这次任务属于已重建的试验架构，请新建任务');
-    let run = this.repo.getRun(id);
     if (input.action === 'stop' && run.batchId && this.orchestrator && !input._fromBatch) {
       this.orchestrator.stopLaneForRun(run.batchId, id);
     }

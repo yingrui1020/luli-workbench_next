@@ -1360,7 +1360,7 @@ export class BatchOrchestrator {
         this.repo.updateBatch(id, { wrapRunId: wrap.id });
         return;
       }
-      const wrap = batch.wrapRunId && this.repo.getRun(batch.wrapRunId);
+      const wrap = batch.wrapRunId && this.repo.getRun(batch.wrapRunId, { includeSnapshot: false });
       if (running.has(wrap?.status)) return;
       const outcomes = lanes.flatMap(lane => {
         const escalated = new Set(lane.escalatedRunIds || []);
@@ -1369,7 +1369,7 @@ export class BatchOrchestrator {
           : lane.currentRunId
             ? [lane.currentRunId]
             : [];
-        return ids.map(rid => this.repo.getRun(rid).status);
+        return ids.map(rid => this.repo.getRun(rid, { includeSnapshot: false }).status);
       });
       const hasHeldJobs = lanes.some(lane => (lane.jobs?.length || 0) > 0);
       const status =
