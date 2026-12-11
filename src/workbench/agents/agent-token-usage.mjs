@@ -40,7 +40,8 @@ export class TokenLedger {
       history INTEGER NOT NULL,PRIMARY KEY(run_id,thread_id,turn_id));
       CREATE TABLE IF NOT EXISTS agent_usage_reports(
         run_id TEXT NOT NULL,thread_id TEXT NOT NULL,turn_id TEXT NOT NULL,cumulative INTEGER NOT NULL,
-        reported_at TEXT NOT NULL,usage TEXT NOT NULL,PRIMARY KEY(run_id,thread_id,turn_id,cumulative))`);
+        reported_at TEXT NOT NULL,usage TEXT NOT NULL,PRIMARY KEY(run_id,thread_id,turn_id,cumulative));
+      CREATE INDEX IF NOT EXISTS agent_usage_turns_window ON agent_usage_turns(started_at,ended_at,run_id,stage)`);
     if (
       !db
         .prepare('PRAGMA table_info(agent_usage_turns)')

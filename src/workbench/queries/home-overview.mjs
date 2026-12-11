@@ -253,15 +253,20 @@ export async function homeOverview(
     ])
   );
 
-  // Map runId -> taskType & metadata
+  // Covering-index friendly scalar query: avoids reading multi-MB payload blobs from agent_runs
   const runRows = db
     .prepare(
-      'SELECT id, ontology, status, created_at, updated_at, payload FROM agent_runs WHERE updated_at >= ? AND created_at < ?'
+      "SELECT id, status, created_at, updated_at, json_extract(payload, '$.taskType') AS task_type FROM agent_runs WHERE updated_at >= ? AND created_at < ?"
     )
     .all(fromUtc, toUtc);
   const runTaskType = new Map();
+  for (const r of runRows) {
+    runTaskType.set(r.id, r.task_type || 'extract');
+  }
   const runIdsWithTurns = new Set();
   const runAgentRoles = new Map();
+  const reviewRunIds = new Set();
+  const coordRunIds = new Set();
   const concurrencyIntervals = [];
   const nowMs = now.getTime();
 
@@ -272,12 +277,6 @@ export async function homeOverview(
         'SELECT run_id, stage, started_at, ended_at, baseline, reported FROM agent_usage_turns WHERE started_at < ? AND COALESCE(ended_at, started_at) >= ?'
       )
       .all(toUtc, fromUtc);
-
-    // Pre-fetch taskTypes for any run referenced by turns
-    for (const r of runRows) {
-      const p = safeJson(r.payload) || {};
-      runTaskType.set(r.id, p.taskType || 'extract');
-    }
 
     for (const tr of turnRows) {
       const agentId = stageToAgentId(tr.stage, runTaskType.get(tr.run_id));
@@ -293,6 +292,11 @@ export async function homeOverview(
       const rawEndMs = tr.ended_at ? Date.parse(tr.ended_at) : Math.min(nowMs, startMs + 600000);
       if (Number.isFinite(startMs) && Number.isFinite(rawEndMs) && rawEndMs >= startMs) {
         concurrencyIntervals.push([startMs, Math.max(startMs + 1000, rawEndMs)]);
+      }
+
+      if (tr.started_at >= fromUtc && tr.started_at < toUtc) {
+        if (tr.stage === 'review') reviewRunIds.add(tr.run_id);
+        else if (tr.stage === 'prep' || tr.stage === 'wrap') coordRunIds.add(tr.run_id);
       }
 
       if (!tr.reported || tr.started_at < fromUtc || tr.started_at >= toUtc) continue;
@@ -323,10 +327,10 @@ export async function homeOverview(
     }
   }
 
-  // Count runs per bucket & handle legacy runs without turn rows
+  // Count runs per bucket & collect only legacy runs lacking turn rows for targeted fallback
   const runStatusCounts = { completed: 0, running: 0, queued: 0, partial: 0, failed: 0, other: 0 };
+  const legacyRunEntries = [];
   for (const r of runRows) {
-    const p = safeJson(r.payload) || {};
     const stamp = r.updated_at || r.created_at;
     const bj = toBeijingDayAndHour(stamp);
     if (!bj) continue;
@@ -335,7 +339,7 @@ export async function homeOverview(
     if (!bucket) continue;
 
     bucket.runs += 1;
-    const taskType = p.taskType || 'extract';
+    const taskType = r.task_type || 'extract';
     const primaryAgentId = stageToAgentId('execute', taskType);
     bucket.activeAgentIds.add(primaryAgentId);
 
@@ -356,52 +360,52 @@ export async function homeOverview(
     else if (r.status === 'failed' || r.status === 'interrupted') runStatusCounts.failed += 1;
     else runStatusCounts.other += 1;
 
-    // Fallback usage & concurrency for legacy runs without turn rows
     if (!runIdsWithTurns.has(r.id)) {
       const sMs = Date.parse(r.created_at);
       const eMs = Date.parse(r.updated_at || r.created_at);
       if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs >= sMs) {
         concurrencyIntervals.push([sMs, Math.max(sMs + 1000, eMs)]);
       }
-      if (p.usage?.total?.totalTokens > 0) {
-        const u = p.usage.total;
-        const tot = Number(u.totalTokens || 0);
-        const inp = Number(u.inputTokens || 0);
-        const cac = Number(u.cachedInputTokens || 0);
-        const out = Number(u.outputTokens || 0);
-        bucket.totalTokens += tot;
-        bucket.inputTokens += inp;
-        bucket.cachedInputTokens += cac;
-        bucket.outputTokens += out;
-        if (primaryAgentId === 'ontology-manager') bucket.agManagerTokens += tot;
-        else bucket.agOtherTokens += tot;
-        if (ag) ag.tokens += tot;
-      }
+      legacyRunEntries.push({ id: r.id, bucket, primaryAgentId, ag });
     }
   }
 
-  // Also count review turns into independent-reviewer runs count
-  if (tableExists(db, 'agent_usage_turns')) {
-    const revRuns = db
+  // Targeted fallback usage read ONLY for legacy runs without agent_usage_turns
+  if (legacyRunEntries.length > 0) {
+    const placeholders = legacyRunEntries.map(() => '?').join(',');
+    const usageRows = db
       .prepare(
-        "SELECT COUNT(DISTINCT run_id) AS c FROM agent_usage_turns WHERE stage='review' AND started_at >= ? AND started_at < ?"
+        `SELECT id, json_extract(payload, '$.usage.total') AS usage_total FROM agent_runs WHERE id IN (${placeholders})`
       )
-      .get(fromUtc, toUtc)?.c;
-    const revAg = agentStatsMap.get('independent-reviewer');
-    if (revAg && revRuns > 0) {
-      revAg.runs = revRuns;
-      revAg.active = true;
+      .all(...legacyRunEntries.map(item => item.id));
+    const usageById = new Map(usageRows.map(row => [row.id, safeJson(row.usage_total)]));
+    for (const item of legacyRunEntries) {
+      const u = usageById.get(item.id);
+      if (!u || !(u.totalTokens > 0)) continue;
+      const tot = Number(u.totalTokens || 0);
+      const inp = Number(u.inputTokens || 0);
+      const cac = Number(u.cachedInputTokens || 0);
+      const out = Number(u.outputTokens || 0);
+      item.bucket.totalTokens += tot;
+      item.bucket.inputTokens += inp;
+      item.bucket.cachedInputTokens += cac;
+      item.bucket.outputTokens += out;
+      if (item.primaryAgentId === 'ontology-manager') item.bucket.agManagerTokens += tot;
+      else item.bucket.agOtherTokens += tot;
+      if (item.ag) item.ag.tokens += tot;
     }
-    const coordRuns = db
-      .prepare(
-        "SELECT COUNT(DISTINCT run_id) AS c FROM agent_usage_turns WHERE stage IN ('prep','wrap') AND started_at >= ? AND started_at < ?"
-      )
-      .get(fromUtc, toUtc)?.c;
-    const coordAg = agentStatsMap.get('ontology-coordinator');
-    if (coordAg && coordRuns > 0) {
-      coordAg.runs = coordRuns;
-      coordAg.active = true;
-    }
+  }
+
+  // Record review & coordinator run counts computed in the single turn pass above
+  const revAg = agentStatsMap.get('independent-reviewer');
+  if (revAg && reviewRunIds.size > 0) {
+    revAg.runs = reviewRunIds.size;
+    revAg.active = true;
+  }
+  const coordAg = agentStatsMap.get('ontology-coordinator');
+  if (coordAg && coordRunIds.size > 0) {
+    coordAg.runs = coordRunIds.size;
+    coordAg.active = true;
   }
 
   // Include project follow-up runs if present (timestamps live inside JSON body)

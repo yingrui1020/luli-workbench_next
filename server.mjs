@@ -1096,6 +1096,9 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
   };
 }
 
+const homeOverviewCache = new Map();
+let homeReportRevision = 0;
+
 const server = http.createServer(async (req, res) => {
   res.req = req;
   res.startedAt = performance.now();
@@ -1414,7 +1417,15 @@ const server = http.createServer(async (req, res) => {
       });
     }
     if (req.method === 'GET' && url.pathname === '/api/home/overview') {
-      const overview = await homeOverview(Object.fromEntries(url.searchParams), {
+      const params = Object.fromEntries(url.searchParams);
+      const bypassCache = params.refresh === '1';
+      const cacheKey = `${workspaceRevision()}|r${homeReportRevision}|${params.mode || 'day'}|${params.date || ''}|${params.start || ''}|${params.end || ''}`;
+      const nowMs = Date.now();
+      const cached = !bypassCache ? homeOverviewCache.get(cacheKey) : null;
+      if (cached && nowMs - cached.at < 15000) {
+        return json(res, 200, cached.payload);
+      }
+      const overview = await homeOverview(params, {
         client: dataClient,
         store,
         agent,
@@ -1422,7 +1433,14 @@ const server = http.createServer(async (req, res) => {
         currentReview,
         actionableIssues: oid => actionableIssues(oid, { allowStaleOnAgentTick: true }),
       });
-      return json(res, 200, { ...overview, session: nonce });
+      const payload = { ...overview, session: nonce };
+      if (!overview.dataUnavailable) {
+        if (homeOverviewCache.size >= 24 && !homeOverviewCache.has(cacheKey)) {
+          homeOverviewCache.delete(homeOverviewCache.keys().next().value);
+        }
+        homeOverviewCache.set(cacheKey, { at: nowMs, payload });
+      }
+      return json(res, 200, payload);
     }
     if (req.method === 'GET' && url.pathname === '/api/home/report') {
       const key = url.searchParams.get('key') || '';
@@ -1430,7 +1448,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/home/report') {
       const input = await body(req);
-      return json(res, 200, saveHomeReport(input || {}, { db: agent.repo.db }));
+      const saved = saveHomeReport(input || {}, { db: agent.repo.db });
+      homeReportRevision += 1;
+      homeOverviewCache.clear();
+      return json(res, 200, saved);
     }
     if (req.method === 'GET' && url.pathname === '/api/projects')
       return json(res, 200, { items: projects.list(), session: nonce });

@@ -151,6 +151,28 @@ function createAgentFixtureDb() {
     JSON.stringify({ taskType: 'extract', title: '示例待定向任务', phase: '三轮审查结束' })
   );
 
+  // Legacy run without usage_turns (tests targeted fallback query)
+  db.prepare(
+    'INSERT INTO agent_runs(id, ontology, status, created_at, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(
+    'run-legacy-1',
+    'ops',
+    'completed',
+    '2026-04-09T04:00:00.000Z',
+    '2026-04-09T04:05:00.000Z',
+    JSON.stringify({
+      taskType: 'extract',
+      usage: {
+        total: {
+          totalTokens: 20000,
+          inputTokens: 19000,
+          cachedInputTokens: 15000,
+          outputTokens: 1000,
+        },
+      },
+    })
+  );
+
   // Execute turn at 16:10 Beijing (08:10 UTC)
   db.prepare(
     'INSERT INTO agent_usage_turns(run_id, stage, started_at, ended_at, baseline, reported) VALUES (?, ?, ?, ?, ?, ?)'
@@ -337,6 +359,9 @@ test('homeOverview combines metrics, token splits, agent ranking, todos, and rep
     new Date('2026-04-10T12:00:00.000Z')
   );
   assert.equal(summary30.buckets.length, 30);
+  const apr9 = summary30.buckets.find(b => b.key === '2026-04-09');
+  assert.equal(apr9.runs, 1);
+  assert.equal(apr9.totalTokens, 20000);
   assert.match(buildDefaultReportMarkdown(summary30), /共 30 天/);
 });
 

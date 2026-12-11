@@ -51,8 +51,10 @@ export function createHome({ app, shell, navigate, isActive }) {
     error: '',
   };
   let overview = null;
+  let lastRenderSig = '';
   let session = '';
   let epoch = 0;
+  let inFlight = null;
   let unbindCharts = null;
   let activeEditor = null;
   let tooltipEl = null;
@@ -97,7 +99,27 @@ export function createHome({ app, shell, navigate, isActive }) {
     return data;
   }
 
-  async function loadOverview({ signal } = {}) {
+  function overviewSignature(data) {
+    if (!data) return '';
+    const { session: _s, ...rest } = data;
+    try {
+      return JSON.stringify(rest);
+    } catch {
+      return '';
+    }
+  }
+
+  async function loadOverview({ signal, refresh = false } = {}) {
+    if (inFlight) {
+      inFlight.abort();
+      inFlight = null;
+    }
+    const localAbort = new AbortController();
+    inFlight = localAbort;
+    if (signal) {
+      if (signal.aborted) localAbort.abort();
+      else signal.addEventListener('abort', () => localAbort.abort(), { once: true });
+    }
     const token = ++epoch;
     state.loading = true;
     state.error = '';
@@ -106,15 +128,23 @@ export function createHome({ app, shell, navigate, isActive }) {
         ? new URLSearchParams({ mode: 'day', date: state.date })
         : new URLSearchParams({ mode: 'summary', start: state.start, end: state.end });
     const cacheKey = 'home:overview:' + qs.toString();
-    const cached = getMemoryCache(cacheKey);
-    if (cached?.data && !overview) {
+    const cached = !refresh ? getMemoryCache(cacheKey) : null;
+    let showedCached = false;
+    if (cached?.data) {
       overview = cached.data;
       session = overview.session || session;
-      state.reportDraft = overview.report?.markdown || '';
-      render();
+      state.selectedIndex = defaultSelectedIndex(overview.buckets || []);
+      if (!state.editingReport) state.reportDraft = overview.report?.markdown || '';
+      const sig = overviewSignature(overview);
+      if (sig !== lastRenderSig) {
+        lastRenderSig = sig;
+        render();
+      }
+      showedCached = true;
     }
+    if (refresh) qs.set('refresh', '1');
     try {
-      const data = await apiGet('/api/home/overview?' + qs, signal);
+      const data = await apiGet('/api/home/overview?' + qs, localAbort.signal);
       if (token !== epoch || !isActive()) return;
       overview = data;
       setMemoryCache(cacheKey, { data });
@@ -125,16 +155,25 @@ export function createHome({ app, shell, navigate, isActive }) {
         state.start = data.range.start;
         state.end = data.range.end;
       }
-      state.selectedIndex = defaultSelectedIndex(data.buckets || []);
       state.loading = false;
-      state.editingReport = false;
-      state.reportDraft = data.report?.markdown || '';
-      render();
+      const nextSig = overviewSignature(data);
+      const changed = !showedCached || nextSig !== lastRenderSig;
+      if (changed) {
+        state.selectedIndex = defaultSelectedIndex(data.buckets || []);
+        if (!state.editingReport) state.reportDraft = data.report?.markdown || '';
+        lastRenderSig = nextSig;
+        render();
+      }
     } catch (error) {
       if (error.name === 'AbortError' || token !== epoch) return;
       state.loading = false;
-      state.error = error.message || '暂时无法加载工作主页数据';
-      render();
+      if (!showedCached) {
+        state.error = error.message || '暂时无法加载工作主页数据';
+        lastRenderSig = '';
+        render();
+      }
+    } finally {
+      if (inFlight === localAbort) inFlight = null;
     }
   }
 
@@ -523,7 +562,7 @@ export function createHome({ app, shell, navigate, isActive }) {
       state.savingReport = false;
       state.editingReport = false;
       toast(reset ? '已恢复自动生成内容' : '报告已保存');
-      await loadOverview();
+      await loadOverview({ refresh: true });
     } catch (error) {
       state.savingReport = false;
       toast(error.message || '保存失败');
@@ -608,7 +647,7 @@ export function createHome({ app, shell, navigate, isActive }) {
     } else if (act === 'open-export') {
       openExportDialog();
     } else if (act === 'refresh') {
-      loadOverview();
+      loadOverview({ refresh: true });
     } else if (act === 'edit-report') {
       state.editingReport = true;
       state.reportDraft = overview?.report?.markdown || '';
@@ -658,6 +697,11 @@ export function createHome({ app, shell, navigate, isActive }) {
     },
     deactivate() {
       epoch++;
+      lastRenderSig = '';
+      if (inFlight) {
+        inFlight.abort();
+        inFlight = null;
+      }
       cleanupInteractions();
       destroyEditor();
       if (dialogEl?.open) dialogEl.close();

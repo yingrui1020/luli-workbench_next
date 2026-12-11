@@ -498,6 +498,7 @@ export class AgentRepository {
       CREATE TABLE IF NOT EXISTS agent_source_watermarks(ontology TEXT NOT NULL,source_id TEXT NOT NULL,snapshot_id TEXT,last_message_id TEXT,last_message_at TEXT,updated_at TEXT NOT NULL,PRIMARY KEY(ontology,source_id));
       CREATE TABLE IF NOT EXISTS agent_runs(id TEXT PRIMARY KEY,ontology TEXT NOT NULL,status TEXT NOT NULL,request_key TEXT UNIQUE NOT NULL,request_hash TEXT NOT NULL,payload TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,epoch INTEGER NOT NULL DEFAULT 0,legacy INTEGER NOT NULL DEFAULT 0,revoked_material INTEGER NOT NULL DEFAULT 0,archived_at TEXT NOT NULL DEFAULT '',has_distinct_review INTEGER NOT NULL DEFAULT 0,term_gaps_json TEXT NOT NULL DEFAULT '[]');
       CREATE INDEX IF NOT EXISTS agent_runs_recent ON agent_runs(ontology,created_at);
+      CREATE INDEX IF NOT EXISTS agent_runs_home_window ON agent_runs(updated_at,created_at,id,status,json_extract(payload,'$.taskType'));
       CREATE TABLE IF NOT EXISTS agent_run_events(id INTEGER PRIMARY KEY,run_id TEXT NOT NULL,type TEXT NOT NULL,text TEXT NOT NULL,payload TEXT NOT NULL,created_at TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS agent_run_events_run ON agent_run_events(run_id,id);
       CREATE TABLE IF NOT EXISTS agent_replay_history(id TEXT PRIMARY KEY,ontology TEXT NOT NULL,epoch INTEGER NOT NULL,title TEXT NOT NULL,created_at TEXT NOT NULL,body TEXT NOT NULL);
