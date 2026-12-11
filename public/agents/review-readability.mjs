@@ -391,11 +391,11 @@ export function renderDecisionBackgroundHtml(issue, { bgExpanded = false } = {})
       const paras = splitReadableParagraphs(rec.cleaned.text);
       for (const p of paras) allParas.push({ recName: rec.name, text: p });
     }
-    const maxPreviewChars = 260;
+    const maxPreviewChars = 380;
     const previewParas = [];
     let charCount = 0;
     for (const item of allParas) {
-      if (!previewParas.length || charCount + item.text.length <= maxPreviewChars) {
+      if (previewParas.length < 2 || charCount + item.text.length <= maxPreviewChars) {
         previewParas.push(item);
         charCount += item.text.length;
       } else {
