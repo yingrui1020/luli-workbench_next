@@ -568,6 +568,12 @@ function actionableIssues(ontologyId) {
         knowledgeTitle,
         identity: group.identity || null,
         description: group.description,
+        records: (group.records || []).map(rec => ({
+          id: rec.id,
+          name: rec.name,
+          text: rec.text,
+          businessObject: rec.subjectId ? currentById.get(rec.subjectId)?.name || '' : '',
+        })),
         options: Array.isArray(group.options) ? group.options : [],
         runIds,
         sources: (group.sources || []).map(resolveRef),
@@ -1319,6 +1325,7 @@ const server = http.createServer(async (req, res) => {
         agent,
         projects,
         currentReview,
+        actionableIssues,
       });
       return json(res, 200, { ...overview, session: nonce });
     }

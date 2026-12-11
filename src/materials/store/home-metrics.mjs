@@ -219,7 +219,8 @@ export function readHomeMetrics(params, { store, registry }, now = new Date()) {
   if (tableExists(db, 'org_leads')) {
     for (const row of db.prepare('SELECT payload FROM org_leads').all()) {
       const lead = JSON.parse(row.payload);
-      if (!lead.status || lead.status === 'pending' || lead.status === 'open') {
+      const st = lead.state ?? lead.status;
+      if (!st || st === 'pending' || st === 'open') {
         orgBooks.pendingLeadsCount += 1;
       }
     }

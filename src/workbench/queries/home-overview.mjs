@@ -150,7 +150,7 @@ export function buildDefaultReportMarkdown(overview) {
     `| Token 消耗 | ${formatTokensCompact(totals.totalTokens)} | 缓存命中 ${totals.cachePct}% · 非缓存输入与输出 ${formatTokensCompact(totals.freshTokens)} |`
   );
   lines.push(
-    `| 待我确认 To-Do | ${todos.counts.total} 项 | 本体裁决 ${todos.counts.decision} · 三轮待定向 ${todos.counts.partial} · 待补证 ${todos.counts.evidence} · 名册线索 ${todos.counts.roster} |`
+    `| 待我确认 To-Do | ${todos.counts.total} 项 | 业务裁决 ${todos.counts.decision} · 待发布 ${todos.counts.publish} · 异常任务 ${todos.counts.system} · 名册线索 ${todos.counts.roster} |`
   );
   lines.push('');
 
@@ -180,7 +180,7 @@ export function buildDefaultReportMarkdown(overview) {
 
 export async function homeOverview(
   params,
-  { client, store, agent, projects, currentReview },
+  { client, store, agent, projects, currentReview, actionableIssues },
   now = new Date()
 ) {
   const range = normalizeRange(params, now);
@@ -479,52 +479,48 @@ export async function homeOverview(
     : { enabled: 0, overviewEnabled: false };
   const coordinator = directoryAgents.find(a => a.id === 'ontology-coordinator');
 
-  // Pending To-Do counts & representative items
-  let decisionCount = 0;
-  let evidenceCount = 0;
+  // Pending To-Do counts & representative items — single source of truth from actionableIssues() + org_leads
+  const ontNameById = new Map(ontologies.map(o => [o.id, o.name]));
+  const issues =
+    typeof actionableIssues === 'function'
+      ? actionableIssues()
+      : { decisions: [], publishables: [], systems: [] };
+  const decisionList = Array.isArray(issues?.decisions) ? issues.decisions : [];
+  const publishList = Array.isArray(issues?.publishables) ? issues.publishables : [];
+  const systemList = Array.isArray(issues?.systems) ? issues.systems : [];
+
   const todoItems = [];
-
-  for (const ont of ontologies) {
-    try {
-      const rev = currentReview(ont.id)?.value;
-      if (!rev) continue;
-      const work = rev.work || {};
-      const qList = work.questions || [];
-      const evList = work.evidenceRequests || [];
-      decisionCount += work.pendingBusinessCount ?? qList.length;
-      evidenceCount += evList.length;
-      for (const q of qList.slice(0, 3)) {
-        if (todoItems.length >= 3) break;
-        todoItems.push({
-          id: `dec-${q.id || todoItems.length}`,
-          type: 'decision',
-          tag: '本体裁决',
-          target: ont.name,
-          title: q.title || q.question || '待确认业务分歧',
-          route: `#module=agents&view=agents&ontology=${encodeURIComponent(ont.id)}&status=decision`,
-        });
-      }
-    } catch {}
-  }
-
-  // Partial (3-round review waiting for directed handling)
-  const partialRows = db
-    .prepare(
-      "SELECT id, ontology, updated_at, payload FROM agent_runs WHERE status='partial' ORDER BY updated_at DESC LIMIT 50"
-    )
-    .all();
-  const partialCount = partialRows.length;
-  if (partialRows.length && todoItems.length < 4) {
-    const first = partialRows[0];
-    const p = safeJson(first.payload) || {};
-    const ontName = ontologies.find(o => o.id === first.ontology)?.name || first.ontology;
+  for (const d of decisionList.slice(0, 3)) {
+    if (todoItems.length >= 5) break;
     todoItems.push({
-      id: `par-${first.id}`,
-      type: 'partial',
-      tag: '三轮待定向',
-      target: ontName,
-      title: p.title || `任务 #${first.id.slice(0, 8)} ${p.phase || '等待定向处理'}`,
-      route: `#module=agents&view=agents&ontology=${encodeURIComponent(first.ontology)}&runId=${encodeURIComponent(first.id)}`,
+      id: `dec-${d.id || todoItems.length}`,
+      type: 'decision',
+      tag: '业务裁决',
+      target: ontNameById.get(d.ontologyId) || d.ontologyId || '',
+      title: d.knowledgeTitle || d.description || '待确认业务分歧',
+      route: `#module=agents&view=agents&ontology=${encodeURIComponent(d.ontologyId || 'ops')}&status=decision`,
+    });
+  }
+  for (const p of publishList.slice(0, 2)) {
+    if (todoItems.length >= 5) break;
+    todoItems.push({
+      id: `pub-${p.proposalId || p.id || todoItems.length}`,
+      type: 'publish',
+      tag: '待发布',
+      target: ontNameById.get(p.ontologyId) || p.ontologyId || '',
+      title: p.title || '待确认发布知识',
+      route: `#module=agents&view=agents&ontology=${encodeURIComponent(p.ontologyId || 'ops')}&status=publish`,
+    });
+  }
+  for (const s of systemList.slice(0, 2)) {
+    if (todoItems.length >= 5) break;
+    todoItems.push({
+      id: `sys-${s.runId || s.id || todoItems.length}`,
+      type: 'system',
+      tag: '异常任务',
+      target: ontNameById.get(s.ontologyId) || s.ontologyId || '',
+      title: s.title || s.phase || '待处理异常任务',
+      route: `#module=agents&view=agents&ontology=${encodeURIComponent(s.ontologyId || 'ops')}${s.runId ? `&runId=${encodeURIComponent(s.runId)}` : ''}`,
     });
   }
 
@@ -546,6 +542,10 @@ export async function homeOverview(
       route: '#module=people&view=orgbooks',
     });
   }
+
+  const decisionCount = decisionList.length;
+  const publishCount = publishList.length;
+  const systemCount = systemList.length;
 
   const activeProjectsCount = projects?.list
     ? projects.list().filter(p => p.status === '进行中').length
@@ -602,10 +602,10 @@ export async function homeOverview(
     todos: {
       counts: {
         decision: decisionCount,
-        partial: partialCount,
-        evidence: evidenceCount,
+        publish: publishCount,
+        system: systemCount,
         roster: orgBooks.pendingLeadsCount,
-        total: decisionCount + partialCount + evidenceCount + orgBooks.pendingLeadsCount,
+        total: decisionCount + publishCount + systemCount + orgBooks.pendingLeadsCount,
       },
       items: todoItems.slice(0, 5),
     },

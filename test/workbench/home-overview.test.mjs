@@ -76,7 +76,11 @@ function createMaterialFixtureDb() {
   );
   db.prepare('INSERT INTO org_leads(id, payload) VALUES (?, ?)').run(
     'lead-1',
-    JSON.stringify({ id: 'lead-1', bookId: 'book-1', status: 'pending' })
+    JSON.stringify({ id: 'lead-1', bookId: 'book-1', state: 'pending' })
+  );
+  db.prepare('INSERT INTO org_leads(id, payload) VALUES (?, ?)').run(
+    'lead-2',
+    JSON.stringify({ id: 'lead-2', bookId: 'book-1', state: 'dismissed' })
   );
 
   return db;
@@ -270,9 +274,15 @@ test('homeOverview combines metrics, token splits, agent ranking, todos, and rep
     },
   });
 
+  const actionableIssues = () => ({
+    decisions: [{ id: 'q1', ontologyId: 'ops', knowledgeTitle: '示例口径确认问题' }],
+    publishables: [],
+    systems: [{ id: 'sys:run-2', runId: 'run-2', ontologyId: 'ops', title: '示例待定向任务' }],
+  });
+
   const data = await homeOverview(
     { mode: 'day', date: '2026-04-10' },
-    { client, store, agent, projects: { list: () => [] }, currentReview },
+    { client, store, agent, projects: { list: () => [] }, currentReview, actionableIssues },
     new Date('2026-04-10T12:00:00.000Z')
   );
 
@@ -288,7 +298,8 @@ test('homeOverview combines metrics, token splits, agent ranking, todos, and rep
   assert.equal(data.buckets[16].agReviewTokens, 50000);
   assert.equal(data.agentsRank[0].id, 'ontology-manager');
   assert.equal(data.todos.counts.decision, 1);
-  assert.equal(data.todos.counts.partial, 1);
+  assert.equal(data.todos.counts.publish, 0);
+  assert.equal(data.todos.counts.system, 1);
   assert.equal(data.todos.counts.roster, 1);
   assert.equal(data.todos.counts.total, 3);
   assert.match(data.report.markdown, /# 工作日报 · 2026-04-10/);
