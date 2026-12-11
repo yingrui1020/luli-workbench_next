@@ -458,7 +458,13 @@ test('待确认与待发布可读性增强：清理内部编号、前置选项�
         { label: '取较高金额', description: '按评论修订口径' },
       ],
       sources: [
-        { sourceId: 's1', sourceTitle: '价格力口径表', sourceType: '表格', quote: '两者取低' },
+        {
+          sourceId: 's1',
+          sourceTitle: '价格力口径表',
+          sourceUrl: 'https://example.feishu.cn/sheets/demo123',
+          sourceType: '表格',
+          quote: '两者取低',
+        },
         { sourceId: 's2', sourceTitle: '招选规则草稿', sourceType: '文档评论', quote: '取最高' },
         { sourceId: 's3', sourceTitle: 'Seller Hub 指南', sourceType: '文档', quote: 'lower of' },
         { sourceId: 's4', sourceTitle: '补充沟通记录', sourceType: '群聊', quote: '待确认' },
@@ -470,6 +476,8 @@ test('待确认与待发布可读性增强：清理内部编号、前置选项�
   assert.match(decHtml, /商品报名价格门槛口径/);
   assert.match(decHtml, /查看原始审查记录/);
   assert.match(decHtml, /价格力口径表/);
+  assert.match(decHtml, /在飞书打开 ↗/);
+  assert.match(decHtml, /查看留痕/);
   assert.match(decHtml, /展开其余 1 条依据（共 4 条）/);
   // Decision options appear BEFORE evidence list
   assert.ok(decHtml.indexOf('请选择处理方式') < decHtml.indexOf('原文依据（4 条）'));

@@ -204,20 +204,36 @@ export function buildInlineDiffHtml(beforeText, afterText) {
   return { kind: 'changed', html, similarity, heavyRewrite };
 }
 
-function evidenceActionButton(ref) {
-  if (!ref?.sourceId) return '';
-  return b(
-    '查看原文',
-    'evidence',
-    dat('source', ref.sourceId) +
-      ' ' +
-      dat('snapshot', ref.snapshotId || '') +
-      ' ' +
-      dat('block', ref.blockId || '') +
-      ' ' +
-      dat('image', ref.imageId || ''),
-    'inline-action rh-ev-link'
-  );
+function safeExternalUrl(value) {
+  try {
+    const parsed = new URL(value);
+    return ['https:', 'http:'].includes(parsed.protocol) ? parsed.href : '';
+  } catch {
+    return '';
+  }
+}
+
+function evidenceActionsHtml(ref) {
+  const href = safeExternalUrl(ref?.sourceUrl);
+  const feishuLink = href
+    ? `<a class="inline-action rh-ev-link" href="${e(href)}" target="_blank" rel="noopener noreferrer">在飞书打开 ↗</a>`
+    : '';
+  const archiveBtn = ref?.sourceId
+    ? b(
+        '查看留痕',
+        'evidence',
+        dat('source', ref.sourceId) +
+          ' ' +
+          dat('snapshot', ref.snapshotId || '') +
+          ' ' +
+          dat('block', ref.blockId || '') +
+          ' ' +
+          dat('image', ref.imageId || ''),
+        `inline-action rh-ev-link${href ? ' muted' : ''}`
+      )
+    : '';
+  if (!feishuLink && !archiveBtn) return '';
+  return `<div class="rh-ev-actions">${feishuLink}${archiveBtn}</div>`;
 }
 
 export function renderEvidenceCard(ref, { status = '' } = {}) {
@@ -235,12 +251,16 @@ export function renderEvidenceCard(ref, { status = '' } = {}) {
       ? '<span class="rh-ev-type">图片</span>'
       : '';
   const title = ref?.sourceTitle || '引用资料';
+  const href = safeExternalUrl(ref?.sourceUrl);
+  const titleNode = href
+    ? `<a class="rh-ev-title rh-ev-title-link" href="${e(href)}" target="_blank" rel="noopener noreferrer" title="在飞书打开：${e(title)}">${e(title)}</a>`
+    : `<strong class="rh-ev-title" title="${e(title)}">${e(title)}</strong>`;
   const quoteText =
-    ref?.quote || (ref?.imageId ? '原图引用，点击右上角「查看原文」查看对应图片位置。' : '');
+    ref?.quote || (ref?.imageId ? '原图引用，可点击右上角「查看留痕」核对归档图片位置。' : '');
   return `<article class="rh-ev-card${status === 'removed' ? ' is-removed' : ''}">
     <header class="rh-ev-head">
-      <div class="rh-ev-meta">${badge}${typeTag}<strong class="rh-ev-title" title="${e(title)}">${e(title)}</strong></div>
-      ${evidenceActionButton(ref)}
+      <div class="rh-ev-meta">${badge}${typeTag}${titleNode}</div>
+      ${evidenceActionsHtml(ref)}
     </header>
     ${quoteText ? `<blockquote class="rh-ev-quote">${e(quoteText)}</blockquote>` : ''}
   </article>`;
@@ -333,7 +353,7 @@ export function renderDecisionEvidenceList(sources = [], { expanded = false } = 
         ? b('收起多余依据', 'history-refs-toggle', dat('expanded', '0'), 'rh-refs-toggle')
         : '';
   return `<section class="rh-drawer-section rh-ev-drawer-section">
-    <div class="rh-section-head"><h3>原文依据（${sources.length} 条）</h3><span class="small muted">可点右侧直接定位原文</span></div>
+    <div class="rh-section-head"><h3>原文依据（${sources.length} 条）</h3><span class="small muted">优先在飞书查阅原文，留痕快照用于核对归档位置</span></div>
     <div class="rh-ev-list">${visible.map(ref => renderEvidenceCard(ref)).join('')}</div>
     ${toggleHtml}
   </section>`;

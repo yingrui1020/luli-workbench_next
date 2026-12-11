@@ -1224,9 +1224,26 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.rh-ev-title-link {
+  text-decoration: none;
+}
+.rh-ev-title-link:hover {
+  color: var(--link);
+  text-decoration: underline;
+}
+.rh-ev-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex: none;
+}
 .rh-ev-link {
   white-space: nowrap;
   flex: none;
+  text-decoration: none;
+}
+.rh-ev-link:hover {
+  text-decoration: underline;
 }
 .rh-ev-quote {
   margin: 0;

@@ -455,9 +455,19 @@ const sourceKindLabel = {
   manual: '人工材料',
 };
 
+function safeExternalHref(value) {
+  try {
+    const parsed = new URL(value);
+    return ['https:', 'http:'].includes(parsed.protocol) ? parsed.href : '';
+  } catch {
+    return '';
+  }
+}
+
 function resolveIssueSource(store, fallbackMap, ref) {
   const src = ref?.sourceId ? store.getSource(ref.sourceId) : null;
   const sourceTitle = src?.title || fallbackMap.get(ref?.sourceId) || '引用资料';
+  const sourceUrl = safeExternalHref(src?.url);
   const baseType = sourceKindLabel[src?.kind] || '资料';
   const sourceType =
     ref?.imageId || ref?.mediaId
@@ -473,6 +483,7 @@ function resolveIssueSource(store, fallbackMap, ref) {
     quote: ref?.quote || ref?.excerpt || '',
     label: ref?.label || '',
     sourceTitle,
+    sourceUrl,
     sourceType,
   };
 }
