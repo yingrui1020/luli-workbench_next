@@ -62,3 +62,48 @@ print(json.dumps(items, ensure_ascii=False))
   assert.equal(parsed[2].ocr.lines[0].text, 'text-b.png');
   assert.equal(parsed[3].decorative, true);
 });
+
+test('supplement_source.run_ocr_batch splits large batches into bounded chunks', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luli-chunk-ocr-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const counterFile = join(dir, 'calls.log');
+  const mockBin = join(dir, 'mock-ocr');
+  writeFileSync(
+    mockBin,
+    `#!/usr/bin/env python3
+import json, pathlib, sys
+with open(${JSON.stringify(counterFile)}, 'a', encoding='utf-8') as f:
+    f.write(str(len(sys.argv) - 1) + '\\n')
+for p in sys.argv[1:]:
+    name = pathlib.Path(p).name
+    print(json.dumps({'path': p, 'ok': True, 'method': 'MockOCR', 'lines': [{'text': name, 'confidence': 0.99, 'box': [0, 0, 1, 1]}]}), flush=True)
+`
+  );
+  chmodSync(mockBin, 0o755);
+
+  const paths = [];
+  for (let i = 0; i < 5; i++) {
+    const p = join(dir, `img-${i}.png`);
+    writeFileSync(p, 'fake');
+    paths.push(p);
+  }
+  const script = `
+import json, pathlib, sys
+sys.path.insert(0, ${JSON.stringify(join(process.cwd(), 'scripts', 'collectors'))})
+import supplement_source as s
+paths = ${JSON.stringify(paths)}
+items = [{'id': str(i), 'type': 'img', 'asset': f'img-{i}.png', 'version': f'v{i}', 'width': 300, 'height': 200} for i in range(len(paths))]
+entries = [(items[i], pathlib.Path(paths[i]), 'err') for i in range(len(paths))]
+s.run_ocr_batch(entries, binary=${JSON.stringify(mockBin)}, chunk_size=2)
+print(json.dumps(items, ensure_ascii=False))
+`;
+  const output = execFileSync('python3', ['-c', script], { encoding: 'utf8' });
+  const parsed = JSON.parse(output);
+  const calls = readFileSync(counterFile, 'utf8').trim().split('\n');
+  assert.deepEqual(calls, ['2', '2', '1']);
+  assert.equal(
+    parsed.every((item, i) => item.ocr?.lines?.[0]?.text === `img-${i}.png`),
+    true
+  );
+});

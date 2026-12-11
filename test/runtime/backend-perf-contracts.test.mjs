@@ -351,3 +351,61 @@ test('ProjectStore resolves ownerName from manifest people and homeOverview emit
   assert.match(byType.system.route, /batchId=batch-3/);
   assert.match(byType.system.route, /runId=run-3/);
 });
+
+test('CollectionPipeline schedule/hasPhase/tasksMentioningSource avoid full-table scans', t => {
+  const root = mkdtempSync(join(tmpdir(), 'luli-pipeline-indexed-'));
+  const store = new DataStore(root);
+  const registry = new SourceRegistry(store);
+  const people = new PeopleStore(store);
+  const pipeline = new CollectionPipeline(store, { registry, people, automatic: false });
+  t.after(async () => {
+    await pipeline.close();
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const idx = store.db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_scoped_collection_tasks_phase'"
+    )
+    .get();
+  assert.equal(idx?.name, 'idx_scoped_collection_tasks_phase');
+
+  const s1 = registry.register({
+    kind: 'document',
+    title: '目标文档A',
+    url: 'https://example.feishu.cn/docx/docA',
+  }).source;
+  const s2 = registry.register({
+    kind: 'document',
+    title: '目标文档B',
+    url: 'https://example.feishu.cn/docx/docB',
+  }).source;
+
+  const t1 = pipeline.create({ requestId: 'req-idx-1', sourceIds: [s1.id], reason: '手动获取' });
+  const t2 = pipeline.create({ requestId: 'req-idx-2', sourceIds: [s2.id], reason: '手动获取' });
+  assert.equal(pipeline.hasPhase('queued'), true);
+  assert.equal(pipeline.hasPhase('running'), false);
+
+  const forS1 = pipeline.tasksMentioningSource(s1.id);
+  assert.deepEqual(
+    forS1.map(task => task.id),
+    [t1.id]
+  );
+  const forS2 = pipeline.tasksMentioningSource(s2.id);
+  assert.deepEqual(
+    forS2.map(task => task.id),
+    [t2.id]
+  );
+
+  // schedule() must not invoke full-table pipeline.all()
+  const originalAll = pipeline.all.bind(pipeline);
+  pipeline.all = () => {
+    throw new Error('schedule must not call full-table all()');
+  };
+  try {
+    pipeline.schedule(Date.now());
+  } finally {
+    pipeline.all = originalAll;
+  }
+});

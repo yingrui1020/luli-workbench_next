@@ -157,8 +157,29 @@ def _apply_ocr_result(item, ocr, error_message='文字识别失败，可查看�
     else:
         item.pop('decorative', None)
 
-def run_ocr_batch(entries, binary=None):
-    """Run image-ocr once for a batch of (media_dict, asset_path, error_message) tuples."""
+OCR_BATCH_CHUNK_SIZE = 16
+
+def _parse_ocr_lines(stdout_text, chunk_paths, results_by_path):
+    if isinstance(stdout_text, bytes):
+        stdout_text = stdout_text.decode('utf-8', errors='replace')
+    raw_lines = [line.strip() for line in (stdout_text or '').splitlines() if line.strip()]
+    parsed_lines = []
+    for line in raw_lines:
+        try:
+            parsed_lines.append(json.loads(line))
+        except Exception:
+            parsed_lines.append(None)
+    for idx, parsed in enumerate(parsed_lines):
+        if not isinstance(parsed, dict):
+            continue
+        path_key = parsed.get('path')
+        if isinstance(path_key, str) and path_key in chunk_paths:
+            results_by_path[path_key] = parsed
+        elif len(parsed_lines) == len(chunk_paths) and idx < len(chunk_paths):
+            results_by_path[chunk_paths[idx]] = parsed
+
+def run_ocr_batch(entries, binary=None, chunk_size=OCR_BATCH_CHUNK_SIZE):
+    """Run image-ocr in bounded chunks for a batch of (media_dict, asset_path, error_message) tuples."""
     if not entries:
         return
     ocr_bin = pathlib.Path(binary) if binary is not None else pathlib.Path(__file__).with_name('image-ocr')
@@ -176,28 +197,19 @@ def run_ocr_batch(entries, binary=None):
                 item['decorative'] = True
         return
     unique_paths = list(dict.fromkeys(str(path) for _, path, _ in entries))
+    step = max(1, int(chunk_size or OCR_BATCH_CHUNK_SIZE))
     results_by_path = {}
-    try:
-        timeout = max(120, min(600, 45 * len(unique_paths)))
-        completed = subprocess.run([str(ocr_bin), *unique_paths], capture_output=True, text=True, timeout=timeout)
-        raw_lines = [line.strip() for line in (completed.stdout or '').splitlines() if line.strip()]
-        parsed_lines = []
-        for line in raw_lines:
-            try:
-                parsed_lines.append(json.loads(line))
-            except Exception:
-                parsed_lines.append(None)
-        for idx, parsed in enumerate(parsed_lines):
-            if not isinstance(parsed, dict):
-                continue
-            path_key = parsed.get('path')
-            if isinstance(path_key, str) and path_key in unique_paths:
-                results_by_path[path_key] = parsed
-            elif len(parsed_lines) == len(unique_paths) and idx < len(unique_paths):
-                results_by_path[unique_paths[idx]] = parsed
-    except Exception:
-        pass
-    # Fall back per-file only for paths missing from the batch output.
+    for start in range(0, len(unique_paths), step):
+        chunk = unique_paths[start : start + step]
+        try:
+            timeout = max(120, min(720, 45 * len(chunk)))
+            completed = subprocess.run([str(ocr_bin), *chunk], capture_output=True, text=True, timeout=timeout)
+            _parse_ocr_lines(completed.stdout, chunk, results_by_path)
+        except subprocess.TimeoutExpired as exc:
+            _parse_ocr_lines(exc.stdout, chunk, results_by_path)
+        except Exception:
+            pass
+    # Fall back per-file only for paths still missing after chunked batch output.
     for path_str in unique_paths:
         if path_str in results_by_path:
             continue

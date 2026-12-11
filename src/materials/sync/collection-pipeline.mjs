@@ -98,6 +98,7 @@ export class CollectionPipeline {
     this._latestIssuesCache = null;
     this.db
       .exec(`CREATE TABLE IF NOT EXISTS scoped_collection_tasks(id TEXT PRIMARY KEY,request_key TEXT NOT NULL UNIQUE,input_hash TEXT NOT NULL,payload TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_scoped_collection_tasks_phase ON scoped_collection_tasks(json_extract(payload,'$.phase'));
       CREATE TABLE IF NOT EXISTS source_import_requests(request_key TEXT PRIMARY KEY,input_hash TEXT NOT NULL,payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS scoped_archive_receipts(task_id TEXT,source_id TEXT,payload TEXT NOT NULL,PRIMARY KEY(task_id,source_id));`);
     this.db
@@ -138,6 +139,29 @@ export class CollectionPipeline {
         `SELECT payload FROM scoped_collection_tasks WHERE json_extract(payload,'$.phase') IN (${placeholders}) ORDER BY rowid DESC`
       )
       .all(...phases)
+      .map(taskRow);
+  }
+  hasPhase(phase) {
+    return !!this.db
+      .prepare(
+        "SELECT 1 FROM scoped_collection_tasks WHERE json_extract(payload,'$.phase')=? LIMIT 1"
+      )
+      .get(phase);
+  }
+  tasksByCheckRun(runId) {
+    return this.db
+      .prepare(
+        "SELECT payload FROM scoped_collection_tasks WHERE json_extract(payload,'$.checkRunId')=? ORDER BY rowid DESC"
+      )
+      .all(runId)
+      .map(taskRow);
+  }
+  tasksMentioningSource(sourceId) {
+    return this.db
+      .prepare(
+        'SELECT payload FROM scoped_collection_tasks WHERE instr(payload,?)>0 ORDER BY rowid DESC'
+      )
+      .all(String(sourceId))
       .map(taskRow);
   }
   completedFullChecksPendingRepair() {
@@ -907,7 +931,7 @@ export class CollectionPipeline {
     const selected =
       sourceId === undefined ? check.items : check.items.filter(item => item.sourceId === sourceId);
     if (!selected.length && sourceId !== undefined) throw new AppError('该来源不属于本次检查');
-    const linked = this.all().filter(task => task.checkRunId === runId);
+    const linked = this.tasksByCheckRun(runId);
     const key = requestId || (automatic ? 'auto-repair-' + runId : 'repair-' + randomUUID());
     const prior = this.db
       .prepare('SELECT payload FROM scoped_collection_tasks WHERE request_key=?')
@@ -1163,19 +1187,17 @@ export class CollectionPipeline {
     }
     if (!this.work.size) return;
     await Promise.all([...this.work.values()].map(work => work.promise));
-    if (!this.closed && this.all().some(task => task.phase === 'queued')) return this.tick();
+    if (!this.closed && this.hasPhase('queued')) return this.tick();
   }
   schedule(asOf = Date.now()) {
     const local = beijingClock(asOf);
     const settings = this.registry.syncSettings();
     const occupied = new Set(
-      this.all()
-        .filter(task => activeScheduleTask.has(task.phase))
-        .flatMap(task =>
-          task.items
-            .filter(item => !item.removedBy && !done.has(item.state))
-            .map(item => item.sourceId)
-        )
+      this.tasksByPhase([...activeScheduleTask]).flatMap(task =>
+        task.items
+          .filter(item => !item.removedBy && !done.has(item.state))
+          .map(item => item.sourceId)
+      )
     );
     const hasSlot = this.db.prepare(
       'SELECT 1 FROM collection_schedule_slots WHERE plan_key=? AND slot=?'

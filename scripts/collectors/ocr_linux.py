@@ -9,7 +9,7 @@ def recognize_all(paths):
         from rapidocr_onnxruntime import RapidOCR
     except Exception:
         for path in paths:
-            print(json.dumps({'path': path, 'ok': False, 'error': '图片文字识别不可用'}, ensure_ascii=False))
+            print(json.dumps({'path': path, 'ok': False, 'error': '图片文字识别不可用'}, ensure_ascii=False), flush=True)
         return
 
     engine = RapidOCR()
@@ -44,10 +44,11 @@ def recognize_all(paths):
                     {'path': path, 'ok': True, 'method': 'RapidOCR', 'lines': lines},
                     ensure_ascii=False,
                     sort_keys=True,
-                )
+                ),
+                flush=True,
             )
         except Exception:
-            print(json.dumps({'path': path, 'ok': False, 'error': '图片文字识别失败'}, ensure_ascii=False))
+            print(json.dumps({'path': path, 'ok': False, 'error': '图片文字识别失败'}, ensure_ascii=False), flush=True)
 
 
 if __name__ == '__main__':

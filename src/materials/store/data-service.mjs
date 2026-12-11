@@ -498,7 +498,7 @@ export async function startDataService({
       if (req.method === 'GET' && url.pathname === '/v1/source-config') {
         const detail = registry.detail(params.id);
         if (params.history === '1') {
-          const runs = pipeline.all().flatMap(task => {
+          const runs = pipeline.tasksMentioningSource(detail.source.id).flatMap(task => {
             const items = task.items.filter(item => item.sourceId === detail.source.id);
             if (!items.length) return [];
             const item =
