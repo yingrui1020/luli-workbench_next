@@ -70,6 +70,7 @@ const WORKBENCH_ONLY_JS = [
   'agents/agent-model-settings.mjs',
   'agents/agent-run-view.mjs',
   'agents/agent-run-chart.mjs',
+  'agents/review-readability.mjs',
   'vendor/cytoscape.esm.min.mjs',
 ];
 

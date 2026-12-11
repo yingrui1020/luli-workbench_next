@@ -36,13 +36,28 @@ export function questionGroups(work, proposals) {
       group = groups.get(id) || {
         id,
         description: q.description,
+        identity: q.identity || null,
         options: Array.isArray(q.options) ? q.options : [],
+        proposalTitles: [],
+        recordNames: [],
+        subjectIds: [],
         members: [],
         sources: [],
       };
+    if (!group.identity && q.identity) group.identity = q.identity;
     if (!group.options.length && Array.isArray(q.options) && q.options.length)
       group.options = q.options;
     const proposalsFor = (q.proposalIds || []).map(i => byId.get(i)).filter(Boolean);
+    for (const p of proposalsFor) {
+      if (p.title && !group.proposalTitles.includes(p.title)) group.proposalTitles.push(p.title);
+      for (const rec of p.records || []) {
+        if (q.recordIds?.length && !q.recordIds.includes(rec.id)) continue;
+        const rName = rec.name || rec.title;
+        if (rName && !group.recordNames.includes(rName)) group.recordNames.push(rName);
+        if (rec.subjectId && !group.subjectIds.includes(rec.subjectId))
+          group.subjectIds.push(rec.subjectId);
+      }
+    }
     group.members.push({
       runId: q.runId,
       key: q.key,

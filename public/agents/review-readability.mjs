@@ -1,0 +1,257 @@
+import { escape as e, button as b } from '../core/ui.mjs';
+
+const dat = (name, value) => 'data-' + name + '="' + e(value ?? '') + '"';
+
+/**
+ * Clean machine IDs (Feishu doc tokens, message IDs, block/comment IDs) out of
+ * reviewer prose while preserving the original text for audit disclosure.
+ */
+export function humanizeDecisionText(raw) {
+  const original = String(raw || '').trim();
+  if (!original) return { text: '', hadRawIds: false, original: '' };
+  let text = original;
+
+  // Message resource / attachment IDs: om_x100...-resource-1
+  text = text.replace(
+    /((?:录屏|首帧|截图|图片|附件|视频)\s*)om_x[0-9a-f]{12,}(?:-resource-\d+)?/gi,
+    '$1'
+  );
+  text = text.replace(/om_x[0-9a-f]{12,}-resource-\d+/gi, '对应附件');
+  // Message IDs: om_x100...
+  text = text.replace(/((?:群消息|消息)\s*)om_x[0-9a-f]{12,}/gi, '$1');
+  text = text.replace(/\bom_x[0-9a-f]{12,}\b/gi, '该群消息');
+  // Comment IDs: comment-767346...
+  text = text.replace(/(评论\s*)comment-\d{6,}/gi, '$1');
+  text = text.replace(/\bcomment-\d{6,}\b/gi, '该文档评论');
+  // Table row anchors: <20+ alnum token>-row-2
+  text = text.replace(/\b[A-Za-z0-9]{16,}-row-(\d+)\b/g, '第 $1 行');
+  // Doc / block / wiki tokens after explicit nouns (旧 / 锚 / 表 / 文档)
+  text = text.replace(/旧\s+[A-Za-z0-9]{18,}(?:-[A-Za-z0-9]+)*/g, '旧版文档');
+  text = text.replace(/锚\s+[A-Za-z0-9]{18,}(?:-[A-Za-z0-9]+)*/g, '文档');
+  text = text.replace(/((?:表|文档|表格|页面)\s*)[A-Za-z0-9]{18,}(?:-[A-Za-z0-9]+)*/g, '$1');
+  // Truncated token stubs after 表 (e.g. "表 KV4… 第 6 行")
+  text = text.replace(/((?:表|文档)\s*)[A-Z][A-Za-z0-9]{1,6}…/g, '$1');
+  // Remaining standalone long mixed-case Feishu tokens (>= 20 chars containing both letters & digits)
+  text = text.replace(
+    /\b(?=[A-Za-z0-9]{20,}\b)(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9_-]{20,}\b/g,
+    '对应文档'
+  );
+
+  // Tidy whitespace left behind by removed tokens
+  text = text
+    .replace(/\s+([，。；：、！？）」】])/g, '$1')
+    .replace(/([（「【])\s+/g, '$1')
+    .replace(/([\u4e00-\u9fa5])\s+([\u4e00-\u9fa5])/g, '$1$2')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  return { text, hadRawIds: text !== original, original };
+}
+
+function tokenizeForDiff(str) {
+  const s = String(str || '');
+  if (!s) return [];
+  const fine = s.match(/[A-Za-z0-9._%+-]+|\s+|[^\sA-Za-z0-9]/g) || [];
+  if (fine.length <= 420) return fine;
+  return s.match(/[^，。；！？、\n]+[，。；！？、\n]?|\n/g) || [s];
+}
+
+/**
+ * Compute escaped inline diff HTML highlighting deletions and insertions.
+ */
+export function buildInlineDiffHtml(beforeText, afterText) {
+  const before = String(beforeText || '').trim();
+  const after = String(afterText || '').trim();
+  if (!before && !after) return { kind: 'empty', html: '' };
+  if (!before) return { kind: 'new', html: `<ins class="rh-diff-add">${e(after)}</ins>` };
+  if (before === after) return { kind: 'unchanged', html: e(after) };
+
+  const a = tokenizeForDiff(before);
+  const bTokens = tokenizeForDiff(after);
+  const m = a.length;
+  const n = bTokens.length;
+
+  // Guard against extreme pathological lengths
+  if (m * n > 200000) {
+    return {
+      kind: 'changed',
+      html: `<del class="rh-diff-del">${e(before)}</del><ins class="rh-diff-add">${e(after)}</ins>`,
+    };
+  }
+
+  // Classic LCS DP table stored flat in Uint16Array for speed & low memory
+  const stride = n + 1;
+  const dp = new Uint16Array((m + 1) * stride);
+  for (let i = m - 1; i >= 0; i--) {
+    const row = i * stride;
+    const nextRow = (i + 1) * stride;
+    for (let j = n - 1; j >= 0; j--) {
+      if (a[i] === bTokens[j]) {
+        dp[row + j] = dp[nextRow + j + 1] + 1;
+      } else {
+        const down = dp[nextRow + j];
+        const right = dp[row + j + 1];
+        dp[row + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  const ops = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === bTokens[j]) {
+      ops.push(['eq', a[i]]);
+      i++;
+      j++;
+    } else if (dp[(i + 1) * stride + j] >= dp[i * stride + j + 1]) {
+      ops.push(['del', a[i]]);
+      i++;
+    } else {
+      ops.push(['add', bTokens[j]]);
+      j++;
+    }
+  }
+  while (i < m) ops.push(['del', a[i++]]);
+  while (j < n) ops.push(['add', bTokens[j++]]);
+
+  // Merge consecutive spans of the same op type
+  const merged = [];
+  for (const [type, token] of ops) {
+    const last = merged.at(-1);
+    if (last && last[0] === type) last[1] += token;
+    else merged.push([type, token]);
+  }
+
+  const html = merged
+    .map(([type, chunk]) => {
+      if (type === 'del') return `<del class="rh-diff-del">${e(chunk)}</del>`;
+      if (type === 'add') return `<ins class="rh-diff-add">${e(chunk)}</ins>`;
+      return e(chunk);
+    })
+    .join('');
+
+  return { kind: 'changed', html };
+}
+
+function evidenceActionButton(ref) {
+  if (!ref?.sourceId) return '';
+  return b(
+    '查看原文',
+    'evidence',
+    dat('source', ref.sourceId) +
+      ' ' +
+      dat('snapshot', ref.snapshotId || '') +
+      ' ' +
+      dat('block', ref.blockId || '') +
+      ' ' +
+      dat('image', ref.imageId || ''),
+    'inline-action rh-ev-link'
+  );
+}
+
+export function renderEvidenceCard(ref, { status = '' } = {}) {
+  const statusMap = {
+    removed: ['移除依据', 'is-removed'],
+    added: ['新增依据', 'is-added'],
+    kept: ['保留依据', 'is-kept'],
+  };
+  const badge = statusMap[status]
+    ? `<span class="rh-ev-status ${statusMap[status][1]}">${statusMap[status][0]}</span>`
+    : '';
+  const typeTag = ref?.sourceType
+    ? `<span class="rh-ev-type">${e(ref.sourceType)}</span>`
+    : ref?.imageId
+      ? '<span class="rh-ev-type">图片</span>'
+      : '';
+  const title = ref?.sourceTitle || '引用资料';
+  const quoteText =
+    ref?.quote || (ref?.imageId ? '原图引用，点击右上角「查看原文」查看对应图片位置。' : '');
+  return `<article class="rh-ev-card${status === 'removed' ? ' is-removed' : ''}">
+    <header class="rh-ev-head">
+      <div class="rh-ev-meta">${badge}${typeTag}<strong class="rh-ev-title" title="${e(title)}">${e(title)}</strong></div>
+      ${evidenceActionButton(ref)}
+    </header>
+    ${quoteText ? `<blockquote class="rh-ev-quote">${e(quoteText)}</blockquote>` : ''}
+  </article>`;
+}
+
+export function renderRecordDiffView(rec, { diffMode = 'inline', showTitle = false } = {}) {
+  const diff = buildInlineDiffHtml(rec.beforeText, rec.text);
+  const canToggleSplit = Boolean(
+    rec.beforeText && rec.text && rec.beforeText.trim() !== rec.text.trim()
+  );
+  const modeSwitcher = canToggleSplit
+    ? `<div class="rh-diff-switch" role="group" aria-label="对比视图">
+        ${b('行内高亮', 'history-diff-mode', dat('mode', 'inline'), `rh-diff-tab ${diffMode === 'inline' ? 'is-active' : ''}`)}
+        ${b('左右原文', 'history-diff-mode', dat('mode', 'split'), `rh-diff-tab ${diffMode === 'split' ? 'is-active' : ''}`)}
+      </div>`
+    : '';
+
+  let bodyHtml = '';
+  if (diff.kind === 'empty') {
+    bodyHtml = '<p class="small muted">无正文内容</p>';
+  } else if (diff.kind === 'unchanged') {
+    bodyHtml = `<div class="rh-diff-box"><p class="rh-diff-unchanged-note">正文无改动，仅调整了下方原文依据</p><p class="rh-diff-prose">${diff.html}</p></div>`;
+  } else if (diff.kind === 'new') {
+    bodyHtml = `<div class="rh-diff-box"><p class="rh-diff-new-note">新增知识内容</p><p class="rh-diff-prose">${e(rec.text)}</p></div>`;
+  } else if (diffMode === 'split') {
+    bodyHtml = `<div class="rh-diff-split">
+      <div class="rh-diff-col is-before"><span class="rh-diff-col-label">修改前（现行版本）</span><p class="rh-diff-prose">${e(rec.beforeText)}</p></div>
+      <div class="rh-diff-col is-after"><span class="rh-diff-col-label">修改后（本次待发布）</span><p class="rh-diff-prose">${e(rec.text)}</p></div>
+    </div>`;
+  } else {
+    bodyHtml = `<div class="rh-diff-box"><p class="rh-diff-prose">${diff.html}</p></div>`;
+  }
+
+  const changes = Array.isArray(rec.evidenceChanges) ? rec.evidenceChanges : [];
+  const evSummary =
+    rec.beforeEvidenceCount != null && rec.beforeEvidenceCount !== rec.evidenceCount
+      ? `原文依据变动（${rec.beforeEvidenceCount} → ${rec.evidenceCount} 处）`
+      : changes.length
+        ? `原文依据明细（${changes.length} 处）`
+        : rec.evidenceCount
+          ? `原文依据（${rec.evidenceCount} 处）`
+          : '';
+  const evHtml = changes.length
+    ? `<div class="rh-ev-section"><div class="rh-diff-head"><span>${e(evSummary)}</span></div><div class="rh-ev-list">${changes
+        .map(item => renderEvidenceCard(item, { status: item.status }))
+        .join('')}</div></div>`
+    : evSummary
+      ? `<p class="small muted">${e(evSummary)}</p>`
+      : '';
+
+  const titleHtml = showTitle
+    ? `<div class="rh-rec-title-row"><strong>${e(rec.name || rec.id)}</strong>${rec.businessObject ? `<span class="rh-biz-pill">${e(rec.businessObject)}</span>` : ''}</div>`
+    : '';
+
+  return `<div class="rh-rec-diff-block">
+    ${titleHtml}
+    <div class="rh-diff-head"><span>${canToggleSplit ? '正文改动对照（红删 / 绿增）' : diff.kind === 'new' ? '待发布正文' : '正文内容'}</span>${modeSwitcher}</div>
+    ${bodyHtml}
+    ${evHtml}
+  </div>`;
+}
+
+export function renderDecisionEvidenceList(sources = [], { expanded = false } = {}) {
+  if (!sources.length) return '';
+  const limit = 3;
+  const visible = expanded ? sources : sources.slice(0, limit);
+  const hiddenCount = sources.length - visible.length;
+  const toggleHtml =
+    hiddenCount > 0
+      ? b(
+          `展开其余 ${hiddenCount} 条依据（共 ${sources.length} 条）`,
+          'history-refs-toggle',
+          dat('expanded', '1'),
+          'rh-refs-toggle'
+        )
+      : sources.length > limit
+        ? b('收起多余依据', 'history-refs-toggle', dat('expanded', '0'), 'rh-refs-toggle')
+        : '';
+  return `<section class="rh-drawer-section rh-ev-drawer-section">
+    <div class="rh-section-head"><h3>原文依据（${sources.length} 条）</h3><span class="small muted">可点右侧直接定位原文</span></div>
+    <div class="rh-ev-list">${visible.map(ref => renderEvidenceCard(ref)).join('')}</div>
+    ${toggleHtml}
+  </section>`;
+}

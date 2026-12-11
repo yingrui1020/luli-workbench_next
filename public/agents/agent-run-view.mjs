@@ -20,6 +20,11 @@ import {
   mountBatchTimelineTooltip,
 } from './agent-run-chart.mjs';
 import { renderReadingMarkdown } from '../core/reading-markdown.mjs';
+import {
+  humanizeDecisionText,
+  renderRecordDiffView,
+  renderDecisionEvidenceList,
+} from './review-readability.mjs';
 
 import {
   agentDirectory,
@@ -1063,76 +1068,171 @@ function callForSegment(row, key) {
   );
 }
 
-export function batchPublishDrawerView(queue = [], policy = null) {
+const publishGroupHint = {
+  human_edited: '人工编辑过的内容，默认不勾选，建议展开看清变动后再勾',
+  evidence_reduced: '精简了失效或重复的旧依据，展开可直接核对移除了哪条',
+  protected_structural: '涉及结构或核心口径变动，建议展开确认后再发布',
+};
+
+function defaultPubSelectedIds(queue = []) {
+  return new Set(
+    queue
+      .filter(item => !item.targetChanged && item.publishCategory !== 'human_edited')
+      .map(item => item.id)
+  );
+}
+
+export function batchPublishDrawerView(queue = [], policy = null, uiState = {}) {
+  const expandedIds =
+    uiState.expandedIds instanceof Set
+      ? uiState.expandedIds
+      : new Set(queue[0] ? [queue[0].id] : []);
+  const selectedIds =
+    uiState.selectedIds instanceof Set ? uiState.selectedIds : defaultPubSelectedIds(queue);
+  const diffMode = uiState.diffMode === 'split' ? 'split' : 'inline';
+
   const groups = new Map();
   for (const item of queue) {
+    const key = item.publishCategory || 'other';
     const label = item.publishLabel || (item.automaticEnabled ? '高风险或受保护项' : '待人工发布');
-    if (!groups.has(label)) groups.set(label, []);
-    groups.get(label).push(item);
+    if (!groups.has(label)) groups.set(label, { key, label, items: [] });
+    groups.get(label).items.push(item);
   }
-  const selectableCount = queue.filter(item => !item.targetChanged).length;
+  const selectableItems = queue.filter(item => !item.targetChanged);
+  const selectedCount = selectableItems.filter(item => selectedIds.has(item.id)).length;
   const policyNotice =
     policy && (!policy.enabled || policy.error)
-      ? `<div class="rh-issue-line ${policy.error ? 'is-warning' : ''}"><span>${
+      ? `<div class="rh-issue-line ${policy.error ? 'is-warning' : ''}"><span class="rh-issue-line-text">${
           policy.error
-            ? `自动发布已开启，但最近有一条受阻提示：${e(policy.error)}`
+            ? `自动发布已开启，最近有一条受阻提示：${e(policy.error)}`
             : '当前本体未开启自动发布，已通过独立审查的知识将在此等待确认。'
-        }</span>${b('配置独立审查员', 'agent-detail', 'data-id="independent-reviewer"', 'inline-action')}</div>`
+        }</span>${b('配置独立审查员', 'agent-detail', 'data-id="independent-reviewer"', 'inline-action rh-nowrap-btn')}</div>`
       : '';
-  const groupHtml = [...groups.entries()]
-    .map(([label, items], gIdx) => {
+
+  const groupHtml = [...groups.values()]
+    .map(({ key, label, items }, gIdx) => {
       const selectableInGroup = items.filter(item => !item.targetChanged);
+      const checkedInGroup = selectableInGroup.filter(item => selectedIds.has(item.id)).length;
+      const allChecked =
+        selectableInGroup.length > 0 && checkedInGroup === selectableInGroup.length;
+      const hint = publishGroupHint[key] || '已通过独立审查，可展开核对内容后批量发布';
       const rowsHtml = items
         .map(item => {
           const recCount = item.recordIds?.length || 1;
-          const evNote = item.records?.[0]
-            ? item.records[0].beforeEvidenceCount != null &&
-              item.records[0].beforeEvidenceCount !== item.records[0].evidenceCount
-              ? `依据 ${item.records[0].beforeEvidenceCount} → ${item.records[0].evidenceCount}`
-              : `${item.records[0].evidenceCount} 处依据`
+          const isExpanded = expandedIds.has(item.id);
+          const isChecked = !item.targetChanged && selectedIds.has(item.id);
+          const firstRec = item.records?.[0];
+          const evNote = firstRec
+            ? firstRec.beforeEvidenceCount != null &&
+              firstRec.beforeEvidenceCount !== firstRec.evidenceCount
+              ? `依据 ${firstRec.beforeEvidenceCount} → ${firstRec.evidenceCount} 处`
+              : firstRec.evidenceCount
+                ? `${firstRec.evidenceCount} 处依据`
+                : ''
             : '';
-          const meta = [item.publishReason, `${recCount} 项`, evNote].filter(Boolean).join(' · ');
-          return `<div class="rh-pub-row${item.targetChanged ? ' is-blocked' : ''}">
-            <label class="rh-pub-check">
-              <input type="checkbox" name="rh-pub-item" data-group="${gIdx}" value="${e(item.id)}" ${
-                item.targetChanged ? 'disabled' : 'checked'
-              }>
-              <span class="rh-pub-main">
-                <strong>${e(item.title || '待发布候选')}</strong>
-                <small class="muted">${e(item.targetChanged ? '关联对象已有更新，请点右侧查看并刷新依赖' : meta)}</small>
-              </span>
-            </label>
-            ${b('查看详情', 'history-issue', dat('id', item.id) + ' data-type="publish"', 'inline-action')}
+          const meta = [item.publishReason, recCount > 1 ? `${recCount} 条知识` : '', evNote]
+            .filter(Boolean)
+            .join(' · ');
+          const expandedHtml = isExpanded
+            ? `<div class="rh-pub-expanded">
+                ${
+                  (item.records || [])
+                    .map(rec =>
+                      renderRecordDiffView(rec, {
+                        diffMode,
+                        showTitle: (item.records || []).length > 1,
+                      })
+                    )
+                    .join('') || '<p class="small muted">暂无变动预览</p>'
+                }
+                <div class="rh-pub-expanded-actions">
+                  ${b(
+                    '不采纳此条',
+                    'history-publish-dismiss',
+                    dat('id', item.id) + ' data-from-batch="1"',
+                    'secondary rh-compact-btn'
+                  )}
+                  ${
+                    item.targetChanged
+                      ? b(
+                          '核对并刷新依赖',
+                          'history-publish-refresh',
+                          dat('id', item.id) +
+                            ' ' +
+                            dat('proposal-id', item.proposalId || '') +
+                            ' ' +
+                            dat('ontology', item.ontologyId || ''),
+                          'secondary rh-compact-btn'
+                        )
+                      : b(
+                          isChecked ? '取消勾选' : '确认无误，勾选发布',
+                          'history-pub-check-toggle',
+                          dat('id', item.id),
+                          'secondary rh-compact-btn'
+                        )
+                  }
+                </div>
+              </div>`
+            : '';
+          return `<div class="rh-pub-row${item.targetChanged ? ' is-blocked' : ''}${isExpanded ? ' is-expanded' : ''}" data-pub-row="${e(item.id)}">
+            <div class="rh-pub-row-top">
+              <label class="rh-pub-check">
+                <input type="checkbox" name="rh-pub-item" data-group="${gIdx}" value="${e(item.id)}" ${
+                  item.targetChanged ? 'disabled' : isChecked ? 'checked' : ''
+                }>
+                <span class="rh-pub-main">
+                  <span class="rh-pub-title-line">
+                    <strong>${e(item.title || '待发布候选')}</strong>
+                    ${item.businessObject ? `<span class="rh-biz-pill">${e(item.businessObject)}</span>` : ''}
+                  </span>
+                  <small class="muted">${e(item.targetChanged ? '关联对象已有更新，请展开核对并刷新依赖' : meta)}</small>
+                </span>
+              </label>
+              <div class="rh-pub-row-actions">
+                ${b(
+                  isExpanded ? '收起改动 ▴' : '展开改动 ▾',
+                  'history-pub-expand',
+                  dat('id', item.id),
+                  'inline-action rh-nowrap-btn'
+                )}
+                ${b('单独看', 'history-issue', dat('id', item.id) + ' data-type="publish"', 'inline-action muted rh-nowrap-btn')}
+              </div>
+            </div>
+            ${expandedHtml}
           </div>`;
         })
         .join('');
       return `<section class="rh-pub-group" data-pub-group="${gIdx}">
         <header class="rh-pub-group-head">
           <label><input type="checkbox" data-pub-group-toggle="${gIdx}" ${
-            selectableInGroup.length ? 'checked' : 'disabled'
+            selectableInGroup.length ? (allChecked ? 'checked' : '') : 'disabled'
           }> <strong>${e(label)}（${items.length}）</strong></label>
+          <span class="rh-pub-group-hint${key === 'human_edited' ? ' is-warning' : ''}">${e(hint)}</span>
         </header>
         <div class="rh-pub-group-list">${rowsHtml}</div>
       </section>`;
     })
     .join('');
-  return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">待发布知识（${queue.length}）</h2><p class="small muted">以下条目均已通过独立审查员核验，按变动类型分组展示，可勾选后一键批量发布</p></div>${b('关闭', 'history-close')}</div>
+
+  return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">待发布知识（${queue.length}）</h2><p class="small muted">以下条目均已通过独立审查员核验，可直接在列表里展开看红绿对照与依据增删，再勾选发布</p></div>${b('关闭', 'history-close')}</div>
     <div class="rh-issue-drawer-body">
       ${policyNotice}
       ${groupHtml || '<p class="muted">当前没有待发布知识。</p>'}
       <p id="rh-issue-error" class="form-error" role="alert"></p>
     </div>
-    <footer class="rh-drawer-footer"><span class="small muted" id="rh-pub-selected-count">已选 ${selectableCount} / ${queue.length} 项</span><div class="head-actions">${b('关闭', 'history-close', '', 'secondary')}${b(
-      `批量发布已选（${selectableCount}）`,
+    <footer class="rh-drawer-footer"><span class="small muted" id="rh-pub-selected-count">已选 ${selectedCount} / ${queue.length} 项</span><div class="head-actions">${b('关闭', 'history-close', '', 'secondary')}${b(
+      `批量发布已选（${selectedCount}）`,
       'history-publish-batch-submit',
-      selectableCount ? '' : 'disabled',
+      selectedCount ? '' : 'disabled',
       'primary'
     )}</div></footer>`;
 }
 
-function issueDrawerView(issue, queue = [], policy = null) {
+export function issueDrawerView(issue, queue = [], policy = null, uiState = {}) {
   const isSys = issue.type === 'system';
   const isPub = issue.type === 'publish';
+  const diffMode = uiState.diffMode === 'split' ? 'split' : 'inline';
+  const refsExpanded = Boolean(uiState.refsExpanded);
   const pos = queue.findIndex(item => item.id === issue.id);
   const prev = pos > 0 ? queue[pos - 1] : null;
   const next = pos >= 0 && pos < queue.length - 1 ? queue[pos + 1] : null;
@@ -1158,37 +1258,42 @@ function issueDrawerView(issue, queue = [], policy = null) {
             : ''
         }${isPub ? b(`批量总览（${queue.length}）`, 'history-publish-batch', '', 'inline-action') : ''}</div>`
       : `<span class="small muted">${isSys ? '复制 ID 给 AI 排查' : isPub ? '审查通过后发布' : '确认后自动续跑发布'}</span>`;
+
   if (isPub) {
     const records = (issue.records || [])
-      .map(rec => {
-        const diffHtml = rec.beforeText
-          ? `<details class="rh-pub-diff"><summary>查看修改前原文</summary><p>${e(rec.beforeText)}</p></details>`
-          : '';
-        const evMeta =
-          rec.beforeEvidenceCount != null && rec.beforeEvidenceCount !== rec.evidenceCount
-            ? `原文依据：${rec.beforeEvidenceCount} → ${rec.evidenceCount} 处`
-            : rec.evidenceCount
-              ? `${rec.evidenceCount} 处原文依据`
-              : '';
-        return `<div class="notice-row"><strong>${e(rec.name || rec.id)}</strong>${rec.text ? `<p>${e(rec.text)}</p>` : ''}${diffHtml}${evMeta ? `<p class="small muted">${e(evMeta)}</p>` : ''}</div>`;
-      })
+      .map(
+        rec =>
+          `<div class="rh-pub-detail-card">${renderRecordDiffView(rec, {
+            diffMode,
+            showTitle: (issue.records || []).length > 1,
+          })}</div>`
+      )
       .join('');
     const subtitle = issue.publishReason
-      ? `${issue.publishReason}，确认后将写入正式知识库`
+      ? `${issue.publishReason} · 确认后将写入正式知识库`
       : issue.automaticEnabled
         ? '本批涉及受保护或人工维护内容，需你确认后发布'
         : '已通过独立审查，确认后将写入正式知识库';
     const policyBanner =
       policy && !policy.enabled
-        ? `<div class="rh-issue-line"><span>自动发布当前已关闭，可前往独立审查员配置开启。</span>${b('去配置', 'agent-detail', 'data-id="independent-reviewer"', 'inline-action')}</div>`
+        ? `<div class="rh-issue-line"><span class="rh-issue-line-text">自动发布当前已关闭，可前往独立审查员配置开启。</span>${b('去配置', 'agent-detail', 'data-id="independent-reviewer"', 'inline-action rh-nowrap-btn')}</div>`
         : '';
-    return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">确认发布 · ${e(issue.title || '待发布候选')}</h2><p class="small muted">${e(subtitle)}</p></div>${b('关闭', 'history-close')}</div>
+    const backBtn = queue.length
+      ? b('← 返回批量总览', 'history-publish-batch', '', 'inline-action rh-nowrap-btn')
+      : '';
+    const catPill = issue.publishLabel
+      ? `<span class="rh-status-pill${issue.publishCategory === 'human_edited' ? ' is-warning' : ''}">${e(issue.publishLabel)}</span>`
+      : '';
+    const bizPill = issue.businessObject
+      ? `<span class="rh-biz-pill">${e(issue.businessObject)}</span>`
+      : '';
+    return `<div class="rh-drawer-head"><div class="rh-drawer-head-main"><div class="rh-drawer-kicker">${backBtn}${catPill}${bizPill}</div><h2 id="rh-drawer-title">${e(issue.title || '待发布候选')}</h2><p class="small muted">${e(subtitle)}</p></div>${b('关闭', 'history-close')}</div>
       <div class="rh-issue-drawer-body">
         ${policyBanner}
-        ${issue.summary ? `<p>${e(issue.summary)}</p>` : ''}
+        ${issue.summary ? `<p class="rh-pub-summary">${e(issue.summary)}</p>` : ''}
         ${
           issue.targetChanged
-            ? `<div class="rh-issue-line is-warning"><span class="form-error">相关对象已有更新，请刷新核对后再发布。</span>${b(
+            ? `<div class="rh-issue-line is-warning"><span class="form-error rh-issue-line-text">相关对象已有更新，请刷新核对后再发布。</span>${b(
                 '核对并刷新依赖',
                 'history-publish-refresh',
                 dat('id', issue.id) +
@@ -1196,11 +1301,11 @@ function issueDrawerView(issue, queue = [], policy = null) {
                   dat('proposal-id', issue.proposalId || '') +
                   ' ' +
                   dat('ontology', issue.ontologyId || ''),
-                'secondary'
+                'secondary rh-nowrap-btn'
               )}</div>`
             : ''
         }
-        <section class="rh-drawer-section"><h3>通过审查的条目（${issue.recordIds?.length || 0} / ${issue.totalCount || issue.recordIds?.length || 0}）</h3>${records || '<p class="muted">暂无条目预览</p>'}</section>
+        <section class="rh-drawer-section rh-pub-detail-section"><h3>变动内容与依据（${issue.recordIds?.length || 0} / ${issue.totalCount || issue.recordIds?.length || 0}）</h3>${records || '<p class="muted">暂无条目预览</p>'}</section>
         <p id="rh-issue-error" class="form-error" role="alert"></p>
       </div>
       <footer class="rh-drawer-footer">${nav}<div class="head-actions">${b(
@@ -1235,38 +1340,42 @@ function issueDrawerView(issue, queue = [], policy = null) {
         'secondary'
       )}${b('复制异常信息给 AI', 'history-issue-copy', dat('id', issue.id), 'primary')}</div></footer>`;
   }
-  const refs = (issue.sources || [])
-    .map(
-      ref =>
-        `<div class="notice-row"><strong>${e(ref.sourceTitle || '引用资料')}</strong><p class="scope">${ref.imageId ? '所引图片' : ref.blockId ? '所引段落' : '已保存版本'}</p><blockquote>${e(ref.quote || '可点击下方查看原始位置。')}</blockquote>${b(
-          '查看原文',
-          'evidence',
-          dat('source', ref.sourceId) +
-            ' ' +
-            dat('snapshot', ref.snapshotId) +
-            ' ' +
-            dat('block', ref.blockId || '') +
-            ' ' +
-            dat('image', ref.imageId || ''),
-          'content-link'
-        )}</div>`
-    )
-    .join('');
+
+  const cleaned = humanizeDecisionText(issue.description);
+  const selectedChoice = uiState.choiceValue ?? issue.options?.[0]?.label ?? '';
   const options = (issue.options || [])
-    .map(
-      (opt, idx) =>
-        `<label class="rh-option-card"><input type="radio" name="rh-issue-choice" value="${e(opt.label)}" ${idx === 0 ? 'checked' : ''}><span><strong>${e(opt.label)}</strong>${opt.description ? `<small>${e(opt.description)}</small>` : ''}</span></label>`
-    )
+    .map(opt => {
+      const checked = opt.label === selectedChoice;
+      return `<label class="rh-option-card${checked ? ' is-selected' : ''}"><input type="radio" name="rh-issue-choice" value="${e(opt.label)}" ${checked ? 'checked' : ''}><span class="rh-option-copy"><strong>${e(opt.label)}</strong>${opt.description ? `<small>${e(opt.description)}</small>` : ''}</span></label>`;
+    })
     .join('');
-  return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">需业务确认</h2><p class="small muted">提交确认后将自动修订、复审并发布</p></div>${b('关闭', 'history-close')}</div>
+  const stepBadge =
+    queue.length > 0 && pos >= 0
+      ? `<span class="rh-status-pill is-warning">待你拍板 · 第 ${pos + 1} / ${queue.length} 项</span>`
+      : '<span class="rh-status-pill is-warning">待你拍板</span>';
+  const bizTag = issue.businessObject
+    ? `<span class="rh-biz-pill">${e(issue.businessObject)}</span>`
+    : '';
+  const heading = issue.knowledgeTitle || '需业务确认';
+  const rawDetails = cleaned.hadRawIds
+    ? `<details class="rh-raw-note"><summary>查看原始审查记录（含定位编号）</summary><p>${e(cleaned.original)}</p></details>`
+    : '';
+  return `<div class="rh-drawer-head"><div class="rh-drawer-head-main"><div class="rh-drawer-kicker">${stepBadge}${bizTag}</div><h2 id="rh-drawer-title">${e(heading)}</h2><p class="small muted">提交确认后将自动修订、复审并发布</p></div>${b('关闭', 'history-close')}</div>
     <div class="rh-issue-drawer-body">
-      <div class="review-reading">${renderReadingMarkdown(issue.description)}</div>
-      ${refs ? `<section class="rh-drawer-section"><h3>原文依据</h3>${refs}</section>` : ''}
-      ${options ? `<section class="rh-drawer-section"><h3>快捷选项</h3><div class="rh-option-list">${options}</div></section>` : ''}
-      <label class="field"><span>${options ? '补充说明（可选）' : '业务答复'}</span><textarea id="rh-issue-answer" maxlength="4000" placeholder="${options ? '如需补充口径可填写，不填可直接按所选提交' : '请填写你的业务确认结论'}"></textarea></label>
+      <section class="rh-decision-card">
+        <div class="rh-decision-label">需要确认的问题</div>
+        <div class="review-reading rh-decision-prose">${renderReadingMarkdown(cleaned.text || issue.description)}</div>
+        ${rawDetails}
+      </section>
+      <section class="rh-drawer-section rh-decision-panel">
+        <div class="rh-section-head"><h3>${options ? '请选择处理方式' : '填写业务确认结论'}</h3>${options ? '<span class="small muted">选中后即可直接提交</span>' : ''}</div>
+        ${options ? `<div class="rh-option-list">${options}</div>` : ''}
+        <label class="field rh-decision-note"><span>${options ? '补充口径说明（可选）' : '业务答复'}</span><textarea id="rh-issue-answer" maxlength="4000" rows="2" placeholder="${options ? '如需补充特殊条件可填写，不填可直接按所选提交' : '请填写你的业务确认结论'}">${e(uiState.answerNote || '')}</textarea></label>
+      </section>
+      ${renderDecisionEvidenceList(issue.sources || [], { expanded: refsExpanded })}
       <p id="rh-issue-error" class="form-error" role="alert"></p>
     </div>
-    <footer class="rh-drawer-footer">${nav}<div class="head-actions">${b('取消', 'history-close', '', 'secondary')}${b(
+    <footer class="rh-drawer-footer">${nav}<div class="head-actions">${b('稍后再看', 'history-close', '', 'secondary')}${b(
       next ? '提交并看下一项' : '提交并继续发布',
       'history-issue-submit',
       dat('id', issue.id) +
@@ -1283,6 +1392,114 @@ export function createHistoryController({ state, go, render, reload, control, ro
     opener = null,
     batchPane = null,
     searchTimer;
+  const issueUi = {
+    mode: null,
+    issueId: '',
+    issueType: '',
+    diffMode: 'inline',
+    refsExpanded: false,
+    expandedPubIds: new Set(),
+    selectedPubIds: null,
+  };
+  function ensureDrawerDialog() {
+    if (!dialog) {
+      dialog = document.createElement('dialog');
+      dialog.className = 'rh-drawer';
+      dialog.setAttribute('aria-labelledby', 'rh-drawer-title');
+      document.body.append(dialog);
+      dialog.addEventListener(
+        'close',
+        () => opener?.isConnected && opener.focus({ preventScroll: true })
+      );
+    }
+    return dialog;
+  }
+  function issuePool() {
+    return [
+      ...(state.batchDetail?.issues || []),
+      ...(state.agentDetail?.issues || []),
+      ...(state.runIssues?.decisions || []),
+      ...(state.runIssues?.publishables || []),
+      ...(state.runIssues?.systems || []),
+    ];
+  }
+  function syncBatchGroupStates() {
+    if (!dialog?.open) return;
+    const groups = new Set(
+      [...dialog.querySelectorAll('input[name="rh-pub-item"]')].map(el =>
+        el.getAttribute('data-group')
+      )
+    );
+    for (const g of groups) {
+      const boxes = [
+        ...dialog.querySelectorAll(`input[name="rh-pub-item"][data-group="${g}"]:not(:disabled)`),
+      ];
+      const toggle = dialog.querySelector(`[data-pub-group-toggle="${g}"]`);
+      if (toggle && boxes.length) {
+        toggle.checked = boxes.every(b => b.checked);
+        toggle.indeterminate = !toggle.checked && boxes.some(b => b.checked);
+      }
+    }
+    const total = dialog.querySelectorAll('input[name="rh-pub-item"]').length;
+    const selected = dialog.querySelectorAll('input[name="rh-pub-item"]:checked').length;
+    const counter = dialog.querySelector('#rh-pub-selected-count');
+    if (counter) counter.textContent = `已选 ${selected} / ${total} 项`;
+    const submitBtn = dialog.querySelector('[data-action="history-publish-batch-submit"]');
+    if (submitBtn) {
+      submitBtn.disabled = selected === 0;
+      submitBtn.textContent = `批量发布已选（${selected}）`;
+    }
+  }
+  function renderCurrentIssueDrawer({ preserveScroll = false } = {}) {
+    if (!dialog) return;
+    const bodyEl = dialog.querySelector('.rh-issue-drawer-body');
+    const prevScroll = preserveScroll && bodyEl ? bodyEl.scrollTop : 0;
+    const policy = state.publicationPolicy || state.data?.publicationPolicy || null;
+    if (issueUi.mode === 'batch-publish') {
+      const queue = state.runIssues?.publishables || [];
+      if (!(issueUi.selectedPubIds instanceof Set)) {
+        issueUi.selectedPubIds = defaultPubSelectedIds(queue);
+      } else {
+        const valid = new Set(queue.filter(i => !i.targetChanged).map(i => i.id));
+        issueUi.selectedPubIds = new Set([...issueUi.selectedPubIds].filter(id => valid.has(id)));
+      }
+      dialog.classList.add('rh-batch-drawer', 'rh-issue-drawer');
+      dialog.innerHTML = batchPublishDrawerView(queue, policy, {
+        expandedIds: issueUi.expandedPubIds,
+        selectedIds: issueUi.selectedPubIds,
+        diffMode: issueUi.diffMode,
+      });
+      syncBatchGroupStates();
+    } else if (issueUi.mode === 'issue') {
+      const pool = issuePool();
+      const byId = new Map(pool.map(item => [item.id, item]));
+      const issue = byId.get(issueUi.issueId);
+      if (!issue) {
+        close();
+        return;
+      }
+      const queue = [...byId.values()].filter(item => item.type === issue.type);
+      const choiceValue =
+        preserveScroll && issue.type === 'decision'
+          ? dialog.querySelector('input[name="rh-issue-choice"]:checked')?.value
+          : undefined;
+      const answerNote =
+        preserveScroll && issue.type === 'decision'
+          ? dialog.querySelector('#rh-issue-answer')?.value || ''
+          : '';
+      dialog.classList.add('rh-batch-drawer', 'rh-issue-drawer');
+      dialog.innerHTML = issueDrawerView(issue, queue, policy, {
+        diffMode: issueUi.diffMode,
+        refsExpanded: issueUi.refsExpanded,
+        choiceValue,
+        answerNote,
+      });
+    }
+    if (preserveScroll) {
+      const nextBody = dialog.querySelector('.rh-issue-drawer-body');
+      if (nextBody) nextBody.scrollTop = prevScroll;
+    }
+  }
   const tip = document.createElement('div');
   tip.id = 'agent-history-tooltip';
   tip.className = 'wb-hint-tip';
@@ -1411,6 +1628,7 @@ export function createHistoryController({ state, go, render, reload, control, ro
     hideSegment();
     if (dialog?.open) dialog.close();
     batchPane = null;
+    issueUi.mode = null;
   }
   function current() {
     return state.agentDetail?.history;
@@ -1471,10 +1689,21 @@ export function createHistoryController({ state, go, render, reload, control, ro
       clearTimeout(searchTimer);
       reload();
     }
+    if (dialog?.open && event.target.matches?.('input[name="rh-issue-choice"]')) {
+      for (const card of dialog.querySelectorAll('.rh-option-card')) {
+        const radio = card.querySelector('input[name="rh-issue-choice"]');
+        card.classList.toggle('is-selected', Boolean(radio?.checked));
+      }
+    }
     if (
       dialog?.open &&
       event.target.matches?.('[data-pub-group-toggle], input[name="rh-pub-item"]')
     ) {
+      if (!(issueUi.selectedPubIds instanceof Set)) {
+        issueUi.selectedPubIds = new Set(
+          [...dialog.querySelectorAll('input[name="rh-pub-item"]:checked')].map(el => el.value)
+        );
+      }
       if (event.target.hasAttribute('data-pub-group-toggle')) {
         const g = event.target.getAttribute('data-pub-group-toggle');
         const checked = event.target.checked;
@@ -1482,27 +1711,14 @@ export function createHistoryController({ state, go, render, reload, control, ro
           `input[name="rh-pub-item"][data-group="${g}"]:not(:disabled)`
         )) {
           box.checked = checked;
+          if (checked) issueUi.selectedPubIds.add(box.value);
+          else issueUi.selectedPubIds.delete(box.value);
         }
       } else {
-        const g = event.target.getAttribute('data-group');
-        const groupBoxes = [
-          ...dialog.querySelectorAll(`input[name="rh-pub-item"][data-group="${g}"]:not(:disabled)`),
-        ];
-        const toggle = dialog.querySelector(`[data-pub-group-toggle="${g}"]`);
-        if (toggle && groupBoxes.length) {
-          toggle.checked = groupBoxes.every(b => b.checked);
-          toggle.indeterminate = !toggle.checked && groupBoxes.some(b => b.checked);
-        }
+        if (event.target.checked) issueUi.selectedPubIds.add(event.target.value);
+        else issueUi.selectedPubIds.delete(event.target.value);
       }
-      const total = dialog.querySelectorAll('input[name="rh-pub-item"]').length;
-      const selected = dialog.querySelectorAll('input[name="rh-pub-item"]:checked').length;
-      const counter = dialog.querySelector('#rh-pub-selected-count');
-      if (counter) counter.textContent = `已选 ${selected} / ${total} 项`;
-      const submitBtn = dialog.querySelector('[data-action="history-publish-batch-submit"]');
-      if (submitBtn) {
-        submitBtn.disabled = selected === 0;
-        submitBtn.textContent = `批量发布已选（${selected}）`;
-      }
+      syncBatchGroupStates();
     }
   });
   document.addEventListener('keydown', event => {
@@ -1515,6 +1731,7 @@ export function createHistoryController({ state, go, render, reload, control, ro
   async function handle(action, node) {
     if (['agent-run', 'agent-batch'].includes(action) && !state.id && state.view === 'agents')
       historyFilter(state.ontology).scroll = window.scrollY;
+    if (['evidence', 'agent-detail'].includes(action) && dialog?.open) close();
     if (!action.startsWith('history-')) return false;
     const r = current(),
       d = node.dataset;
@@ -1603,19 +1820,7 @@ export function createHistoryController({ state, go, render, reload, control, ro
         });
         toast?.('已刷新关联对象依赖，请确认后发布');
         await reload();
-        const pool = [
-          ...(state.batchDetail?.issues || []),
-          ...(state.agentDetail?.issues || []),
-          ...(state.runIssues?.publishables || []),
-        ];
-        const updated = pool.find(item => item.id === d.id && item.type === 'publish');
-        if (updated && dialog?.open) {
-          const byId = new Map(pool.map(item => [item.id, item]));
-          const queue = [...byId.values()].filter(item => item.type === 'publish');
-          dialog.innerHTML = issueDrawerView(updated, queue);
-        } else {
-          close();
-        }
+        if (dialog?.open) renderCurrentIssueDrawer({ preserveScroll: true });
       } catch (err) {
         if (errBox) errBox.textContent = err.message || '刷新依赖未完成';
       } finally {
@@ -1625,22 +1830,44 @@ export function createHistoryController({ state, go, render, reload, control, ro
     }
     if (action === 'history-publish-batch') {
       const queue = state.runIssues?.publishables || [];
-      const policy = state.publicationPolicy || state.data?.publicationPolicy || null;
       opener = node;
-      if (!dialog) {
-        dialog = document.createElement('dialog');
-        dialog.className = 'rh-drawer';
-        dialog.setAttribute('aria-labelledby', 'rh-drawer-title');
-        document.body.append(dialog);
-        dialog.addEventListener(
-          'close',
-          () => opener?.isConnected && opener.focus({ preventScroll: true })
-        );
-      }
+      ensureDrawerDialog();
       batchPane = null;
-      dialog.classList.add('rh-batch-drawer');
-      dialog.innerHTML = batchPublishDrawerView(queue, policy);
+      issueUi.mode = 'batch-publish';
+      issueUi.expandedPubIds = new Set(queue[0] ? [queue[0].id] : []);
+      issueUi.selectedPubIds = defaultPubSelectedIds(queue);
+      renderCurrentIssueDrawer();
       if (!dialog.open) dialog.showModal();
+      return true;
+    }
+    if (action === 'history-pub-expand' && dialog?.open) {
+      if (issueUi.expandedPubIds.has(d.id)) issueUi.expandedPubIds.delete(d.id);
+      else issueUi.expandedPubIds.add(d.id);
+      renderCurrentIssueDrawer({ preserveScroll: true });
+      return true;
+    }
+    if (action === 'history-pub-check-toggle' && dialog?.open) {
+      const queue = state.runIssues?.publishables || [];
+      if (!(issueUi.selectedPubIds instanceof Set)) {
+        issueUi.selectedPubIds = defaultPubSelectedIds(queue);
+      }
+      if (issueUi.selectedPubIds.has(d.id)) {
+        issueUi.selectedPubIds.delete(d.id);
+      } else {
+        issueUi.selectedPubIds.add(d.id);
+        issueUi.expandedPubIds.delete(d.id);
+      }
+      renderCurrentIssueDrawer({ preserveScroll: true });
+      return true;
+    }
+    if (action === 'history-diff-mode' && dialog?.open) {
+      issueUi.diffMode = d.mode === 'split' ? 'split' : 'inline';
+      renderCurrentIssueDrawer({ preserveScroll: true });
+      return true;
+    }
+    if (action === 'history-refs-toggle' && dialog?.open) {
+      issueUi.refsExpanded = d.expanded === '1';
+      renderCurrentIssueDrawer({ preserveScroll: true });
       return true;
     }
     if (action === 'history-publish-batch-submit' && dialog?.open && api) {
@@ -1672,8 +1899,9 @@ export function createHistoryController({ state, go, render, reload, control, ro
         await reload();
         const remaining = state.runIssues?.publishables || [];
         if (remaining.length) {
-          const policy = state.publicationPolicy || state.data?.publicationPolicy || null;
-          dialog.innerHTML = batchPublishDrawerView(remaining, policy);
+          issueUi.expandedPubIds = new Set(remaining[0] ? [remaining[0].id] : []);
+          issueUi.selectedPubIds = defaultPubSelectedIds(remaining);
+          renderCurrentIssueDrawer();
         } else {
           close();
         }
@@ -1685,32 +1913,18 @@ export function createHistoryController({ state, go, render, reload, control, ro
       return true;
     }
     if (action === 'history-issue') {
-      const pool = [
-        ...(state.batchDetail?.issues || []),
-        ...(state.agentDetail?.issues || []),
-        ...(state.runIssues?.decisions || []),
-        ...(state.runIssues?.publishables || []),
-        ...(state.runIssues?.systems || []),
-      ];
+      const pool = issuePool();
       const byId = new Map(pool.map(item => [item.id, item]));
       const issue = byId.get(d.id);
       if (!issue) return true;
-      const queue = [...byId.values()].filter(item => item.type === issue.type);
-      const policy = state.publicationPolicy || state.data?.publicationPolicy || null;
       opener = node;
-      if (!dialog) {
-        dialog = document.createElement('dialog');
-        dialog.className = 'rh-drawer';
-        dialog.setAttribute('aria-labelledby', 'rh-drawer-title');
-        document.body.append(dialog);
-        dialog.addEventListener(
-          'close',
-          () => opener?.isConnected && opener.focus({ preventScroll: true })
-        );
-      }
+      ensureDrawerDialog();
       batchPane = null;
-      dialog.classList.add('rh-batch-drawer');
-      dialog.innerHTML = issueDrawerView(issue, queue, policy);
+      issueUi.mode = 'issue';
+      issueUi.issueId = issue.id;
+      issueUi.issueType = issue.type;
+      issueUi.refsExpanded = false;
+      renderCurrentIssueDrawer();
       if (!dialog.open) dialog.showModal();
       return true;
     }
@@ -1739,7 +1953,11 @@ export function createHistoryController({ state, go, render, reload, control, ro
         if (remaining.length) {
           const next = (state.runIssues?.decisions || []).find(item => item.id === remaining[0].id);
           if (next) {
-            dialog.innerHTML = issueDrawerView(next, state.runIssues?.decisions || []);
+            issueUi.mode = 'issue';
+            issueUi.issueId = next.id;
+            issueUi.issueType = next.type;
+            issueUi.refsExpanded = false;
+            renderCurrentIssueDrawer();
             return true;
           }
         }
@@ -1756,13 +1974,10 @@ export function createHistoryController({ state, go, render, reload, control, ro
       dialog?.open &&
       api
     ) {
-      const pool = [
-        ...(state.batchDetail?.issues || []),
-        ...(state.agentDetail?.issues || []),
-        ...(state.runIssues?.publishables || []),
-      ];
+      const pool = issuePool();
       const issue = pool.find(item => item.id === d.id && item.type === 'publish');
       if (!issue) return true;
+      const fromBatch = d.fromBatch === '1';
       const errBox = dialog.querySelector('#rh-issue-error');
       node.disabled = true;
       if (errBox) errBox.textContent = '';
@@ -1797,12 +2012,27 @@ export function createHistoryController({ state, go, render, reload, control, ro
         }
         const remaining = (state.runIssues?.publishables || []).filter(item => item.id !== d.id);
         await reload();
+        if (fromBatch) {
+          const latest = state.runIssues?.publishables || [];
+          if (latest.length) {
+            issueUi.expandedPubIds.delete(d.id);
+            issueUi.selectedPubIds?.delete(d.id);
+            issueUi.mode = 'batch-publish';
+            renderCurrentIssueDrawer({ preserveScroll: true });
+            return true;
+          }
+          close();
+          return true;
+        }
         if (remaining.length) {
           const next = (state.runIssues?.publishables || []).find(
             item => item.id === remaining[0].id
           );
           if (next) {
-            dialog.innerHTML = issueDrawerView(next, state.runIssues?.publishables || []);
+            issueUi.mode = 'issue';
+            issueUi.issueId = next.id;
+            issueUi.issueType = next.type;
+            renderCurrentIssueDrawer();
             return true;
           }
         }
@@ -1890,6 +2120,8 @@ export function createHistoryController({ state, go, render, reload, control, ro
           () => opener?.isConnected && opener.focus({ preventScroll: true })
         );
       }
+      dialog.classList.remove('rh-issue-drawer');
+      issueUi.mode = null;
       if (isBatch) {
         const call = callForSegment(row, d.call) || row.call;
         batchPane = { row, agent: batchAgent(state, batch, row), call, batchId: batch?.id || '' };

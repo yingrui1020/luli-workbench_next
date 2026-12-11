@@ -11,7 +11,15 @@ import {
   buildBatchHistoryView,
   historyIndex,
 } from '../../src/workbench/agents/agent-run-history.mjs';
-import { batchPublishDrawerView, historyView } from '../../public/agents/agent-run-view.mjs';
+import {
+  batchPublishDrawerView,
+  historyView,
+  issueDrawerView,
+} from '../../public/agents/agent-run-view.mjs';
+import {
+  buildInlineDiffHtml,
+  humanizeDecisionText,
+} from '../../public/agents/review-readability.mjs';
 import { compactDuration, compactWan } from '../../public/agents/agent-run-chart.mjs';
 import {
   adoptionPolicy,
@@ -348,11 +356,57 @@ test('independent-reviewer config includes auto-publish toggle and 执行记录 
         type: 'publish',
         proposalId: 'p-1',
         title: '2026 Holiday Haul',
+        businessObject: '2026 BFCM',
         publishCategory: 'human_edited',
         publishLabel: '涉及人工内容',
         publishReason: '修改了人工编辑过的内容',
         recordIds: ['ops-holiday-haul-2026'],
-        records: [{ id: 'ops-holiday-haul-2026', evidenceCount: 2, beforeEvidenceCount: 2 }],
+        records: [
+          {
+            id: 'ops-holiday-haul-2026',
+            name: '2026 Holiday Haul',
+            beforeText: '旧版说明',
+            text: '新版说明',
+            evidenceCount: 2,
+            beforeEvidenceCount: 2,
+          },
+        ],
+      },
+      {
+        id: 'pub:p-2',
+        type: 'publish',
+        proposalId: 'p-2',
+        title: '核心品重保进度',
+        publishCategory: 'evidence_reduced',
+        publishLabel: '删减原有依据',
+        publishReason: '删减了原有依据',
+        recordIds: ['ops-core-2026'],
+        records: [
+          {
+            id: 'ops-core-2026',
+            name: '核心品重保进度',
+            beforeText: '含历史配图',
+            text: '不再引用历史配图',
+            evidenceCount: 1,
+            beforeEvidenceCount: 2,
+            evidenceChanges: [
+              {
+                status: 'removed',
+                sourceId: 's-old',
+                sourceTitle: '旧进度表配图',
+                sourceType: '图片',
+                quote: '已失效配图',
+              },
+              {
+                status: 'kept',
+                sourceId: 's-keep',
+                sourceTitle: '11月3日筹备会纪要',
+                sourceType: '会议纪要',
+                quote: '已有约 11.2 万核心品获得重保资源',
+              },
+            ],
+          },
+        ],
       },
     ],
     { ontologyId: 'ops', enabled: false }
@@ -360,7 +414,103 @@ test('independent-reviewer config includes auto-publish toggle and 执行记录 
   assert.match(drawerHtml, /当前本体未开启自动发布/);
   assert.match(drawerHtml, /data-id="independent-reviewer"/);
   assert.match(drawerHtml, /涉及人工内容（1）/);
+  assert.match(drawerHtml, /删减原有依据（1）/);
+  // human_edited defaults unchecked while evidence_reduced defaults checked -> 1 selected
   assert.match(drawerHtml, /批量发布已选（1）/);
+  assert.match(drawerHtml, /rh-diff-del/);
+  assert.match(drawerHtml, /rh-diff-add/);
+  assert.match(drawerHtml, /展开改动/);
+});
+
+test('待确认与待发布可读性增强：清理内部编号、前置选项、折叠多余依据与红绿对比', () => {
+  const cleaned1 = humanizeDecisionText(
+    '冻结价格力表 FmoudIUWvowNh1xCeTXmImWEyTh-row-2 写「两者取低」；招选 WIP 锚 WBnod18oMo2rIRxWp4SmP0e5y8b 的未解决评论 comment-7673469597567160375 写「取高」。'
+  );
+  assert.equal(cleaned1.hadRawIds, true);
+  assert.doesNotMatch(cleaned1.text, /FmoudIUW|WBnod18|comment-767/);
+  assert.match(cleaned1.text, /第 2 行/);
+
+  const cleaned2 = humanizeDecisionText(
+    '12 月 4 日群消息 om_x100b7e1c8619fcb4e84e4d2dc7b7be1 写明 JP，录屏首帧 om_x100b7e00c69784a50cfb012c877cca4-resource-1 可见。'
+  );
+  assert.equal(cleaned2.hadRawIds, true);
+  assert.doesNotMatch(cleaned2.text, /om_x100/);
+
+  const diff = buildInlineDiffHtml('要求至少 3 条素材', '要求至少 5 条素材');
+  assert.equal(diff.kind, 'changed');
+  assert.match(diff.html, /<del class="rh-diff-del">3<\/del>/);
+  assert.match(diff.html, /<ins class="rh-diff-add">5<\/ins>/);
+
+  const sameDiff = buildInlineDiffHtml('完全一致', '完全一致');
+  assert.equal(sameDiff.kind, 'unchanged');
+
+  const decHtml = issueDrawerView(
+    {
+      id: 'q-1',
+      version: 'v1',
+      type: 'decision',
+      ontologyId: 'ops',
+      businessObject: '2026 BFCM 大促',
+      knowledgeTitle: '商品报名价格门槛口径',
+      description: cleaned1.original,
+      options: [
+        { label: '取较低金额', description: '沿用正式表格口径' },
+        { label: '取较高金额', description: '按评论修订口径' },
+      ],
+      sources: [
+        { sourceId: 's1', sourceTitle: '价格力口径表', sourceType: '表格', quote: '两者取低' },
+        { sourceId: 's2', sourceTitle: '招选规则草稿', sourceType: '文档评论', quote: '取最高' },
+        { sourceId: 's3', sourceTitle: 'Seller Hub 指南', sourceType: '文档', quote: 'lower of' },
+        { sourceId: 's4', sourceTitle: '补充沟通记录', sourceType: '群聊', quote: '待确认' },
+      ],
+    },
+    [{ id: 'q-1', type: 'decision' }]
+  );
+  assert.match(decHtml, /2026 BFCM 大促/);
+  assert.match(decHtml, /商品报名价格门槛口径/);
+  assert.match(decHtml, /查看原始审查记录/);
+  assert.match(decHtml, /价格力口径表/);
+  assert.match(decHtml, /展开其余 1 条依据（共 4 条）/);
+  // Decision options appear BEFORE evidence list
+  assert.ok(decHtml.indexOf('请选择处理方式') < decHtml.indexOf('原文依据（4 条）'));
+
+  const pubDetailHtml = issueDrawerView(
+    {
+      id: 'pub:p-2',
+      type: 'publish',
+      proposalId: 'p-2',
+      title: '核心品重保进度',
+      businessObject: '2026 BFCM 核心品池',
+      publishCategory: 'evidence_reduced',
+      publishLabel: '删减原有依据',
+      publishReason: '删减了原有依据',
+      recordIds: ['ops-core'],
+      records: [
+        {
+          id: 'ops-core',
+          name: '核心品重保进度',
+          beforeText: '旧说明',
+          text: '新说明',
+          beforeEvidenceCount: 2,
+          evidenceCount: 1,
+          evidenceChanges: [
+            {
+              status: 'removed',
+              sourceId: 's-old',
+              sourceTitle: '历史配图',
+              sourceType: '图片',
+              quote: '已失效配图',
+            },
+          ],
+        },
+      ],
+    },
+    [{ id: 'pub:p-2', type: 'publish' }]
+  );
+  assert.match(pubDetailHtml, /返回批量总览/);
+  assert.match(pubDetailHtml, /移除依据/);
+  assert.match(pubDetailHtml, /历史配图/);
+  assert.match(pubDetailHtml, /左右原文/);
 });
 
 test('graduated auto-publish allows AI-owned non-shrinking claim enrichment while guarding human edits and evidence drops', () => {

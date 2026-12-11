@@ -442,6 +442,76 @@ function publicationPoliciesList() {
     });
 }
 
+const sourceKindLabel = {
+  document: '文档',
+  feishu_doc: '文档',
+  wiki: '文档',
+  sheet: '表格',
+  feishu_sheet: '表格',
+  chat: '群聊',
+  feishu_chat: '群聊',
+  meeting: '会议纪要',
+  feishu_meeting: '会议纪要',
+  manual: '人工材料',
+};
+
+function resolveIssueSource(store, fallbackMap, ref) {
+  const src = ref?.sourceId ? store.getSource(ref.sourceId) : null;
+  const sourceTitle = src?.title || fallbackMap.get(ref?.sourceId) || '引用资料';
+  const baseType = sourceKindLabel[src?.kind] || '资料';
+  const sourceType =
+    ref?.imageId || ref?.mediaId
+      ? '图片'
+      : String(ref?.blockId || '').startsWith('comment-')
+        ? '文档评论'
+        : baseType;
+  return {
+    sourceId: ref?.sourceId || '',
+    snapshotId: ref?.snapshotId || '',
+    blockId: ref?.blockId || '',
+    imageId: ref?.imageId || ref?.mediaId || '',
+    quote: ref?.quote || ref?.excerpt || '',
+    label: ref?.label || '',
+    sourceTitle,
+    sourceType,
+  };
+}
+
+function evidenceMatchKey(ev) {
+  const img = ev?.imageId || ev?.mediaId || '';
+  const blk = ev?.blockId || '';
+  if (ev?.sourceId && (blk || img)) return `${ev.sourceId}|${blk}|${img}`;
+  return `${ev?.sourceId || ''}|${String(ev?.quote || ev?.excerpt || '')
+    .trim()
+    .slice(0, 80)}`;
+}
+
+function diffRecordEvidence(beforeList, afterList, resolveRef) {
+  const before = Array.isArray(beforeList) ? beforeList : [];
+  const after = Array.isArray(afterList) ? afterList : [];
+  const beforeKeys = new Map();
+  for (const ev of before) {
+    const k = evidenceMatchKey(ev);
+    if (!beforeKeys.has(k)) beforeKeys.set(k, ev);
+  }
+  const afterKeys = new Map();
+  for (const ev of after) {
+    const k = evidenceMatchKey(ev);
+    if (!afterKeys.has(k)) afterKeys.set(k, ev);
+  }
+  const removed = [];
+  const added = [];
+  const kept = [];
+  for (const [k, ev] of beforeKeys.entries()) {
+    if (!afterKeys.has(k)) removed.push({ status: 'removed', ...resolveRef(ev) });
+  }
+  for (const [k, ev] of afterKeys.entries()) {
+    if (!beforeKeys.has(k)) added.push({ status: 'added', ...resolveRef(ev) });
+    else kept.push({ status: 'kept', ...resolveRef(ev) });
+  }
+  return [...removed, ...added, ...kept];
+}
+
 function actionableIssues(ontologyId) {
   const ontologies = ontologyId
     ? [ontologyId]
@@ -450,37 +520,81 @@ function actionableIssues(ontologyId) {
   const systems = [];
   const publishables = [];
   const seenSystem = new Set();
+  const currentById = new Map(store.snapshot.records.map(r => [r.id, r]));
   for (const oid of ontologies) {
     const { value } = currentReview(oid);
     const work = value.work;
     const sourcesById = new Map((value.sources || []).map(s => [s.id, s.title]));
+    const resolveRef = ref => resolveIssueSource(store, sourcesById, ref);
     for (const group of work.questionGroups || []) {
       const runIds = [...new Set((group.members || []).map(m => m.runId).filter(Boolean))];
+      const subjectNames = (group.subjectIds || [])
+        .map(sid => currentById.get(sid)?.name)
+        .filter(Boolean);
+      const businessObject = [
+        group.identity?.subject || subjectNames[0] || '',
+        group.identity?.period || '',
+        group.identity?.scope || '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      const knowledgeTitle =
+        group.identity?.issue ||
+        group.recordNames?.[0] ||
+        group.proposalTitles?.[0] ||
+        '业务口径确认';
       decisions.push({
         id: group.id,
         version: group.version,
         type: 'decision',
         ontologyId: oid,
+        businessObject,
+        knowledgeTitle,
+        identity: group.identity || null,
         description: group.description,
         options: Array.isArray(group.options) ? group.options : [],
         runIds,
-        sources: (group.sources || []).map(ref => ({
-          ...ref,
-          sourceTitle: sourcesById.get(ref.sourceId) || '引用资料',
-        })),
+        sources: (group.sources || []).map(resolveRef),
         members: group.members || [],
       });
     }
     const readySet = new Set(work.humanPublishIds || work.readyIds || []);
-    const currentById = new Map(store.snapshot.records.map(r => [r.id, r]));
     for (const proposal of value.proposals || []) {
       if (proposal.state !== 'pending' || !readySet.has(proposal.id)) continue;
       const recordIds = work.readyRecords?.[proposal.id] || [];
       if (!recordIds.length) continue;
       const selectedRecords = (proposal.records || []).filter(r => recordIds.includes(r.id));
+      const proposalById = new Map((proposal.records || []).map(r => [r.id, r]));
+      const lookupName = id => proposalById.get(id)?.name || currentById.get(id)?.name || '';
       const classification = classifyPublishableRecords(selectedRecords, currentById, {
         automaticEnabled: Boolean(work.automatic?.enabled),
       });
+      const mappedRecords = selectedRecords.map(r => {
+        const existing = currentById.get(r.id);
+        const subjectName = r.subjectId ? lookupName(r.subjectId) : '';
+        const relationTitle =
+          r.kind === 'relation'
+            ? [
+                lookupName(r.fromId) || r.fromId,
+                r.relationType || '关联',
+                lookupName(r.toId) || r.toId,
+              ]
+                .filter(Boolean)
+                .join(' → ')
+            : '';
+        return {
+          id: r.id,
+          kind: r.kind,
+          name: r.name || r.title || relationTitle || subjectName || r.id,
+          businessObject: subjectName || (r.kind === 'object' ? r.name || '' : ''),
+          text: r.text || r.summary || '',
+          beforeText: existing ? existing.text || existing.summary || '' : '',
+          beforeEvidenceCount: existing ? (existing.evidence || []).length : null,
+          evidenceCount: (r.evidence || []).length,
+          evidenceChanges: diffRecordEvidence(existing?.evidence, r.evidence, resolveRef),
+        };
+      });
+      const businessObject = mappedRecords.find(r => r.businessObject)?.businessObject || '';
       publishables.push({
         id: 'pub:' + proposal.id,
         type: 'publish',
@@ -488,24 +602,14 @@ function actionableIssues(ontologyId) {
         expectedHash: proposal.expectedHash,
         runId: proposal.runId || null,
         ontologyId: oid,
-        title: proposal.title || '待发布知识候选',
+        title: proposal.title || mappedRecords[0]?.name || '待发布知识候选',
+        businessObject,
         summary: proposal.summary || '',
         publishCategory: classification.category,
         publishLabel: classification.label,
         publishReason: classification.reason,
         recordIds,
-        records: selectedRecords.map(r => {
-          const existing = currentById.get(r.id);
-          return {
-            id: r.id,
-            kind: r.kind,
-            name: r.name || r.title || r.id,
-            text: r.text || r.summary || '',
-            beforeText: existing ? existing.text || existing.summary || '' : '',
-            beforeEvidenceCount: existing ? (existing.evidence || []).length : null,
-            evidenceCount: (r.evidence || []).length,
-          };
-        }),
+        records: mappedRecords,
         totalCount: (proposal.records || []).length,
         targetChanged: Boolean(proposal.targetChanged),
         automaticEnabled: Boolean(work.automatic?.enabled),
