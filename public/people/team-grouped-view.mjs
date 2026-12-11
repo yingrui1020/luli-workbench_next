@@ -4,6 +4,36 @@ import { mountRelationCanvas } from '../ontology/relation-canvas.mjs';
 import { dutyTitle, peopleInTeams, teamRows } from './team-graph-model.mjs';
 import { portrait } from './graph-portraits.mjs';
 
+const MAX_SEED_FONT_PX = 16;
+
+function polishSeedNode(host) {
+  const seed = host.querySelector('.node.seed');
+  const name = seed?.querySelector('.name');
+  if (!seed || !name) return;
+  const inlineSize = Number.parseFloat(name.style.fontSize);
+  if (inlineSize > MAX_SEED_FONT_PX) name.style.fontSize = MAX_SEED_FONT_PX + 'px';
+  if (seed.dataset.seedSized) return;
+  seed.dataset.seedSized = '1';
+  const curW = Number.parseFloat(seed.style.width);
+  const curLeft = Number.parseFloat(seed.style.left);
+  const ctx = document.createElement('canvas').getContext('2d');
+  if (ctx && Number.isFinite(curW) && Number.isFinite(curLeft)) {
+    ctx.font = `600 ${MAX_SEED_FONT_PX}px ` + getComputedStyle(host).fontFamily;
+    const neededW = Math.ceil(ctx.measureText(name.textContent || '').width) + 56;
+    if (neededW > curW && neededW <= 320) {
+      seed.style.width = neededW + 'px';
+      seed.style.left = curLeft - (neededW - curW) / 2 + 'px';
+    }
+  }
+  const curH = Number.parseFloat(seed.style.height);
+  const curTop = Number.parseFloat(seed.style.top);
+  if (Number.isFinite(curH) && Number.isFinite(curTop) && name.scrollHeight + 12 > curH) {
+    const neededH = Math.ceil(name.scrollHeight + 12);
+    seed.style.height = neededH + 'px';
+    seed.style.top = curTop - (neededH - curH) / 2 + 'px';
+  }
+}
+
 // Start a two-business comparison on parallel branches. After opening, the released canvas owns positions and pins.
 function comparisonScene(host, graph, config, cards) {
   const teams = config.comparedTeams;
@@ -136,6 +166,7 @@ export function mountGroupedTeams(host, graph, config, notify) {
   }
   function publish(model) {
     scene = model;
+    polishSeedNode(host);
     const card =
       cards.get(model.selected) ||
       cards.get(model.edge?.line.to) ||
@@ -188,11 +219,13 @@ export function mountGroupedTeams(host, graph, config, notify) {
     publish
   );
   enforceReadableZoom();
+  polishSeedNode(host);
   return {
     ...canvas,
     fit() {
       canvas.fit();
       enforceReadableZoom();
+      polishSeedNode(host);
     },
     reveal(id, expand = true) {
       member = null;

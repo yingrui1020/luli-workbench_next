@@ -13,7 +13,7 @@ export function recordFace(p, item, sent = false) {
   return `<span class="record-face">${personAvatar({ ...p, name: p.name || '?' }, { hint, appearancePath: path })}${sent ? `<span class="record-sender" aria-hidden="true">${icon('chat')}</span>` : ''}</span>`;
 }
 function faces(people, item, compact, { senders = new Set(), missing = 0, role = '成员' } = {}) {
-  const max = compact ? 4 : 12,
+  const max = compact ? 3 : 12,
     visible = people.length === max + 1 && !missing ? people : people.slice(0, max),
     hidden = people.slice(visible.length);
   const unknown = compact ? missing : 0,
@@ -31,7 +31,7 @@ function faces(people, item, compact, { senders = new Set(), missing = 0, role =
   } else if (n) {
     tip = `<span class="record-overflow" tabindex="0" data-tip="${e(names)}" aria-label="${e('其余' + n + '人，' + names)}">+${n}</span>`;
   }
-  return `<span class="record-faces">${visible.map(p => recordFace(p, item, !compact && senders.has(p.key))).join('')}${tip}</span>`;
+  return `<span class="record-faces"${compact ? ' style="flex-wrap:nowrap"' : ''}>${visible.map(p => recordFace(p, item, !compact && senders.has(p.key))).join('')}${tip}</span>`;
 }
 const line = (label, body) =>
   `<div class="record-roster-line" role="group" aria-label="${e(label)}">${label ? meta(label) : ''}${body}</div>`;
@@ -53,13 +53,13 @@ export function recordPeople(item, compact = false) {
       const why =
         endpoints || (r.total != null ? '共 ' + count(r.total) + '参会。' : '参会人数未获取。');
       const missing = r.members.length ? '谁发过言还未核实。' : '名单未获取，无法确认谁发过言。';
-      body = line(
-        compact ? '' : '参会',
-        faces(r.members, item, compact) +
-          (r.total === 0 && !tags
-            ? meta('0 人')
-            : factHint('参会信息', why + missing + tags, total))
-      );
+      const hintLabel = compact && r.members.length ? '' : total;
+      body = `<div class="record-roster-line" role="group" aria-label="${e(compact ? '' : '参会')}"${compact ? ' style="flex-wrap:nowrap"' : ''}>${compact ? '' : meta('参会')}${
+        faces(r.members, item, compact, { missing: unnamed, role: '参会人' }) +
+        (r.total === 0 && !tags
+          ? meta('0 人')
+          : factHint('参会信息', why + missing + tags, hintLabel))
+      }</div>`;
     } else {
       const row = (title, items) =>
         line(

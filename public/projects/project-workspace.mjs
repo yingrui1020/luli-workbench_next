@@ -267,8 +267,8 @@ export function createProjects({ app, shell, isActive, navigate }) {
   function updateListResults() {
     const host = page.querySelector('[data-project-results]');
     if (host) host.innerHTML = listTable();
-    const reset = page.querySelector('[data-act="reset-filters"]');
-    if (reset && reset.closest('.pd-filterbar')) {
+    const reset = page.querySelector('.pd-filterbar [data-act="reset-filters"]');
+    if (reset) {
       reset.hidden = !filters.query.trim() && !filters.status;
     }
   }

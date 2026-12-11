@@ -1067,6 +1067,7 @@ export function collectionSteps(task, agents = [], ontologies = []) {
       label: '本体整理',
       actor: agentIdentity(dispatchAgent(agents, step2.concurrencyMode, dispatchCount)),
       scope:
+        step2.ontologyName ||
         ontologies.find(ontology => ontology.id === step2.ontologyId)?.name ||
         step2.ontologyId ||
         '—',

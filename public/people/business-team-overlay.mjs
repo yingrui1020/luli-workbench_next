@@ -7,6 +7,36 @@ import { portrait } from './graph-portraits.mjs';
 const CORE_NEIGHBOR_LIMIT = 24;
 const MIN_READABLE_ZOOM = 60;
 const TARGET_READABLE_ZOOM = 68;
+const MAX_SEED_FONT_PX = 16;
+
+function polishSeedNode(host, measure) {
+  const seed = host.querySelector('.node.seed');
+  const name = seed?.querySelector('.name');
+  if (!seed || !name) return;
+  const inlineSize = Number.parseFloat(name.style.fontSize);
+  if (inlineSize > MAX_SEED_FONT_PX) name.style.fontSize = MAX_SEED_FONT_PX + 'px';
+  if (seed.dataset.seedSized) return;
+  seed.dataset.seedSized = '1';
+  const curW = Number.parseFloat(seed.style.width);
+  const curLeft = Number.parseFloat(seed.style.left);
+  if (Number.isFinite(curW) && Number.isFinite(curLeft)) {
+    measure.font = `600 ${MAX_SEED_FONT_PX}px ` + getComputedStyle(host).fontFamily;
+    const textW = Math.ceil(measure.measureText(name.textContent || '').width);
+    const neededW = textW + 56;
+    if (neededW > curW && neededW <= 320) {
+      const delta = neededW - curW;
+      seed.style.width = neededW + 'px';
+      seed.style.left = curLeft - delta / 2 + 'px';
+    }
+  }
+  const curH = Number.parseFloat(seed.style.height);
+  const curTop = Number.parseFloat(seed.style.top);
+  if (Number.isFinite(curH) && Number.isFinite(curTop) && name.scrollHeight + 12 > curH) {
+    const neededH = Math.ceil(name.scrollHeight + 12);
+    seed.style.height = neededH + 'px';
+    seed.style.top = curTop - (neededH - curH) / 2 + 'px';
+  }
+}
 
 function pickCoreHiddenNodes(root, index, cards, config) {
   if (config.showAllNodes) return [];
@@ -195,6 +225,7 @@ export function mountBusinessOverlay(host, graph, config, notify, business) {
   }
   canvas = mountRelationCanvas(host, config, index, config.typeLabels, model => {
     scene = model;
+    polishSeedNode(host, measure);
     if (member && (model.selected !== member.team || model.edge)) member = null;
     for (const button of host.querySelectorAll('[data-member]'))
       button.setAttribute('aria-pressed', String(button.dataset.member === member?.id));
@@ -212,6 +243,7 @@ export function mountBusinessOverlay(host, graph, config, notify, business) {
     });
   });
   enforceReadableZoom();
+  polishSeedNode(host, measure);
   function openTeams() {
     return [...activeCards.values()].filter(card => card.open).map(card => card.id);
   }
@@ -221,12 +253,14 @@ export function mountBusinessOverlay(host, graph, config, notify, business) {
     if (member && !next.has(member.team)) member = null;
     canvas.resizeRosters(focus);
     enforceReadableZoom();
+    polishSeedNode(host, measure);
   }
   return {
     ...canvas,
     fit() {
       canvas.fit();
       enforceReadableZoom();
+      polishSeedNode(host, measure);
     },
     setRosters,
     restart() {

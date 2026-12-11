@@ -2026,7 +2026,7 @@ export async function organizationWorkspace({
     })
     .join('');
   const reviewFilterBar = reviewEntries.length
-    ? '<div class="workspace-filter list-filter-row org-review-filters"><div class="filter-controls">' +
+    ? '<div class="workspace-filter list-filter-row org-review-filters"><div class="filter-controls filter-group">' +
       searchInput({
         placeholder: '搜索名册、人员或线索说明',
         label: '搜索待核对记录',
@@ -2114,24 +2114,22 @@ export async function organizationWorkspace({
                       : '已关联来源'
                     : '<span class="muted">手工维护</span>',
                   v.version ? '第 ' + e(v.version) + ' 版' : '初始版本',
-                  actions(
+                  '<div class="inline-actions" style="display:inline-flex;align-items:center;gap:12px;white-space:nowrap;flex-wrap:nowrap">' +
                     btn(
                       'rename-list-book',
                       '重命名',
                       itemAttr(v.id) + ' aria-label="重命名 ' + e(v.name) + '"',
                       'inline-action'
-                    ),
-                    ...(v.sourceId
-                      ? [
-                          btn(
-                            'run-list-book',
-                            '核对更新',
-                            itemAttr(v.id) + ' aria-label="核对更新 ' + e(v.name) + '"',
-                            'inline-action'
-                          ),
-                        ]
-                      : [])
-                  ),
+                    ) +
+                    (v.sourceId
+                      ? btn(
+                          'run-list-book',
+                          '核对更新',
+                          itemAttr(v.id) + ' aria-label="核对更新 ' + e(v.name) + '"',
+                          'inline-action'
+                        )
+                      : '') +
+                    '</div>',
                 ]),
                 ''
               ) +

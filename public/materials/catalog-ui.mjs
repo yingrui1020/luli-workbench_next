@@ -793,7 +793,7 @@ export function createCatalog({
   async function orchestrationContext(fallback = []) {
     if (!integrated) return { agents: [], ontologies: fallback };
     const directory = await readAgentDirectory(workbenchApi).catch(() => null);
-    if (directory?.ontologies) return directory;
+    if (directory?.ontologies?.length) return directory;
     const workspace = await workbenchApi('/api/agent/workspace?deferPending=1').catch(() => null);
     return {
       agents: directory?.agents || agentDirectory(workspace),
@@ -847,8 +847,8 @@ export function createCatalog({
       fallback
     );
   }
-  function pageHead(label, pageTabs = '', description = '', portrait = '') {
-    return `<header class="materials-heading"><div class="materials-title"><div><h1 id="page-title" tabindex="-1">${portrait ? `<span class="catalog-person-identity">${portrait}<span>${e(label)}</span></span>` : e(label)}</h1>${description ? sub(description) : ''}</div></div>${pageTabs}</header>`;
+  function pageHead(label, pageTabs = '', description = '', portrait = '', top = '') {
+    return `<header class="materials-heading">${top}<div class="materials-title"><div><h1 id="page-title" tabindex="-1">${portrait ? `<span class="catalog-person-identity">${portrait}<span>${e(label)}</span></span>` : e(label)}</h1>${description ? sub(description) : ''}</div></div>${pageTabs}</header>`;
   }
   function panel(heading, content, actions = '', cls = '') {
     return `<section class="materials-panel ${cls}">${heading || actions ? `<div class="materials-panel-heading">${heading ? `<h2>${e(heading)}</h2>` : '<span></span>'}<div class="head-actions">${actions}</div></div>` : ''}${content}</section>`;
@@ -1015,7 +1015,7 @@ export function createCatalog({
           chat && roster ? `当前范围 ${roster.senders?.length || 0} 位已识别发言人` : '';
         const participants =
           kind === 'manual'
-            ? e(item.submitter || '未注明')
+            ? `<span class="nowrap-text" style="white-space:nowrap">${e(item.submitter || '未注明')}</span>`
             : chatRosterTip
               ? `<div title="${e(chatRosterTip)}" data-tip="${e(chatRosterTip)}">${recordPeople(item, true)}</div>`
               : recordPeople(item, true);
@@ -1040,9 +1040,11 @@ export function createCatalog({
               : item.publishedAt
                 ? at(item.publishedAt)
                 : '未注明';
+        const nowrapTime = value =>
+          `<span class="nowrap-time source-date" style="white-space:nowrap;overflow-wrap:normal;word-break:keep-all"><time class="catalog-time-value">${e(value)}</time></span>`;
         const times = chat
-          ? `<div title="${e('采集范围：' + originalValue)}" data-tip="${e('采集范围：' + originalValue)}">${item.recentMessageAt ? '<span class="catalog-time-line">最近消息 <time class="catalog-time-value">' + e(at(item.recentMessageAt)) + '</time></span>' : '暂无可见消息'}${item.lastCheckedAt ? `<p class="materials-row-meta catalog-time-line">最近核实 <time class="catalog-time-value">${e(at(item.lastCheckedAt))}</time></p>` : ''}</div>`
-          : `<div class="catalog-time-line">${e(original)} <time class="catalog-time-value">${e(originalValue)}</time></div><p class="materials-row-meta catalog-time-line">资料库更新 <time class="catalog-time-value">${e(item.fetchedAt ? at(item.fetchedAt) : '尚未入库')}</time></p>`;
+          ? `<div title="${e('采集范围：' + originalValue)}" data-tip="${e('采集范围：' + originalValue)}">${item.recentMessageAt ? '<div class="catalog-time-line" style="white-space:nowrap">最近消息 ' + nowrapTime(at(item.recentMessageAt)) + '</div>' : '暂无可见消息'}${item.lastCheckedAt ? `<p class="materials-row-meta catalog-time-line" style="white-space:nowrap">最近核实 ${nowrapTime(at(item.lastCheckedAt))}</p>` : ''}</div>`
+          : `<div class="catalog-time-line" style="white-space:nowrap">${e(original)} ${nowrapTime(originalValue)}</div><p class="materials-row-meta catalog-time-line" style="white-space:nowrap">资料库更新 ${nowrapTime(item.fetchedAt ? at(item.fetchedAt) : '尚未入库')}</p>`;
         const attrs = `data-id="${e(item.id)}"`,
           compact = (label, action, extra = '') =>
             b(label, action, attrs + ' ' + extra, 'inline-action');
@@ -1062,7 +1064,7 @@ export function createCatalog({
                 ? link('确认用途', { ...detail, tab: 'history' }, 'inline-action')
                 : link('查看总结', { ...detail, tab: 'organization' }, 'inline-action')
               : '';
-        const actions = `<div class="catalog-actions">${update}${second}<button type="button" class="inline-action" data-removal-action="one" data-id="${e(item.id)}">删除</button></div>`;
+        const actions = `<div class="catalog-actions inline-actions" style="display:inline-flex;align-items:center;flex-wrap:nowrap;white-space:nowrap;gap:10px">${update}${second}<button type="button" class="inline-action" data-removal-action="one" data-id="${e(item.id)}">删除</button></div>`;
         const cells = [
           `<label class="checkbox"><input type="checkbox" data-record-select="${e(key)}" aria-label="选择 ${e(item.title)}"></label>`,
           headline,
@@ -1255,8 +1257,8 @@ export function createCatalog({
         <td><span class="badge">${e(type)}</span></td>
         <td>${runStatus(first.status)}${sub(first.summary)}</td>
         <td>${runStatus(second.status)}${second.scope && second.scope !== '—' ? sub(second.scope) : ''}</td>
-        <td class="catalog-time-cell"><time class="catalog-time-value">${e(at(task.createdAt))}</time></td>
-        <td class="catalog-actions-cell"><div class="catalog-actions">${rowActions.join('') || '—'}</div></td></tr>`;
+        <td class="catalog-time-cell"><span class="nowrap-time source-date" style="white-space:nowrap;overflow-wrap:normal;word-break:keep-all"><time class="catalog-time-value">${e(at(task.createdAt))}</time></span></td>
+        <td class="catalog-actions-cell"><div class="catalog-actions inline-actions" style="display:inline-flex;align-items:center;flex-wrap:nowrap;white-space:nowrap;gap:12px">${rowActions.join('') || '—'}</div></td></tr>`;
       })
       .join('');
     const toolbar = `<form id="catalog-search" class="materials-filters workspace-filter list-filter-row">
@@ -1297,7 +1299,7 @@ export function createCatalog({
         batch: '1',
         ontology: step.ontologyId,
       }),
-      'content-link sync-batch-link'
+      'inline-action'
     );
   }
   function syncStepsTable(task) {
@@ -2875,6 +2877,7 @@ export function createCatalog({
         personOrganizations(result.organizationDuties) +
         projectReferences(result);
     }
+    const backBar = `<div class="materials-reading-actions">${readingBack(route.back ? Object.fromEntries(new URLSearchParams(route.back)) : { view: 'people' }, new URLSearchParams(route.back).get('view') === 'voices' ? '返回录音样本' : '返回人员目录')}${(result.ontologyReferences || []).length ? `<div class="head-actions">${result.ontologyReferences.map(item => workbenchLink('查看' + e(item.name) + '中的知识与协作', '#' + new URLSearchParams({ ontology: item.id, view: 'library', subview: 'explore', kind: 'person', id: item.personId, filter: p.name }))).join('')}</div>` : ''}</div>`;
     return (
       pageHead(
         p.name,
@@ -2888,9 +2891,9 @@ export function createCatalog({
           'tab'
         ),
         '',
-        personAvatar(p, { large: true })
-      ) +
-      `<div class="materials-work"><div class="materials-reading-actions">${readingBack(route.back ? Object.fromEntries(new URLSearchParams(route.back)) : { view: 'people' }, new URLSearchParams(route.back).get('view') === 'voices' ? '返回录音样本' : '返回人员目录')}<div class="head-actions">${(result.ontologyReferences || []).map(item => workbenchLink('查看' + e(item.name) + '中的知识与协作', '#' + new URLSearchParams({ ontology: item.id, view: 'library', subview: 'explore', kind: 'person', id: item.personId, filter: p.name }))).join('')}</div></div>${body}</div>`
+        personAvatar(p, { large: true }),
+        backBar
+      ) + `<div class="materials-work">${body}</div>`
     );
   }
 
@@ -3018,13 +3021,18 @@ export function createCatalog({
             orchestrationContext(),
           ]);
           result = { ...policies, syncSettings, orchestration };
-        } else
-          result = await query('collection-tasks', {
-            offset: requested.offset,
-            limit: 20,
-            runType: requested.runType || 'all',
-            attention: requested.attention,
-          });
+        } else {
+          const [tasks, orchestration] = await Promise.all([
+            query('collection-tasks', {
+              offset: requested.offset,
+              limit: 20,
+              runType: requested.runType || 'all',
+              attention: requested.attention,
+            }),
+            orchestrationContext(),
+          ]);
+          result = { ...tasks, orchestration };
+        }
       } else if (requested.view === 'collection') {
         const [task, orchestration] = await Promise.all([
           query('collection-task', { id: requested.id }),

@@ -55,6 +55,20 @@
   stroke-dasharray: 2 5;
   stroke-width: 2px;
 }
+.team-graph .relation-stage .node.seed,
+.team-graph .relation-stage .world[data-compact='yes'] .node.seed {
+  font-size: 16px;
+  line-height: var(--reading-line);
+  font-weight: 600;
+  padding: 5px 7px;
+  gap: 5px;
+}
+.team-graph .relation-stage .node.seed .name,
+.team-graph .relation-stage .world[data-compact='yes'] .node.seed .name {
+  font-size: 16px !important;
+  line-height: 1.25;
+  text-wrap: balance;
+}
 .team-graph .relation-stage .node.person {
   padding-inline: 4px;
   gap: 4px;
@@ -65,6 +79,24 @@
 }
 .team-graph .business-knowledge-row p {
   margin: 4px 0 0;
+}
+.team-graph .team-roster-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+.team-graph .team-roster-row > .inline-action {
+  min-width: 0;
+  padding-inline: 0;
+  text-align: left;
+}
+.team-graph .team-roster-count {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
+  font-variant-numeric: tabular-nums;
 }
 .team-graph .inspector-content button.inline-action {
   white-space: normal;
@@ -92,7 +124,7 @@
 .team-graph .roster-knowledge .business-knowledge-row p {
   font-size: var(--list-support-font);
   color: var(--text-secondary);
-  line-height: var(--body-line);
+  line-height: var(--list-support-line);
 }
 .team-graph .roster-card-measure {
   position: absolute;
@@ -140,6 +172,7 @@
 .team-graph .roster-switch {
   min-height: var(--tab-height);
   font-size: var(--control-font);
+  line-height: var(--control-line);
 }
 .team-graph .roster-switch .checkbox {
   display: inline-flex;
@@ -171,6 +204,7 @@
   width: 36px;
   height: 36px;
   font-size: var(--section-font);
+  line-height: var(--section-line);
 }
 .team-graph .roster-person-heading {
   display: flex;
@@ -206,6 +240,7 @@
   margin-left: auto;
   flex: none;
   font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   font-weight: 400;
   color: var(--text-secondary);
 }
@@ -221,6 +256,7 @@
   max-width: 100%;
   min-height: 24px;
   font-size: var(--list-support-font);
+  line-height: var(--list-support-line);
   padding: 0;
 }
 .team-graph .business-roster-card .roster-member > span:last-child {
@@ -244,6 +280,7 @@
   min-height: var(--toolbar-height);
   gap: 6px;
   font-size: var(--control-font);
+  line-height: var(--control-line);
 }
 .project-layer-tools .inline-action,
 .project-layer-tools button {

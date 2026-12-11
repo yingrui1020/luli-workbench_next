@@ -661,9 +661,9 @@ export function createTeamExplorer(ctx) {
               groups
                 .map(
                   id =>
-                    '<div class="business-knowledge-row">' +
+                    '<div class="business-knowledge-row team-roster-row">' +
                     groupButton(id, graph.nodes.get(id).name) +
-                    ' <small class="muted">' +
+                    '<small class="muted team-roster-count">' +
                     teamPeople(graph, id).length +
                     ' 人</small></div>'
                 )
@@ -681,9 +681,9 @@ export function createTeamExplorer(ctx) {
           .map(id => {
             const n = teamPeople(graph, id).length;
             return (
-              '<div class="business-knowledge-row">' +
+              '<div class="business-knowledge-row team-roster-row">' +
               groupButton(id, graph.nodes.get(id).name) +
-              ' <small class="muted">' +
+              '<small class="muted team-roster-count">' +
               (n ? n + ' 人' : '') +
               '</small></div>'
             );
