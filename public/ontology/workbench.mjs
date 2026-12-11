@@ -212,7 +212,7 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
       node.focus();
     } else toast(message);
   }
-  async function api(path, body) {
+  async function api(path, body, { _retriedSession = false } = {}) {
     const response = await fetch(path, {
       method: body ? 'POST' : 'GET',
       headers: body ? { 'Content-Type': 'application/json', 'X-Luli-Session': state.session } : {},
@@ -226,6 +226,21 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
           )
       );
     const value = await response.json();
+    if (
+      body &&
+      response.status === 403 &&
+      !_retriedSession &&
+      String(value?.error || '').includes('页面已过期')
+    ) {
+      const fresh = await fetch('/api/session', { method: 'GET' });
+      if (fresh.ok) {
+        const info = await fresh.json();
+        if (info?.session) {
+          state.session = info.session;
+          return api(path, body, { _retriedSession: true });
+        }
+      }
+    }
     if (!response.ok) {
       const failure = Error(String(value.error || '操作未完成').replaceAll('知识条目', '知识'));
       failure.status = response.status;

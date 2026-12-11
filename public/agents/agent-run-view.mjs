@@ -35,6 +35,13 @@ import {
 import { utilityButton, listActions } from '../core/list-controls.mjs';
 import { routeHash } from '../core/workbench-route.mjs';
 
+const newOperationId = () => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `op-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+};
+
 const isRunningTask = status =>
   activeRunStatus(status) && status !== 'waiting' && status !== '已暂停';
 
@@ -1219,8 +1226,8 @@ export function batchPublishDrawerView(queue = [], policy = null, uiState = {}) 
     <div class="rh-issue-drawer-body">
       ${policyNotice}
       ${groupHtml || '<p class="muted">当前没有待发布知识。</p>'}
-      <p id="rh-issue-error" class="form-error" role="alert"></p>
     </div>
+    <p id="rh-issue-error" class="rh-drawer-error form-error" role="alert"></p>
     <footer class="rh-drawer-footer"><span class="small muted" id="rh-pub-selected-count">已选 ${selectedCount} / ${queue.length} 项</span><div class="head-actions">${b('关闭', 'history-close', '', 'secondary')}${b(
       `批量发布已选（${selectedCount}）`,
       'history-publish-batch-submit',
@@ -1308,8 +1315,8 @@ export function issueDrawerView(issue, queue = [], policy = null, uiState = {}) 
             : ''
         }
         <section class="rh-drawer-section rh-pub-detail-section"><h3>变动内容与依据（${issue.recordIds?.length || 0} / ${issue.totalCount || issue.recordIds?.length || 0}）</h3>${records || '<p class="muted">暂无条目预览</p>'}</section>
-        <p id="rh-issue-error" class="form-error" role="alert"></p>
       </div>
+      <p id="rh-issue-error" class="rh-drawer-error form-error" role="alert"></p>
       <footer class="rh-drawer-footer">${nav}<div class="head-actions">${b(
         '不采纳',
         'history-publish-dismiss',
@@ -1375,8 +1382,8 @@ export function issueDrawerView(issue, queue = [], policy = null, uiState = {}) 
         <label class="field rh-decision-note"><span>${options ? '补充口径说明（可选）' : '业务答复'}</span><textarea id="rh-issue-answer" maxlength="4000" rows="2" placeholder="${options ? '如需补充特殊条件可填写，不填可直接按所选提交' : '请填写你的业务确认结论'}">${e(uiState.answerNote || '')}</textarea></label>
       </section>
       ${renderDecisionEvidenceList(issue.sources || [], { expanded: refsExpanded })}
-      <p id="rh-issue-error" class="form-error" role="alert"></p>
     </div>
+    <p id="rh-issue-error" class="rh-drawer-error form-error" role="alert"></p>
     <footer class="rh-drawer-footer">${nav}<div class="head-actions">${b('稍后再看', 'history-close', '', 'secondary')}${b(
       next ? '提交并看下一项' : '提交并继续发布',
       'history-issue-submit',
@@ -1878,14 +1885,18 @@ export function createHistoryController({ state, go, render, reload, control, ro
       );
       const queue = state.runIssues?.publishables || [];
       const chosen = queue.filter(item => selectedIds.has(item.id) && !item.targetChanged);
-      if (!chosen.length) return true;
       const errBox = dialog.querySelector('#rh-issue-error');
+      if (!chosen.length) {
+        if (errBox) errBox.textContent = '请先勾选至少一条可发布的知识';
+        return true;
+      }
+      const prevLabel = node.textContent;
       node.disabled = true;
+      node.textContent = `正在发布 ${chosen.length} 项…`;
       if (errBox) errBox.textContent = '';
-      try {
-        const expectedGeneration = state.data?.publication?.generation;
+      const sendBatch = async generation => {
         const ontologyId = chosen[0].ontologyId || state.ontology;
-        await api('/api/command', {
+        return api('/api/command', {
           action: 'publishReviewed',
           ontologyId,
           proposals: chosen.map(item => ({
@@ -1893,9 +1904,33 @@ export function createHistoryController({ state, go, render, reload, control, ro
             expectedHash: item.expectedHash,
             recordIds: item.recordIds,
           })),
-          expectedGeneration,
-          operationId: crypto.randomUUID(),
+          expectedGeneration: generation,
+          operationId: newOperationId(),
         });
+      };
+      try {
+        let expectedGeneration = state.data?.publication?.generation;
+        if (!Number.isSafeInteger(expectedGeneration)) {
+          const health = await api('/api/health');
+          expectedGeneration = health?.generation;
+        }
+        try {
+          await sendBatch(expectedGeneration);
+        } catch (firstErr) {
+          if (firstErr?.status === 409 && String(firstErr.message || '').includes('内容已更新')) {
+            const health = await api('/api/health');
+            if (
+              Number.isSafeInteger(health?.generation) &&
+              health.generation !== expectedGeneration
+            ) {
+              await sendBatch(health.generation);
+            } else {
+              throw firstErr;
+            }
+          } else {
+            throw firstErr;
+          }
+        }
         const totalRecords = chosen.reduce((n, item) => n + (item.recordIds?.length || 1), 0);
         toast?.(`已批量发布 ${chosen.length} 组（共 ${totalRecords} 项知识）到正式知识库`);
         await reload();
@@ -1908,9 +1943,14 @@ export function createHistoryController({ state, go, render, reload, control, ro
           close();
         }
       } catch (err) {
-        if (errBox) errBox.textContent = err.message || '批量发布未完成，可逐项查看详情确认';
+        const msg = err?.message || '批量发布未完成，可逐项展开核对后重试';
+        if (errBox) errBox.textContent = msg;
+        toast?.(msg);
       } finally {
-        if (node.isConnected) node.disabled = false;
+        if (node.isConnected) {
+          node.disabled = false;
+          node.textContent = prevLabel;
+        }
       }
       return true;
     }
@@ -1981,12 +2021,13 @@ export function createHistoryController({ state, go, render, reload, control, ro
       if (!issue) return true;
       const fromBatch = d.fromBatch === '1';
       const errBox = dialog.querySelector('#rh-issue-error');
+      const prevLabel = node.textContent;
       node.disabled = true;
+      node.textContent = action === 'history-publish-accept' ? '发布中…' : '处理中…';
       if (errBox) errBox.textContent = '';
-      try {
-        const expectedGeneration = state.data?.publication?.generation;
+      const sendSingle = async generation => {
         if (action === 'history-publish-accept') {
-          await api('/api/command', {
+          return api('/api/command', {
             action: 'publishReviewed',
             ontologyId: issue.ontologyId || state.ontology,
             proposals: [
@@ -1996,22 +2037,48 @@ export function createHistoryController({ state, go, render, reload, control, ro
                 recordIds: issue.recordIds,
               },
             ],
-            expectedGeneration,
-            operationId: crypto.randomUUID(),
+            expectedGeneration: generation,
+            operationId: newOperationId(),
           });
-          toast?.(`已发布 ${issue.recordIds?.length || 1} 项到正式知识库`);
-        } else {
-          await api('/api/command', {
-            action: 'review',
-            proposalId: issue.proposalId,
-            expectedHash: issue.expectedHash,
-            decision: 'dismissed',
-            reason: '在执行记录中不采纳发布',
-            expectedGeneration,
-            operationId: crypto.randomUUID(),
-          });
-          toast?.('已保存不采纳的决定');
         }
+        return api('/api/command', {
+          action: 'review',
+          proposalId: issue.proposalId,
+          expectedHash: issue.expectedHash,
+          decision: 'dismissed',
+          reason: '在执行记录中不采纳发布',
+          expectedGeneration: generation,
+          operationId: newOperationId(),
+        });
+      };
+      try {
+        let expectedGeneration = state.data?.publication?.generation;
+        if (!Number.isSafeInteger(expectedGeneration)) {
+          const health = await api('/api/health');
+          expectedGeneration = health?.generation;
+        }
+        try {
+          await sendSingle(expectedGeneration);
+        } catch (firstErr) {
+          if (firstErr?.status === 409 && String(firstErr.message || '').includes('内容已更新')) {
+            const health = await api('/api/health');
+            if (
+              Number.isSafeInteger(health?.generation) &&
+              health.generation !== expectedGeneration
+            ) {
+              await sendSingle(health.generation);
+            } else {
+              throw firstErr;
+            }
+          } else {
+            throw firstErr;
+          }
+        }
+        toast?.(
+          action === 'history-publish-accept'
+            ? `已发布 ${issue.recordIds?.length || 1} 项到正式知识库`
+            : '已保存不采纳的决定'
+        );
         const remaining = (state.runIssues?.publishables || []).filter(item => item.id !== d.id);
         await reload();
         if (fromBatch) {
@@ -2040,9 +2107,14 @@ export function createHistoryController({ state, go, render, reload, control, ro
         }
         close();
       } catch (err) {
-        if (errBox) errBox.textContent = err.message || '发布未完成';
+        const msg = err?.message || '发布未完成';
+        if (errBox) errBox.textContent = msg;
+        toast?.(msg);
       } finally {
-        node.disabled = false;
+        if (node.isConnected) {
+          node.disabled = false;
+          node.textContent = prevLabel;
+        }
       }
       return true;
     }

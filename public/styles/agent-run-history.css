@@ -800,6 +800,19 @@
   border-top: 1px solid var(--border);
   background: var(--table-heading);
 }
+.rh-drawer-error:empty {
+  display: none;
+}
+.rh-drawer-error {
+  margin: 0;
+  padding: var(--space-2) var(--space-5);
+  background: var(--error-soft);
+  color: var(--error);
+  border-top: 1px solid var(--border);
+  font-size: var(--list-support-font);
+  line-height: 1.5;
+  flex-shrink: 0;
+}
 .rh-drawer-section {
   margin-block: var(--space-4);
 }
