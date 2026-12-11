@@ -219,6 +219,17 @@ a.inline-action:hover {
   color: var(--primary);
   text-decoration: none;
 }
+button.danger,
+.inline-action.danger,
+a.inline-action.danger {
+  color: var(--error);
+}
+button.danger:is(:hover, :focus-visible),
+.inline-action.danger:is(:hover, :focus-visible),
+a.inline-action.danger:is(:hover, :focus-visible) {
+  background: var(--error-soft);
+  color: var(--error);
+}
 .dialog-close {
   width: var(--control-height);
   min-height: var(--control-height);

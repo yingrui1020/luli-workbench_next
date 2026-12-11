@@ -405,6 +405,13 @@ small {
 .detail-heading h2 {
   font-size: 20px;
   line-height: 28px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.detail-heading button,
+.detail-heading a {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .scope,
 .aliases {
@@ -6155,11 +6162,16 @@ dialog.extraction-dialog[open] {
 }
 .catalog-meeting-text .record-turn {
   display: grid;
-  grid-template-columns: 7ch minmax(6em, 11em) minmax(0, 1fr);
+  grid-template-columns: minmax(7ch, auto) minmax(6em, 11em) minmax(0, 1fr);
   align-items: start;
   gap: 12px;
   padding: 5px 0;
   border: 0;
+}
+.catalog-meeting-text .record-turn > :first-child {
+  white-space: nowrap;
+  padding-inline: 2px;
+  justify-self: start;
 }
 .record-turn time {
   font-variant-numeric: tabular-nums;

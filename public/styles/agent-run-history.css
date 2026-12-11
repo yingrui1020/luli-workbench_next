@@ -683,7 +683,7 @@
   min-width: 970px;
 }
 .rh-steps-table th:nth-child(1) {
-  width: 29%;
+  width: 26%;
 }
 .rh-steps-table th:nth-child(2) {
   width: 15%;
@@ -701,7 +701,7 @@
   width: 9%;
 }
 .rh-steps-table th:nth-child(7) {
-  width: 15%;
+  width: 18%;
 }
 .rh-steps-table .is-step-parent td {
   font-weight: 500;
