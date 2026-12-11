@@ -95,8 +95,7 @@ function walkPublicMjs(dir, out = []) {
 const publicMjs = walkPublicMjs(join(root, 'public'));
 const buttonClassPattern =
   /(?:class=["'`][^"'`]*(?:^|\s)button(?:\s|$|["'`])|['"`]button\s+(?:primary|secondary|inline-action)['"`])/;
-// Temporary pre-merge tolerance for sibling branch public/materials/catalog-ui.mjs (10 legacy sites).
-const LEGACY_BUTTON_BUDGET = new Map([['public/materials/catalog-ui.mjs', 10]]);
+const LEGACY_BUTTON_BUDGET = new Map();
 
 for (const file of publicMjs) {
   const rel = file.slice(root.length + 1);

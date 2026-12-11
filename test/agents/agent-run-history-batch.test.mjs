@@ -500,7 +500,7 @@ test('部分完成按队列最终任务解释原因，保留已结束的提炼�
   const view = historyView({ id: batch.id, ontology: 'ops', data: {}, batchDetail: batch });
   assert.match(view, /部分完成原因[\s\S]*等待定向处理[\s\S]*候选引用的日期仍需核对/);
   assert.match(view, /缺少 &lt;日程表&gt; 原文/);
-  assert.match(view, /rh-step-toggle[^<]*[\s\S]*?<td><span class="run-status is-partial">部分完成/);
+  assert.match(view, /rh-step-toggle[^<]*[\s\S]*?<td><span class="badge is-warning">部分完成/);
   assert.match(view, /data-action="agent-refresh-progress"/);
   const runHref = '#module=agents&amp;view=agents&amp;agentTab=runs&amp;ontology=ops&amp;id=final';
   assert.ok(view.includes('href="' + runHref + '">打开这次提炼任务</a>'));
@@ -533,11 +533,11 @@ test('任务详情按实际处理方式显示定向修订、业务答复和所�
     /href="#module=agents&amp;view=agents&amp;agentTab=runs&amp;ontology=ops&amp;id=parent&amp;batch=1">查看所属批次/
   );
   assert.match(repair, /data-action="agent-directed" data-id="child"/);
-  assert.doesNotMatch(repair, /去待确认填写答复|data-action="agent-continue"/);
+  assert.doesNotMatch(repair, /查看待确认事项|去待确认填写答复|data-action="agent-continue"/);
   const question = render({ hasOpenQuestions: true });
   assert.match(
     question,
-    /href="#module=ontology&amp;view=review&amp;ontology=ops">去待确认填写答复/
+    /href="#module=agents&amp;view=agents&amp;agentTab=runs&amp;ontology=ops&amp;status=decision">查看待确认事项/
   );
   assert.doesNotMatch(question, /查看所属批次|data-action="agent-continue"/);
   assert.match(render({ status: 'interrupted' }), /data-action="agent-continue"/);

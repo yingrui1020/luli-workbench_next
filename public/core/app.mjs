@@ -153,7 +153,7 @@ function ensureController(targetOwner) {
 function isRouteWarm(targetOwner, next, prevOwner) {
   const existing = controllers[targetOwner];
   if (!existing) return false;
-  if (existing.hasWarmData?.(next)) return true;
+  if (existing.hasWarmData?.(next) || existing.hasWarmCache?.(next)) return true;
   const slot = shell[targetOwner];
   const page = slot?.querySelector('[data-project-page], [data-home-page]') || slot;
   const hasRenderedDom = Boolean(

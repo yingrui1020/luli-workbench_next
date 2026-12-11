@@ -17,8 +17,7 @@ const declaredCssVars = new Set();
 
 // Home page UI overhaul is intentionally deferred; keep home-workspace.css temporarily allowlisted for <12px font sizes.
 const SUB_12PX_DEFERRED_ALLOWLIST = new Set(['home-workspace.css']);
-// Temporary pre-merge budget for sibling branch relation-canvas.css (2 legacy sites: lines 183 & 265).
-const SUB_12PX_LEGACY_BUDGET = new Map([['relation-canvas.css', 2]]);
+const SUB_12PX_LEGACY_BUDGET = new Map();
 
 for (const name of allCssFiles) {
   const source = stripCssComments(readFileSync(join(publicDir, name), 'utf8'));

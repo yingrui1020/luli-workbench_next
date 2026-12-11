@@ -84,7 +84,7 @@ test('glossary quotes stay bound to the right sense, block and immutable version
   );
   assert.strictEqual(dictionaryBlock(old, old.blocks[2]), old.blocks[2]);
   const html = dictionaryDetails([visible, dictionaryBlock(old, old.blocks[1])], 'a', {});
-  assert.match(html, /details class="section" open/);
+  assert.match(html, /details class="section\b[^"]*" open/);
   assert.match(html, /飞书词典（2）/);
   assert.doesNotMatch(
     dictionaryDetails([visible, dictionaryBlock(old, old.blocks[1])], 'b', {}),

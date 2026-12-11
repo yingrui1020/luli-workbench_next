@@ -10,7 +10,6 @@ test('the shared router distinguishes identically named sections', () => {
   for (const [module, view, owner] of [
     ['ontology', 'library', 'ontology'],
     ['materials', 'library', 'materials'],
-    ['ontology', 'review', 'ontology'],
     ['people', 'review', 'people'],
     ['materials', 'sources', 'materials'],
     ['agents', 'agents', 'agents'],
@@ -21,6 +20,14 @@ test('the shared router distinguishes identically named sections', () => {
       [module, module === 'materials' && view === 'sources' ? 'library' : view, owner]
     );
   }
+  const redirected = resolveWorkbenchRoute(
+    routeHash({ module: 'ontology', view: 'review', ontology: 'ops' })
+  );
+  assert.deepEqual(
+    [redirected.module, redirected.view, redirected.owner, redirected.agentTab, redirected.status],
+    ['agents', 'agents', 'agents', 'runs', 'decision']
+  );
+  assert.equal(redirected.ontology, 'ops');
 });
 test('legacy material links keep their module and evidence location', () => {
   const legacy =
@@ -36,7 +43,11 @@ test('legacy material links keep their module and evidence location', () => {
 });
 test('legacy people review is distinct from ontology review', () => {
   assert.equal(resolveWorkbenchRoute('#view=review', { legacyCatalog: true }).module, 'people');
-  assert.equal(resolveWorkbenchRoute('#view=review').module, 'ontology');
+  const legacyOntologyReview = resolveWorkbenchRoute('#view=review');
+  assert.equal(legacyOntologyReview.module, 'agents');
+  assert.equal(legacyOntologyReview.view, 'agents');
+  assert.equal(legacyOntologyReview.agentTab, 'runs');
+  assert.equal(legacyOntologyReview.status, 'decision');
   assert.equal(resolveWorkbenchRoute('#view=library', { legacyCatalog: true }).module, 'materials');
   assert.equal(resolveWorkbenchRoute('#view=library').module, 'ontology');
 });
