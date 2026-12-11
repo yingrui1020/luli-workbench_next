@@ -575,6 +575,13 @@ export async function homeOverview(
     1,
     Number(coordinator?.rules?.concurrencyLimit) || Number(agent?.concurrency) || 8
   );
+  const adaptiveConcurrency = agent?.concurrencyStatus?.() || {
+    ceiling: concurrencyLimit,
+    effective: concurrencyLimit,
+    mode: 'full',
+    label: '正常全速',
+    activeWorkers: 0,
+  };
   const totalAgentInstances = finalBuckets.reduce((s, b) => s + b.agentInstances, 0);
   const peakConcurrency = Math.max(0, ...finalBuckets.map(b => b.peakConcurrency));
   const peakConcurrencyPct = Math.round((peakConcurrency / concurrencyLimit) * 100);
@@ -701,6 +708,7 @@ export async function homeOverview(
       primaryOntologyName: primaryOntology?.name || '默认业务本体',
       generation: store.publication().generation || 0,
       concurrencyLimit,
+      adaptiveConcurrency,
       deferPendingGaps: followUp.deferPendingGaps !== false,
       autoPublishEnabled: Boolean(primaryPolicy.enabled),
       overviewAutoEnabled: Boolean(primaryPolicy.overviewEnabled),

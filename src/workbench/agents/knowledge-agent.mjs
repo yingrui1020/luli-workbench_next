@@ -71,8 +71,9 @@ import { selectedChatAssets } from '../../shared/chat-assets.mjs';
 import { materialTime } from '../../shared/material-record.mjs';
 import { dictionaryBlock } from '../../shared/dictionary-evidence.mjs';
 import { safeSourceUrl } from '../../materials/store/source-service.mjs';
-import { transientConnection } from '../../clients/codex-client.mjs';
+import { transientConnection, isRateLimitError } from '../../clients/codex-client.mjs';
 import { sourceImageView, agentImageResult } from '../../shared/source-image-view.mjs';
+import { sampleLargeTables } from '../knowledge/large-table-sampling.mjs';
 import { KNOWLEDGE_TOOLS } from './knowledge-tools.mjs';
 export { KNOWLEDGE_TOOLS };
 
@@ -347,11 +348,11 @@ export class KnowledgeAgent extends AgentRuntime {
         'read_organization',
       ].includes(t.name)
     );
-    this.turnLimit = options.turnLimit || 24;
-    this.stallLimit = options.stallLimit || 3;
-    this.tokenBudget = options.tokenBudget ?? 20_000_000;
-    this.threadTurnRotate = options.threadTurnRotate ?? 3;
-    this.threadTokenRotate = options.threadTokenRotate ?? 3_500_000;
+    this.turnLimit = options.turnLimit ?? 0;
+    this.stallLimit = options.stallLimit || 4;
+    this.tokenBudget = options.tokenBudget ?? 0;
+    this.threadTurnRotate = options.threadTurnRotate ?? 8;
+    this.threadTokenRotate = options.threadTokenRotate ?? 12_000_000;
     this.threadLastInputRotate = options.threadLastInputRotate ?? 140_000;
     this.hasCustomRotate =
       options.threadTurnRotate !== undefined ||
@@ -377,6 +378,8 @@ export class KnowledgeAgent extends AgentRuntime {
       'src/workbench/knowledge/business-scope.mjs',
       'src/people/organization-scope.mjs',
       'src/workbench/agents/agent-reviewer.mjs',
+      'src/workbench/agents/adaptive-concurrency.mjs',
+      'src/workbench/knowledge/large-table-sampling.mjs',
       'src/workbench/agents/batch-orchestrator.mjs',
       'src/workbench/agents/agent-contracts.mjs',
       'src/workbench/knowledge/reviewed-publication.mjs',
@@ -620,6 +623,11 @@ export class KnowledgeAgent extends AgentRuntime {
         reviewReady: !scoped,
         decisionTargets: scoped ? changes.flatMap(c => c.recordIds) : undefined,
         materialManifest: parent.materialManifest,
+        ...(parent.organizationBooks ? { organizationBooks: parent.organizationBooks } : {}),
+        ...(parent.organizationReadsRequired ? { organizationReadsRequired: true } : {}),
+        ...(parent.organizationSourceIds
+          ? { organizationSourceIds: parent.organizationSourceIds }
+          : {}),
         programChecks: {
           schema: 'passed',
           citations: 'passed',
@@ -630,6 +638,11 @@ export class KnowledgeAgent extends AgentRuntime {
         summary:
           '按已保存的业务裁决定向复审 ' + changes.flatMap(c => c.recordIds).length + ' 个候选条目',
       });
+      db.prepare(
+        `INSERT OR IGNORE INTO agent_read_ledger(run_id,source_id,snapshot_id,kind,item_id)
+         SELECT ?,source_id,snapshot_id,kind,item_id FROM agent_read_ledger
+         WHERE run_id=? AND (kind IN ('duty','dated-duty','section') OR kind LIKE 'section-part:%')`
+      ).run(child.id, parent.id);
       this.repo.log(parent.id, 'decision-review', '已按业务裁决建立定向复审', {
         childId: child.id,
         key,
@@ -1159,7 +1172,10 @@ export class KnowledgeAgent extends AgentRuntime {
                 prior?.snapshot_id,
                 full
               );
-              if (!(run.batchId && revision.beforeAfter?.zeroContentChange)) frozen.push(revision);
+              if (!(run.batchId && revision.beforeAfter?.zeroContentChange)) {
+                if (revision.largeTableGaps?.length) gaps.push(...revision.largeTableGaps);
+                frozen.push(revision);
+              }
             }
           }
         }
@@ -1219,7 +1235,8 @@ export class KnowledgeAgent extends AgentRuntime {
         'check_source',
         'finish',
       ]);
-      for (let turn = 0; turn < this.turnLimit; turn++) {
+      const maxTurns = this.turnLimit > 0 ? this.turnLimit : 200;
+      for (let turn = 0; turn < maxTurns; turn++) {
         if (control.stopped || this.closed) return;
         const current = this.repo.getRun(run.id);
         if (current.status !== 'running') return;
@@ -1273,6 +1290,19 @@ export class KnowledgeAgent extends AgentRuntime {
             background +=
               '\n范围内读完冻结增量后调用 record_business_scope。标题、摘要或首屏已能明确判断范围外时，可传空数组并 finish。只凭同名或一次关键词不能归属。对相关材料先对照已发布知识与待补证事项，仅为确有变化的内容提交候选。\n' +
               JSON.stringify(businessContext(this.store, current));
+        }
+        if (
+          isNewThread &&
+          ['extract', 'maintenance'].includes(current.taskType) &&
+          current.sourceVersions?.some(version => version.largeTables?.length)
+        ) {
+          background +=
+            '\n超大明细表轻量提炼说明：以下表格行数超过阈值，系统已保留表头结构、口径汇总行与代表性样本行。请优先提炼表格字段结构、统计口径、汇总结论与业务规则；严禁把抽样样本推断成全量统计数字，如需提及全量数字只能引用表内自带汇总行或标明仅限样例。' +
+            JSON.stringify(
+              current.sourceVersions
+                .filter(v => v.largeTables?.length)
+                .map(v => ({ sourceId: v.id, title: v.title, largeTables: v.largeTables }))
+            );
         }
         if (
           isNewThread &&
@@ -1414,6 +1444,7 @@ export class KnowledgeAgent extends AgentRuntime {
         });
         control.session = null;
         if (control.stopped || this.closed) return;
+        this.adaptive.recordSuccess(this.concurrencyLimit());
         if (typeof result?.text === 'string' && result.text.trim()) {
           update({ lastModelSummary: result.text.trim().slice(0, 4000) });
         }
@@ -1459,7 +1490,7 @@ export class KnowledgeAgent extends AgentRuntime {
         const turnRotateDue = threadTurns >= this.threadTurnRotate;
         if (
           (control.executionConnection || this.hasCustomRotate) &&
-          turn + 1 < this.turnLimit &&
+          turn + 1 < maxTurns &&
           stalls < this.stallLimit &&
           (turnRotateDue || tokenForcedRotate)
         ) {
@@ -1553,21 +1584,49 @@ export class KnowledgeAgent extends AgentRuntime {
       if (!control.stopped && !this.closed) {
         const fresh = this.repo.getRun(run.id),
           retry = fresh.connectionRetries || 0;
-        if (transientConnection(error) && retry < 3) {
+        const maxRetries = this.hasInjectedExecutor ? 3 : 8;
+        if (transientConnection(error) && retry < maxRetries) {
+          const rateLimited = isRateLimitError(error);
+          const throttleState = this.adaptive.recordThrottle({
+            ceiling: this.concurrencyLimit(),
+            isRateLimit: rateLimited,
+            reason: error.message,
+          });
+          const backoffMs = this.hasInjectedExecutor
+            ? 25
+            : Math.min(60_000, 5000 * 2 ** Math.min(retry, 4)) + Math.floor(Math.random() * 2000);
+          const nextRetryAt = new Date(Number(this.clock()) + backoffMs).toISOString();
           update({
             status: 'queued',
             queuedAt: new Date().toISOString(),
+            nextRetryAt,
             connectionRetries: retry + 1,
-            phase: '连接暂时中断，正在自动重试',
+            phase: rateLimited
+              ? `感知限流，退避 ${Math.max(1, Math.round(backoffMs / 1000))} 秒后自动重试`
+              : `连接暂时中断，退避 ${Math.max(1, Math.round(backoffMs / 1000))} 秒后自动重试`,
             error: null,
           });
-          this.repo.log(run.id, 'retry', '进度已保留，自动重连', { retry: retry + 1 });
-          await new Promise(resolve => setTimeout(resolve, 1000 * (retry + 1)));
+          this.repo.log(
+            run.id,
+            'retry',
+            rateLimited
+              ? `感知模型限流，已动态调低并发至 ${throttleState.effective}/${throttleState.ceiling} 并退避重试`
+              : '进度已保留，退避后自动重连',
+            {
+              retry: retry + 1,
+              rateLimited,
+              backoffMs,
+              effectiveConcurrency: throttleState.effective,
+              ceilingConcurrency: throttleState.ceiling,
+            }
+          );
+          this.schedulePump(backoffMs + 25);
           return;
         }
         update({
           status: 'failed',
           phase: '执行未完成，进度已保留',
+          nextRetryAt: null,
           error: String(error.message || '执行失败').slice(0, 1000),
         });
         this.repo.log(run.id, 'error', String(error.message || '执行失败').slice(0, 1000));
@@ -1749,7 +1808,10 @@ export class KnowledgeAgent extends AgentRuntime {
                       .some(item => item.state === 'pending'))))));
         if (!full && prior?.content_hash === sourceContentHash) continue;
         const revision = this.freezeRevision(run, version, previous, previousSnapshotId, full);
-        if (!(run.batchId && revision.beforeAfter?.zeroContentChange)) frozen.push(revision);
+        if (!(run.batchId && revision.beforeAfter?.zeroContentChange)) {
+          if (revision.largeTableGaps?.length) gaps.push(...revision.largeTableGaps);
+          frozen.push(revision);
+        }
       }
       if (
         !run.materialSelection?.some(r => r.snapshotId) &&
@@ -1828,6 +1890,13 @@ export class KnowledgeAgent extends AgentRuntime {
           ]),
         ].filter(id => before.blocks.some(block => block.id === id))
       : [];
+    const rawBlockIds = after.blocks
+      .filter(block => full || changed.has(block.id))
+      .map(block => block.id);
+    const sampled = sampleLargeTables(after, rawBlockIds, {
+      sourceId: version.id,
+      snapshotId: version.snapshotId,
+    });
     return {
       ...version,
       diff,
@@ -1836,7 +1905,10 @@ export class KnowledgeAgent extends AgentRuntime {
       previousBlockIds: oldIds,
       blocks: snapshot.blocks.length,
       contentHash: sourceFingerprint(after),
-      blockIds: after.blocks.filter(block => full || changed.has(block.id)).map(block => block.id),
+      blockIds: sampled.blockIds,
+      ...(sampled.largeTables.length
+        ? { largeTables: sampled.largeTables, largeTableGaps: sampled.gaps }
+        : {}),
       imageIds: isContextReadEnabled(run, 'c-images')
         ? version.imageIds.filter(id => full || diff.imageChanges.includes(id))
         : [],

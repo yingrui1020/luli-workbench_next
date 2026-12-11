@@ -189,7 +189,9 @@ const agent = new AgentRuntime(store, sources, {
   }),
   explorations = new ExplorationStore(store),
   extraction = new OntologyExtraction(store, sources, agent);
-const publisher = new ReviewedPublication(store, agent);
+const publisher = new ReviewedPublication(store, agent, {
+  overviewCooldownMs: automatic ? 180_000 : 0,
+});
 const orchestrator = new BatchOrchestrator(agent, {
   extraction,
   publish: ontologyId => publisher.sync(ontologyId),

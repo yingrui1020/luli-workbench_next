@@ -372,13 +372,35 @@ export class KnowledgeStore extends Store {
     )
       fail('分工引用不在当前授权的项目、资料或版本内', 409);
     let frozen,
-      requiresRead = false;
+      requiresRead = false,
+      ledgerRunIds = [];
     if (context.actor === 'agent' && context.runId && record.organizationRefs.length) {
       const row = this.db.prepare('SELECT payload FROM agent_runs WHERE id=?').get(context.runId);
       const run = row && JSON.parse(row.payload);
-      frozen = run?.organizationBooks || [];
-      requiresRead = !!run?.organizationReadsRequired;
+      ledgerRunIds = [context.runId];
+      let parentRun = null;
+      if (run?.decisionParent) {
+        ledgerRunIds.push(run.decisionParent);
+        const parentRow = this.db
+          .prepare('SELECT payload FROM agent_runs WHERE id=?')
+          .get(run.decisionParent);
+        parentRun = parentRow && JSON.parse(parentRow.payload);
+      }
+      frozen = run?.organizationBooks?.length
+        ? run.organizationBooks
+        : parentRun?.organizationBooks || [];
+      requiresRead = Boolean(
+        run?.organizationReadsRequired || parentRun?.organizationReadsRequired
+      );
     }
+    const hasLedger = (sourceId, snapshotId, kind, itemId) =>
+      ledgerRunIds.some(runId =>
+        this.db
+          .prepare(
+            'SELECT 1 FROM agent_read_ledger WHERE run_id=? AND source_id=? AND snapshot_id=? AND kind=? AND item_id=?'
+          )
+          .get(runId, sourceId, snapshotId, kind, itemId)
+      );
     return record.organizationRefs.map(ref => {
       const book = scopes.find(b => b.id === ref.bookId),
         item = book.refs.find(v => v.id === ref.id && v.version === ref.version);
@@ -396,15 +418,7 @@ export class KnowledgeStore extends Store {
           r.activeOn === ref.activeOn
       );
       if (!retained && frozen && !atRun) fail('请引用本轮冻结的分工版本', 409);
-      if (
-        !retained &&
-        requiresRead &&
-        !this.db
-          .prepare(
-            "SELECT 1 FROM agent_read_ledger WHERE run_id=? AND source_id=? AND snapshot_id=? AND kind='duty' AND item_id=?"
-          )
-          .get(context.runId, book.id, String(item.version), item.id)
-      )
+      if (!retained && requiresRead && !hasLedger(book.id, String(item.version), 'duty', item.id))
         fail('请先用 read_organization 核对要引用的分工', 409);
       const teamRef = ref.teamRef || (frozen ? atRun?.teamRef : item.teamRef);
       const team =
@@ -441,11 +455,7 @@ export class KnowledgeStore extends Store {
         atRun?.bookVersion &&
         team &&
         book.type === 'project' &&
-        !this.db
-          .prepare(
-            "SELECT 1 FROM agent_read_ledger WHERE run_id=? AND source_id=? AND snapshot_id=? AND kind='section' AND item_id=?"
-          )
-          .get(context.runId, book.id, String(bookVersion), team.id)
+        !hasLedger(book.id, String(bookVersion), 'section', team.id)
       )
         fail('请先用 read_organization 读完引用时的板块正文', 409);
       if (
@@ -453,11 +463,12 @@ export class KnowledgeStore extends Store {
         requiresRead &&
         atRun?.bookVersion &&
         ref.activeOn &&
-        !this.db
-          .prepare(
-            "SELECT 1 FROM agent_read_ledger WHERE run_id=? AND source_id=? AND snapshot_id=? AND kind='dated-duty' AND item_id=?"
-          )
-          .get(context.runId, book.id, String(bookVersion), JSON.stringify([item.id, ref.activeOn]))
+        !hasLedger(
+          book.id,
+          String(bookVersion),
+          'dated-duty',
+          JSON.stringify([item.id, ref.activeOn])
+        )
       )
         fail('请先用 read_organization 按所问日期核对分工', 409);
       if (ref.activeOn && (!validDate(ref.activeOn) || !inDutyPeriod(item, ref.activeOn)))

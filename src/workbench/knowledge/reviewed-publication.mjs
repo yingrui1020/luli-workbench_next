@@ -31,11 +31,29 @@ export function changedOverviewIds(store, ontologyId, since, through, overview) 
     );
 }
 
+const PERMANENT_PUBLISH_ERROR =
+  /读完引用时的板块正文|核对要引用的分工|按所问日期核对分工|不在当前授权|无法发布|不在本次资料版本内|分工在所问日期没有生效|团队与分工版本不一致|引用本轮冻结|无法核对|字段.*无效/;
+
 export class ReviewedPublication {
-  constructor(store, agent) {
+  constructor(store, agent, { overviewCooldownMs = 0 } = {}) {
     this.store = store;
     this.agent = agent;
     this.last = new Map();
+    this.quarantined = new Map();
+    this.failureCounts = new Map();
+    this.overviewCooldownMs = Math.max(0, Number(overviewCooldownMs) || 0);
+    this.lastActivityAt = new Map();
+  }
+  quarantineMap(ontologyId) {
+    let map = this.quarantined.get(ontologyId);
+    if (!map) {
+      map = new Map();
+      this.quarantined.set(ontologyId, map);
+    }
+    return map;
+  }
+  quarantinedEntries(ontologyId) {
+    return [...this.quarantineMap(ontologyId).values()];
   }
   overviewInstruction(ontologyId, policy) {
     const prior = this.store.snapshot.records.find(r => r.id === ontologyId);
@@ -89,18 +107,44 @@ export class ReviewedPublication {
       ]);
     };
     const signature = computeSignature(policy);
+    const quarantine = this.quarantineMap(ontologyId);
+    const currentGeneration = store.publication().generation;
+    for (const [key, entry] of quarantine) {
+      if (entry.generation !== currentGeneration) quarantine.delete(key);
+    }
     let error = policy.error;
     let evaluated = false;
+    let publishedAny = false;
     if (this.last.get(ontologyId) !== signature) {
       evaluated = true;
       error = null;
+      const blockedReasons = [];
       const publish = choices => {
         if (!choices.length) return;
         try {
           store.autoPublishReviewed(ontologyId, choices);
+          publishedAny = true;
         } catch (e) {
           if (choices.length === 1) {
-            error = e.message;
+            const bad = choices[0];
+            const msg = String(e?.message || '候选校验未通过');
+            const key = `${bad.id}:${bad.expectedHash}`;
+            const failKey = `${ontologyId}:${key}`;
+            const count = (this.failureCounts.get(failKey) || 0) + 1;
+            this.failureCounts.set(failKey, count);
+            if (
+              PERMANENT_PUBLISH_ERROR.test(msg) ||
+              ([400, 403, 409, 422].includes(e?.status) && count >= 2)
+            ) {
+              quarantine.set(key, {
+                proposalId: bad.id,
+                expectedHash: bad.expectedHash,
+                reason: msg,
+                generation: store.publication().generation,
+                at: new Date().toISOString(),
+              });
+            }
+            blockedReasons.push(msg);
             return;
           }
           const cut = Math.ceil(choices.length / 2);
@@ -110,10 +154,27 @@ export class ReviewedPublication {
       };
       const rechecks = [];
       const rawPlan = store.automaticPublicationPlan(ontologyId, id => rechecks.push(id));
+      const pendingKeys = new Set(rawPlan.map(choice => `${choice.id}:${choice.expectedHash}`));
+      for (const key of [...quarantine.keys()]) {
+        if (!pendingKeys.has(key)) quarantine.delete(key);
+      }
+      const actionablePlan = rawPlan.filter(
+        choice => !quarantine.has(`${choice.id}:${choice.expectedHash}`)
+      );
       const plan = store.orderPublicationChoices
-        ? store.orderPublicationChoices(ontologyId, rawPlan)
-        : rawPlan;
+        ? store.orderPublicationChoices(ontologyId, actionablePlan)
+        : actionablePlan;
       for (let i = 0; i < plan.length; i += 500) publish(plan.slice(i, i + 500));
+      if (publishedAny) this.lastActivityAt.set(ontologyId, Date.now());
+      if (quarantine.size) {
+        const first = quarantine.values().next().value;
+        error =
+          quarantine.size === 1
+            ? `已自动隔离 1 组校验未通过的候选（其余正常发布）：${first.reason}`
+            : `已自动隔离 ${quarantine.size} 组校验未通过的候选（其余正常发布），首条：${first.reason}`;
+      } else if (blockedReasons.length) {
+        error = blockedReasons[0];
+      }
       for (const id of rechecks) {
         const run = agent.repo.getRun(id);
         if (!agent.repo.definition().enabled || run.directoryRecheck === directoryPolicyVersion)
@@ -135,7 +196,9 @@ export class ReviewedPublication {
         .prepare('UPDATE reviewed_publication SET error=? WHERE ontology=?')
         .run(error, ontologyId);
     if (evaluated) {
-      if (!error) {
+      // Cache the signature even when permanent 4xx proposals are quarantined so tick() does not spin every 15s.
+      const hasTransientFailure = !quarantine.size && Boolean(error);
+      if (!hasTransientFailure) {
         const latestPolicy = store.publicationPolicy(ontologyId) || policy;
         this.last.set(ontologyId, computeSignature(latestPolicy));
       } else {
@@ -162,15 +225,18 @@ export class ReviewedPublication {
     if (next.overview_run && next.dirty === next.scheduled && agent.repo.definition().enabled) {
       const interrupted = store.db
         .prepare(
-          "SELECT status,json_extract(payload,'$.publicationRecovery') recovered FROM agent_runs WHERE id=?"
+          "SELECT status,json_extract(payload,'$.publicationRecovery') recovered,json_extract(payload,'$.publicationRecoveryCount') recoveryCount FROM agent_runs WHERE id=?"
         )
         .get(next.overview_run);
-      if (interrupted?.status === 'interrupted' && !interrupted.recovered) {
+      const recoveryCount = Number(interrupted?.recoveryCount || (interrupted?.recovered ? 1 : 0));
+      if (interrupted?.status === 'interrupted' && recoveryCount < 5) {
         const run = agent.repo.getRun(next.overview_run);
         if (run.trigger === 'publication' && !run.revokedMaterial && !run.archivedAt) {
           agent.repo.updateRun(run.id, {
             status: 'queued',
             publicationRecovery: true,
+            publicationRecoveryCount: recoveryCount + 1,
+            nextRetryAt: null,
             queuedAt: new Date().toISOString(),
             phase: '恢复未完成的综述任务',
           });
@@ -179,6 +245,10 @@ export class ReviewedPublication {
       }
     }
     if (next.dirty > next.scheduled && agent.repo.definition().enabled) {
+      if (this.overviewCooldownMs > 0) {
+        const lastActive = this.lastActivityAt.get(ontologyId) || 0;
+        if (lastActive > 0 && Date.now() - lastActive < this.overviewCooldownMs) return;
+      }
       // Wait for all in-flight extraction/maintenance tasks (including single business_update runs
       // and orchestrated batches) to settle so we coalesce into a single incremental overview.
       const activeExtraction = store.db

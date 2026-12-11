@@ -65,6 +65,7 @@ export function computeSectionCoverage(agent, run, candidates = []) {
     kind: v.kind,
     blockCount: v.blockIds?.length ?? v.blocks ?? 0,
     imageCount: v.imageIds?.length ?? v.images?.length ?? 0,
+    ...(v.largeTables?.length ? { largeTables: v.largeTables } : {}),
   }));
   if (run.publishedGeneration || !versions.length) {
     return { sources, sectionCoverage: { sections: [], zeroYieldSections: [] } };
@@ -1120,6 +1121,10 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
       program: run.programChecks,
     };
     scope.coverageGaps = reviewGapPage(run.gaps);
+    if (run.sourceVersions.some(version => version.largeTables?.length)) {
+      scope.largeTableReviewNote =
+        '本次部分超大规模明细表已按表头、口径汇总行与代表性样本轻量抽样。审查时不要因省略明细行要求返工，但必须核对候选未将样本推论为全量统计。';
+    }
     if (run.sourceVersions.some(version => version.beforeAfter)) {
       scope.revisionInstructions =
         '核对修订前后原句、被删段落、表格表头和章节标题。未预取的对照用 read_material_diff 逐页读取。';
@@ -1149,12 +1154,26 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
       scope.businessMatch = run.businessMatch;
     }
     const totalCandidateRecords = candidates.reduce((n, p) => n + p.records.length, 0);
+    const REVIEW_TURN_ROTATE = 8;
+    const REVIEW_INPUT_ROTATE = 140_000;
+    const reviewProgressScore = () =>
+      packet.reviewed.size +
+      packet.evidence.size +
+      packet.verifications.size +
+      reviewedDuties.size +
+      reviewedSections.size +
+      checkedRoutes.size +
+      topicLookups.size;
     let turnsWithoutProgress = 0;
     let threadTurns = 0;
     let lastThreadUsage = null;
     let rotatedThread = false;
-    for (let turn = 0; !result && (topicQueue ? turnsWithoutProgress < 8 : turn < 8); turn++) {
-      const before = topicQueue?.status().remaining;
+    for (
+      let turn = 0;
+      !result && (topicQueue ? turnsWithoutProgress < 8 : turn < 40 && turnsWithoutProgress < 6);
+      turn++
+    ) {
+      const before = topicQueue ? topicQueue.status().remaining : reviewProgressScore();
       const prompt =
         turn && topicQueue && rotatedThread
           ? '继续同一任务的综述独立审查（已切换轻量新审查会话，已签收事项进度已保存在数据库）。尚余 ' +
@@ -1171,16 +1190,26 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
               routesChecked: checkedRoutes.size,
               citedClaimsRead: citedClaims.size,
             })
-          : turn && topicQueue
-            ? '继续已有独立审查。尚余 ' +
-              before +
-              ' 条，逐批 review_topic_batch 保存真实语义核验，剩余为零后完成查证与结论。'
-            : turn
-              ? '继续独立核对当前已读候选，完成后 submit_review。'
-              : '审查任务 ' +
-                run.id +
-                '。先 read_candidates。每条确实已通过的知识单独放行。' +
-                JSON.stringify(scope);
+          : turn && !topicQueue && rotatedThread
+            ? '继续同一任务的独立依据审查（已切换轻量新审查会话，已读候选、原文核验和 record_checks 进度已保留）。请先用 remaining_evidence 或 read_candidates 核对剩余未审条目与原图，全部核实后立即 submit_review。' +
+              JSON.stringify({
+                contract: scope.contract,
+                reviewedCandidates: packet.reviewed.size,
+                totalCandidates: totalCandidateRecords,
+                verifiedEvidenceCount: packet.evidence.size,
+                recordedChecksCount: packet.verifications.size,
+                priorFindingsCount: scope.priorFindings.length,
+              })
+            : turn && topicQueue
+              ? '继续已有独立审查。尚余 ' +
+                before +
+                ' 条，逐批 review_topic_batch 保存真实语义核验，剩余为零后完成查证与结论。'
+              : turn
+                ? '继续独立核对当前已读候选，用 remaining_evidence 核对尚未查看的原文或原图，完成后 submit_review。'
+                : '审查任务 ' +
+                  run.id +
+                  '。先 read_candidates。每条确实已通过的知识单独放行。' +
+                  JSON.stringify(scope);
       rotatedThread = false;
       if (control.stopped || agent.closed) throw new AppError('审查已停止', 409);
       const session = agent.recordedTurn(run, 'review', rpc, {
@@ -1200,16 +1229,17 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
       if (topicQueue)
         turnsWithoutProgress =
           topicQueue.status().remaining < before ? 0 : turnsWithoutProgress + 1;
+      else turnsWithoutProgress = reviewProgressScore() > before ? 0 : turnsWithoutProgress + 1;
       if (control.stopped) throw new AppError('审查已停止', 409);
       const lastInputTokens =
         lastThreadUsage?.last?.inputTokens ?? lastThreadUsage?.last?.input_tokens ?? 0;
-      if (
-        !result &&
-        topicReview &&
-        threadTurns > 0 &&
-        turnsWithoutProgress < 8 &&
-        (lastInputTokens >= TOPIC_REVIEW_INPUT_ROTATE || threadTurns >= TOPIC_REVIEW_TURN_ROTATE)
-      ) {
+      const shouldRotate = topicReview
+        ? turnsWithoutProgress < 8 &&
+          (lastInputTokens >= TOPIC_REVIEW_INPUT_ROTATE || threadTurns >= TOPIC_REVIEW_TURN_ROTATE)
+        : turn + 1 < 40 &&
+          turnsWithoutProgress < 6 &&
+          (lastInputTokens >= REVIEW_INPUT_ROTATE || threadTurns >= REVIEW_TURN_ROTATE);
+      if (!result && threadTurns > 0 && shouldRotate) {
         await rpc.close();
         rpc = createRpc({
           cwd: agent.codeRoot,
@@ -1231,11 +1261,15 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
         agent.repo.log(
           run.id,
           'review-thread-rotate',
-          '综述审查会话上下文较重，切换轻量化新审查会话继续',
+          topicReview
+            ? '综述审查会话上下文较重，切换轻量化新审查会话继续'
+            : '独立审查会话上下文较重，切换轻量化新审查会话继续',
           {
             turn: turn + 1,
             lastInputTokens,
-            remaining: topicQueue?.status().remaining ?? 0,
+            remaining: topicQueue
+              ? topicQueue.status().remaining
+              : Math.max(0, totalCandidateRecords - packet.reviewed.size),
           }
         );
       }

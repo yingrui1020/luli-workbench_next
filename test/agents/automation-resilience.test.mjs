@@ -1,0 +1,310 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AdaptiveConcurrencyController } from '../../src/workbench/agents/adaptive-concurrency.mjs';
+import { sampleLargeTables } from '../../src/workbench/knowledge/large-table-sampling.mjs';
+import { isRateLimitError, transientConnection } from '../../src/clients/codex-client.mjs';
+import { ReviewedPublication } from '../../src/workbench/knowledge/reviewed-publication.mjs';
+import { KnowledgeStore } from '../../src/workbench/knowledge/knowledge-store.mjs';
+import { KnowledgeAgent } from '../../src/workbench/agents/knowledge-agent.mjs';
+import { BatchOrchestrator } from '../../src/workbench/agents/batch-orchestrator.mjs';
+import { filterExtractionItems } from '../../public/materials/extraction-dialog.mjs';
+
+test('AdaptiveConcurrencyController keeps 24-lane peak, throttles on 429/host/collection, and ramps back up', () => {
+  let now = 1_000_000;
+  let hostMetrics = {
+    cpus: 8,
+    load1m: 2,
+    loadRatio: 0.25,
+    totalMem: 16e9,
+    availMem: 10e9,
+    freeMemRatio: 0.625,
+  };
+  const ctrl = new AdaptiveConcurrencyController({
+    clock: () => now,
+    metricsProvider: () => hostMetrics,
+    metricsTtlMs: 0,
+    rateCooldownMs: 20_000,
+    rampSuccessThreshold: 2,
+    rampIntervalMs: 30_000,
+    collectionYieldCap: 6,
+  });
+
+  // Full peak when idle
+  let snap = ctrl.snapshot(24);
+  assert.equal(snap.effective, 24);
+  assert.equal(snap.mode, 'full');
+
+  // Rate limit halves concurrency (24 -> 12) and starts cooldown
+  snap = ctrl.recordThrottle({ ceiling: 24, isRateLimit: true, reason: 'HTTP 429 rate_limit' });
+  assert.equal(snap.effective, 12);
+  assert.equal(snap.mode, 'rate_limited');
+  assert.equal(snap.cooldownRemainingMs, 20_000);
+
+  // Second rate limit halves again (12 -> 6)
+  snap = ctrl.recordThrottle({ ceiling: 24, isRateLimit: true, reason: '429' });
+  assert.equal(snap.effective, 6);
+
+  // Successes during cooldown do not ramp yet
+  ctrl.recordSuccess(24);
+  ctrl.recordSuccess(24);
+  assert.equal(ctrl.effectiveLimit(24), 6);
+
+  // After cooldown, 2 consecutive successes ramp +2 (6 -> 8)
+  now += 25_000;
+  ctrl.recordSuccess(24);
+  snap = ctrl.recordSuccess(24);
+  assert.equal(snap.effective, 8);
+  assert.equal(snap.mode, 'ramping');
+
+  // Collection busy yields down to 6
+  ctrl.setCollectionBusy(true);
+  snap = ctrl.snapshot(24);
+  assert.equal(snap.effective, 6);
+  assert.equal(snap.mode, 'collection_yield');
+  ctrl.setCollectionBusy(false);
+
+  // High host CPU pressure caps to 25% of ceiling (6)
+  hostMetrics = {
+    cpus: 8,
+    load1m: 20,
+    loadRatio: 2.5,
+    totalMem: 16e9,
+    availMem: 8e9,
+    freeMemRatio: 0.5,
+  };
+  snap = ctrl.snapshot(24);
+  assert.equal(snap.effective, 6);
+  assert.equal(snap.mode, 'host_pressure');
+
+  // Host recovers; steady successes climb all the way back to 24
+  hostMetrics = {
+    cpus: 8,
+    load1m: 2,
+    loadRatio: 0.25,
+    totalMem: 16e9,
+    availMem: 10e9,
+    freeMemRatio: 0.625,
+  };
+  for (let i = 0; i < 20; i++) ctrl.recordSuccess(24);
+  snap = ctrl.snapshot(24);
+  assert.equal(snap.effective, 24);
+  assert.equal(snap.mode, 'full');
+});
+
+test('sampleLargeTables keeps normal tables intact and samples oversized sheets with headers + summary rows', () => {
+  const blocks = [
+    { id: 'intro', type: 'paragraph', text: '大促明细表说明' },
+    // Small table (10 rows): kept completely
+    ...Array.from({ length: 10 }, (_, i) => ({
+      id: `small-r${i + 1}`,
+      type: 'sheet-row',
+      sheet: '规则汇总',
+      row: i + 1,
+      columnLabels: ['项目', '口径'],
+      text: `规则 ${i + 1}`,
+    })),
+    // Oversized table (1000 rows): sampled
+    ...Array.from({ length: 1000 }, (_, i) => ({
+      id: `big-r${i + 1}`,
+      type: 'sheet-row',
+      sheet: '全量明细',
+      row: i + 1,
+      columnLabels: ['SKU', 'GMV', '备注'],
+      text: i === 500 ? '全区合计：总 GMV 1200 万' : `SKU-${i + 1} | 100 | 正常`,
+    })),
+  ];
+  const result = sampleLargeTables(
+    { blocks },
+    blocks.map(b => b.id),
+    { sourceId: 'src-sheet', snapshotId: 'snap-1' }
+  );
+  assert.equal(result.largeTables.length, 1);
+  assert.equal(result.largeTables[0].tableKey, '全量明细');
+  assert.equal(result.largeTables[0].totalRows, 1000);
+  assert.ok(
+    result.largeTables[0].sampledRows < 150,
+    'should compress 1000 rows to lightweight sample'
+  );
+  assert.ok(result.blockIds.includes('intro'), 'non-table block preserved');
+  assert.ok(result.blockIds.includes('small-r10'), 'small table preserved in full');
+  assert.ok(result.blockIds.includes('big-r1'), 'header row preserved');
+  assert.ok(result.blockIds.includes('big-r501'), 'summary/total row preserved');
+  assert.ok(result.blockIds.includes('big-r1000'), 'tail row preserved');
+  assert.equal(result.gaps.length, 1);
+  assert.equal(result.gaps[0].kind, 'large_table_sampled');
+});
+
+test('isRateLimitError and transientConnection recognize 429 and Chinese rate-limit messages', () => {
+  assert.equal(isRateLimitError(new Error('HTTP 429 Too Many Requests')), true);
+  assert.equal(isRateLimitError(new Error('模型上游限流，请稍后重试')), true);
+  assert.equal(transientConnection(new Error('rate_limit_exceeded')), true);
+  assert.equal(isRateLimitError(new Error('字段校验失败')), false);
+});
+
+test('BatchOrchestrator programRoute skips empty chats, respects deferPendingGaps, and defaults guardOversized off', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luli-auto-route-'));
+  const store = new KnowledgeStore(dir);
+  const agent = new KnowledgeAgent(
+    store,
+    { synchronize: async () => null },
+    {
+      codeRoot: process.cwd(),
+      automatic: false,
+      executor: async () => ({ text: '' }),
+    }
+  );
+  t.after(() => {
+    agent.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const orchestrator = new BatchOrchestrator(agent, { recover: false });
+
+  // Company-quota defaults on KnowledgeAgent
+  assert.equal(agent.tokenBudget, 0);
+  assert.equal(agent.turnLimit, 0);
+  assert.equal(agent.threadTurnRotate, 8);
+
+  const batch = {
+    syncRunId: 'sync-1',
+    deferPendingGaps: false,
+    automaticSync: true,
+    guardOversized: false,
+    ontologyId: 'ops',
+  };
+
+  // Empty chat skipped at layer 1
+  const emptyChat = orchestrator.programRoute(batch, {
+    sourceId: 'chat-1',
+    snapshotId: 'snap-c1',
+    kind: 'chat',
+    title: '空群',
+    blockCount: 0,
+    eligible: false,
+  });
+  assert.equal(emptyChat.route, 'skip');
+  assert.equal(emptyChat.layer, 1);
+
+  // When deferPendingGaps is off, readable doc with pending comments proceeds to extract
+  const suppDoc = orchestrator.programRoute(batch, {
+    sourceId: 'doc-1',
+    snapshotId: 'snap-d1',
+    kind: 'document',
+    title: '场馆物料校验',
+    blockCount: 300,
+    pendingCount: 1,
+    pendingItems: [{ itemType: 'document_comments' }],
+    eligible: true,
+  });
+  assert.equal(suppDoc.route, 'extract');
+
+  // When deferPendingGaps is on, non-embedded pending gap is deferred
+  const bodyGapDoc = orchestrator.programRoute(
+    { ...batch, deferPendingGaps: true },
+    {
+      sourceId: 'doc-2',
+      snapshotId: 'snap-d2',
+      kind: 'document',
+      title: '未读完正文文档',
+      blockCount: 50,
+      pendingCount: 1,
+      pendingItems: [{ itemType: 'new_version' }],
+      eligible: true,
+    }
+  );
+  assert.equal(bodyGapDoc.route, 'deferred');
+
+  // Oversized doc is NOT deferred when guardOversized is false (new default)
+  const bigDoc = orchestrator.programRoute(batch, {
+    sourceId: 'doc-3',
+    snapshotId: 'snap-d3',
+    kind: 'document',
+    title: '纸灯展执行手册',
+    blockCount: 1200,
+    imageCount: 105,
+    pendingCount: 0,
+    eligible: true,
+  });
+  assert.equal(bigDoc.route, 'extract');
+});
+
+test('ReviewedPublication quarantines permanently invalid 409 proposal so tick does not spin forever', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luli-auto-pub-'));
+  const store = new KnowledgeStore(dir);
+  store.mutate({
+    operationId: 'test-create-ops',
+    expectedGeneration: store.publication().generation,
+    action: 'upsert',
+    record: {
+      id: 'ops',
+      kind: 'ontology',
+      name: '运营本体',
+      body: '## 已纳入业务\n\n纸灯展业务',
+      constructionMode: 'manual',
+    },
+  });
+  const agent = new KnowledgeAgent(
+    store,
+    { synchronize: async () => null },
+    {
+      codeRoot: process.cwd(),
+      automatic: false,
+      executor: async () => ({ text: '' }),
+    }
+  );
+  t.after(() => {
+    agent.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  store.setPublicationPolicy('ops', true, false);
+  const publisher = new ReviewedPublication(store, agent);
+
+  let attempts = 0;
+  let publishedIds = [];
+  store.automaticPublicationPlan = () => [
+    { id: 'bad-p', expectedHash: 'h-bad', recordIds: ['r-bad'] },
+    { id: 'good-p', expectedHash: 'h-good', recordIds: ['r-good'] },
+  ];
+  store.orderPublicationChoices = (_o, choices) => choices;
+  store.autoPublishReviewed = (_o, choices) => {
+    attempts++;
+    if (choices.some(c => c.id === 'bad-p')) {
+      const err = new Error('请先用 read_organization 读完引用时的板块正文');
+      err.status = 409;
+      throw err;
+    }
+    publishedIds.push(...choices.map(c => c.id));
+  };
+
+  publisher.sync('ops');
+  assert.deepEqual(publishedIds, ['good-p']);
+  assert.equal(publisher.quarantinedEntries('ops').length, 1);
+  const attemptsAfterFirst = attempts;
+
+  // Second tick with unchanged DB signature must NOT re-attempt autoPublishReviewed
+  publisher.sync('ops');
+  assert.equal(attempts, attemptsAfterFirst, 'must not spin/retry quarantined 409 proposal');
+  assert.match(store.publicationPolicy('ops').error, /已自动隔离 1 组/);
+});
+
+test('filterExtractionItems hides 0-block ineligible empty chats in pending and unextracted modes', () => {
+  const items = [
+    { id: 'c1', kind: 'chat', blockCount: 0, eligible: false, extractionStatus: 'updated' },
+    { id: 'c2', kind: 'chat', blockCount: 12, eligible: true, extractionStatus: 'updated' },
+    { id: 'd1', kind: 'document', blockCount: 50, eligible: true, extractionStatus: 'unextracted' },
+    { id: 'd2', kind: 'document', blockCount: 50, eligible: true, extractionStatus: 'extracted' },
+  ];
+  assert.deepEqual(
+    filterExtractionItems(items, 'pending').map(i => i.id),
+    ['c2', 'd1']
+  );
+  assert.deepEqual(
+    filterExtractionItems(items, 'unextracted').map(i => i.id),
+    ['d1']
+  );
+  assert.equal(filterExtractionItems(items, 'all').length, 4);
+});

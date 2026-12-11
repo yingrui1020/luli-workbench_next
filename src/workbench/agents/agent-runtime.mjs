@@ -1,4 +1,5 @@
 import { meteredTurn } from './agent-token-usage.mjs';
+import { AdaptiveConcurrencyController } from './adaptive-concurrency.mjs';
 import { selectedChatAssets, selectedChatPeople } from '../../shared/chat-assets.mjs';
 import { modelForRun } from './agent-models.mjs';
 import { taskContract } from './agent-contracts.mjs';
@@ -222,6 +223,7 @@ export class AgentRuntime {
       executor = null,
       automatic = true,
       concurrency = null,
+      adaptiveController = null,
       clock = () => new Date(),
     } = {}
   ) {
@@ -236,6 +238,13 @@ export class AgentRuntime {
     this.repo = new AgentRepository(store);
     this.executor = executor || this.codex.bind(this);
     this.hasInjectedExecutor = !!executor;
+    this.adaptive =
+      adaptiveController ||
+      new AdaptiveConcurrencyController({
+        clock: () => Number(this.clock()),
+        enableHostMetrics: !executor,
+      });
+    this.retryTimer = null;
     const summarize = this.repo.tokens.summary.bind(this.repo.tokens);
     this.repo.tokens.summary = (run, options) => {
       const usage = summarize(run, options);
@@ -453,21 +462,53 @@ export class AgentRuntime {
       this.concurrency ?? this.repo.getAgent('ontology-coordinator').rules.concurrencyLimit ?? 8
     );
   }
+  effectiveConcurrencyLimit() {
+    return this.adaptive.effectiveLimit(this.concurrencyLimit());
+  }
+  concurrencyStatus() {
+    return {
+      ...this.adaptive.snapshot(this.concurrencyLimit()),
+      activeWorkers: this.workers.size,
+    };
+  }
+  schedulePump(delayMs) {
+    if (this.closed) return;
+    const wait = Math.max(20, Math.min(65_000, Math.trunc(Number(delayMs) || 20)));
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (!this.closed) this.pump().catch(() => {});
+    }, wait);
+    this.retryTimer.unref?.();
+  }
   nextRunnable() {
     const excluded = [...this.controls.keys()];
-    if (!this.orchestrator) return this.repo.nextRun(excluded);
+    const nowMs = Number(this.clock());
+    let soonestRetryMs = Infinity;
     const sourceKeys = run => run.sourceIds.map(id => this.store.data.resolveId(id));
     const allSources = new Set(),
       batchSources = new Set();
-    for (const id of excluded) {
-      const active = this.repo.getRun(id);
-      for (const key of sourceKeys(active)) {
-        allSources.add(key);
-        if (active.batchId) batchSources.add(key);
+    if (this.orchestrator) {
+      for (const id of excluded) {
+        const active = this.repo.getRun(id);
+        for (const key of sourceKeys(active)) {
+          allSources.add(key);
+          if (active.batchId) batchSources.add(key);
+        }
       }
     }
     let run;
     while ((run = this.repo.nextRun(excluded))) {
+      const retryAt = run.nextRetryAt ? Date.parse(run.nextRetryAt) : 0;
+      if (retryAt > nowMs) {
+        soonestRetryMs = Math.min(soonestRetryMs, retryAt - nowMs);
+        excluded.push(run.id);
+        continue;
+      }
+      if (!this.orchestrator) return run;
       const keys = sourceKeys(run);
       if (
         !keys.some(id => (run.batchId ? allSources : batchSources).has(id)) &&
@@ -476,6 +517,7 @@ export class AgentRuntime {
         return run;
       excluded.push(run.id);
     }
+    if (Number.isFinite(soonestRetryMs)) this.schedulePump(soonestRetryMs + 25);
     return null;
   }
   async pump() {
@@ -483,7 +525,14 @@ export class AgentRuntime {
     do {
       this.processing = true;
       try {
-        while (!this.closed && this.workers.size < this.concurrencyLimit()) {
+        while (!this.closed) {
+          const status = this.adaptive.snapshot(this.concurrencyLimit());
+          if (this.workers.size >= status.effective) {
+            if (status.cooldownRemainingMs > 0 && status.effective < status.ceiling) {
+              this.schedulePump(status.cooldownRemainingMs + 50);
+            }
+            break;
+          }
           const run = this.nextRunnable();
           if (!run) break;
           const worker = this.execute(run)
@@ -1379,6 +1428,7 @@ export class AgentRuntime {
       const next = this.repo.updateRun(id, {
         status: 'queued',
         phase: '等待继续执行',
+        nextRetryAt: null,
         attempt: run.attempt + 1,
         queuedAt: new Date().toISOString(),
         refresh: false,
@@ -1411,6 +1461,10 @@ export class AgentRuntime {
   async close() {
     this.closed = true;
     clearInterval(this.timer);
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
     const controls = [...this.controls.values()];
     for (const control of controls) {
       control.stopped = true;

@@ -14,6 +14,16 @@ import { currentKnowledgeRecord } from '../knowledge/knowledge-model.mjs';
 import { findingKey } from './agent-review-flow.mjs';
 import { OntologyExtraction } from '../knowledge/ontology-extraction.mjs';
 
+const VAGUE_TITLE_PATTERN =
+  /^(?:未命名|untitled|会议纪要|会议记录|例会|请教一下|学习一下|看一下系统|预约下时间|对一下|碰下|沟通|同步|周报|月报|日报|工作框架|每月工作框架|.*的视频会议|需求沟通|.*沟通$)/i;
+
+function isVagueTitleWithoutSummary(item) {
+  const title = String(item?.title || '').trim();
+  const summary = String(item?.summary || '').trim();
+  if (summary.length >= 12) return false;
+  return title.length <= 4 || VAGUE_TITLE_PATTERN.test(title);
+}
+
 const running = new Set(ACTIVE_STATES);
 const handoffPath = '/v1/collection-task/step2';
 const stageAgent = {
@@ -144,6 +154,7 @@ export class BatchOrchestrator {
   }
 
   recover() {
+    const recoveredIds = new Set();
     for (const batch of this.active()) {
       for (const id of this.runIds(batch)) {
         const run = this.repo.getRun(id);
@@ -154,14 +165,42 @@ export class BatchOrchestrator {
           !run.revokedMaterial &&
           ontology &&
           (ontology.epoch || 0) === run.epoch
-        )
+        ) {
+          recoveredIds.add(id);
           this.repo.updateRun(id, {
             status: 'queued',
             phase: '恢复本体整理',
+            nextRetryAt: null,
+            autoRecoveryCount: (run.autoRecoveryCount || 0) + 1,
             queuedAt: new Date().toISOString(),
           });
+        }
       }
       if (batch.collectionReady !== false) this.advanceSafely(batch.id);
+    }
+    const standalone = this.repo.db
+      .prepare(
+        `SELECT id FROM agent_runs
+         WHERE status='interrupted' AND legacy=0 AND revoked_material=0 AND archived_at=''
+         ORDER BY created_at, rowid`
+      )
+      .all();
+    for (const { id } of standalone) {
+      if (recoveredIds.has(id)) continue;
+      const run = this.repo.getRun(id);
+      if (run.batchId || (run.autoRecoveryCount || 0) >= 5) continue;
+      const ontology = this.store.snapshot.records.find(record => record.id === run.ontologyId);
+      if (!ontology || (ontology.epoch || 0) !== (run.epoch || 0)) continue;
+      this.repo.updateRun(id, {
+        status: 'queued',
+        phase: '服务重启后自动恢复',
+        nextRetryAt: null,
+        autoRecoveryCount: (run.autoRecoveryCount || 0) + 1,
+        queuedAt: new Date().toISOString(),
+      });
+      this.repo.log(id, 'recovery', '服务重启后自动重新排队续跑', {
+        autoRecoveryCount: (run.autoRecoveryCount || 0) + 1,
+      });
     }
     queueMicrotask(() => this.agent.pump());
   }
@@ -213,7 +252,7 @@ export class BatchOrchestrator {
     updateOverview = false,
     triggerType,
     automaticSync = false,
-    guardOversized = true,
+    guardOversized = false,
     maxAutoBlocks = 800,
     maxAutoImages = 30,
   }) {
@@ -268,7 +307,7 @@ export class BatchOrchestrator {
       collectionReady: !syncRunId,
       deferPendingGaps: deferPendingGaps ?? coordinator.rules.deferPendingGaps ?? true,
       automaticSync: Boolean(automaticSync),
-      guardOversized: guardOversized !== false,
+      guardOversized: guardOversized === true,
       maxAutoBlocks: Number(maxAutoBlocks) > 0 ? Number(maxAutoBlocks) : 800,
       maxAutoImages: Number(maxAutoImages) > 0 ? Number(maxAutoImages) : 30,
       updateOverview: Boolean(updateOverview),
@@ -490,6 +529,9 @@ export class BatchOrchestrator {
     if (item.zeroContentChange) {
       route = 'skip';
       reason = '原文没有实质变化';
+    } else if (item.kind === 'chat' && Number(item.blockCount || 0) === 0) {
+      route = 'skip';
+      reason = '该时段群聊无新消息';
     } else if (
       batch.syncRunId &&
       batch.deferPendingGaps &&
@@ -504,7 +546,7 @@ export class BatchOrchestrator {
     } else if (
       batch.syncRunId &&
       batch.automaticSync &&
-      batch.guardOversized !== false &&
+      batch.guardOversized === true &&
       !this.repo.sourceState(batch.ontologyId, item.sourceId) &&
       (Number(item.blockCount || 0) > (batch.maxAutoBlocks || 800) ||
         this.itemImageCount(batch, item) > (batch.maxAutoImages || 30))
@@ -518,7 +560,10 @@ export class BatchOrchestrator {
       title: item.title,
       route,
       reason,
-      ...(item.zeroContentChange && { layer: 1 }),
+      ...((item.zeroContentChange ||
+        (item.kind === 'chat' && Number(item.blockCount || 0) === 0)) && {
+        layer: 1,
+      }),
     };
   }
 
@@ -670,7 +715,7 @@ export class BatchOrchestrator {
       control,
       'prep',
       coordination,
-      '按以下元数据分组。为每份资料给出 {key, topic, outside, reason}，不确定时保留。只有明确范围外才将 outside 设为 true。' +
+      '按以下元数据分组。为每份资料给出 {key, topic, outside, reason}。仅凭标题和摘要无法确定时必须保留（outside 设为 false）；特别是泛标题或缺少摘要的日常会议、群聊、周报和工作框架一律先保留读正文，只有明确与所有已纳入业务均无关且给出具体反证时才将 outside 设为 true。' +
         JSON.stringify({
           mode: batch.syncRunId ? '同步跟进' : '用户勾选',
           limit: batch.concurrency,
@@ -688,6 +733,7 @@ export class BatchOrchestrator {
       if (
         !batch.syncRunId ||
         choice?.outside !== true ||
+        isVagueTitleWithoutSummary(item) ||
         typeof choice.reason !== 'string' ||
         !choice.reason.trim()
       )
@@ -1642,6 +1688,17 @@ export class BatchOrchestrator {
 
   async consumeCollectionChanges() {
     if (!this.store.data.remote || !this.store.data.state?.manifest) return;
+    if (this.agent.adaptive && this.sources?.client?.request) {
+      try {
+        const recentTasks = await this.sources.client.request(
+          '/v1/collection-tasks?' + new URLSearchParams({ offset: 0, limit: 10 })
+        );
+        const busy = (recentTasks?.items || []).some(task =>
+          ['queued', 'running', 'waiting'].includes(task?.phase)
+        );
+        this.agent.adaptive.setCollectionBusy(busy);
+      } catch {}
+    }
     for (const batch of this.active().filter(batch => !this.validEpoch(batch)))
       await this.advanceSafely(batch.id);
     for (const batch of this.active().filter(

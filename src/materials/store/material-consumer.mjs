@@ -46,6 +46,7 @@ function isDecorativeImage(item) {
 const WORKBENCH_SYNC_MANIFEST_KEY =
   /^workbench-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_WORKBENCH_SYNC_MANIFESTS = 5;
+const MAX_CONSUMER_ITEMS = 1000;
 
 /** Freeze accepted original versions for independent consumers, without resetting acquisition. */
 export class MaterialConsumer {
@@ -80,7 +81,7 @@ export class MaterialConsumer {
       !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId || '') ||
       (sourceIds !== undefined &&
         (!Array.isArray(sourceIds) ||
-          sourceIds.length > 100 ||
+          sourceIds.length > MAX_CONSUMER_ITEMS ||
           sourceIds.some(id => typeof id !== 'string')))
     )
       throw new AppError('消费者清单请求无效');
@@ -121,7 +122,7 @@ export class MaterialConsumer {
       records !== undefined &&
       (!Array.isArray(records) ||
         !records.length ||
-        records.length > 100 ||
+        records.length > MAX_CONSUMER_ITEMS ||
         !ids ||
         Object.keys(ranges).length ||
         records.some(

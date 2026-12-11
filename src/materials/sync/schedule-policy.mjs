@@ -17,7 +17,7 @@ export const defaultOntologyFollowUp = Object.freeze({
   concurrencyMode: 'auto',
   deferPendingGaps: true,
   updateOverview: false,
-  guardOversized: true,
+  guardOversized: false,
   maxAutoBlocks: 800,
   maxAutoImages: 30,
 });

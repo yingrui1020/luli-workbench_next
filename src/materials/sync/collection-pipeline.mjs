@@ -1437,6 +1437,12 @@ export class CollectionPipeline {
       const key = `${sourceId}:${snapshotId}`;
       if (items.has(key)) continue;
       const meta = this.catalog.materialMetadata(sourceId, snapshotId);
+      if (
+        item.source.kind === 'chat' &&
+        Number(meta.blockCount || 0) === 0 &&
+        !item.repairedPending
+      )
+        continue;
       const nonBlockingPending =
         readableEmbedded ||
         (item.source.kind === 'chat' &&

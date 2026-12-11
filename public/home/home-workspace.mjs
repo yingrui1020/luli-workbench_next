@@ -286,6 +286,7 @@ export function createHome({ app, shell, navigate, isActive }) {
         <span class="home-config-item"><span class="home-dot ${auto.scheduleEnabled ? 'is-on' : 'is-idle'}"></span>定时更新 <strong>${e(auto.scheduleLabel)}</strong></span>
         <span class="home-config-item"><span class="home-dot ${auto.step2Enabled ? 'is-on' : 'is-idle'}"></span>更新后自动提炼 <strong>${auto.step2Enabled ? '开' : '关'}</strong></span>
         <span class="home-config-item"><span class="home-dot ${auto.deferPendingGaps ? 'is-on' : 'is-warn'}"></span>暂缓待补项 <strong>${auto.deferPendingGaps ? '开' : '关'}</strong></span>
+        ${auto.adaptiveConcurrency ? `<span class="home-config-item"><span class="home-dot ${auto.adaptiveConcurrency.mode === 'full' ? 'is-on' : 'is-warn'}"></span>动态并发 <strong>${auto.adaptiveConcurrency.effective}/${auto.adaptiveConcurrency.ceiling} 路 · ${e(auto.adaptiveConcurrency.label || '正常全速')}</strong></span>` : ''}
         <span class="home-config-item"><span class="home-dot ${auto.autoPublishEnabled ? 'is-on' : 'is-idle'}"></span>普通自动发布 <strong>${auto.autoPublishEnabled ? '开' : '关'}</strong></span>
         <span class="home-config-item"><span class="home-dot ${auto.overviewAutoEnabled ? 'is-on' : 'is-idle'}"></span>综述自动更新 <strong>${auto.overviewAutoEnabled ? '开' : '关'}</strong></span>
         <span class="home-config-item"><span class="home-dot ${auto.orgBooks?.autoFollowCount > 0 ? 'is-on' : 'is-idle'}"></span>名册跟进 <strong>${auto.orgBooks?.autoFollowCount || 0}/${auto.orgBooks?.total || 0} 册</strong></span>

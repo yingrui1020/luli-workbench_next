@@ -4918,8 +4918,8 @@ export function createCatalog({
             n => n.dataset.recordSelect
           )
         : [event.target.dataset.recordSelect];
-      if (event.target.checked && new Set([...selectedRecords, ...keys]).size > 100) {
-        noticeText = '一次最多可选 100 份材料';
+      if (event.target.checked && new Set([...selectedRecords, ...keys]).size > 1000) {
+        noticeText = '一次最多可选 1000 份材料';
         renderPage(libraryView(data));
         return;
       }

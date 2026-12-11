@@ -87,15 +87,21 @@ export function materialExtractionBadges(item = {}) {
 export function filterExtractionItems(items = [], statusFilter = 'all') {
   if (!statusFilter || statusFilter === 'all') return items;
   if (!items.some(item => item?.extractionStatus)) return items;
+  const isEmptyChat = item =>
+    item?.kind === 'chat' && item?.eligible === false && Number(item?.blockCount || 0) === 0;
   if (statusFilter === 'pending')
     return items.filter(
       item =>
-        !item.extractionStatus ||
-        item.extractionStatus === 'unextracted' ||
-        item.extractionStatus === 'updated'
+        !isEmptyChat(item) &&
+        (!item.extractionStatus ||
+          item.extractionStatus === 'unextracted' ||
+          item.extractionStatus === 'updated')
     );
   if (statusFilter === 'unextracted')
-    return items.filter(item => !item.extractionStatus || item.extractionStatus === 'unextracted');
+    return items.filter(
+      item =>
+        !isEmptyChat(item) && (!item.extractionStatus || item.extractionStatus === 'unextracted')
+    );
   if (statusFilter === 'extracted')
     return items.filter(item => item.extractionStatus === 'extracted');
   return items;

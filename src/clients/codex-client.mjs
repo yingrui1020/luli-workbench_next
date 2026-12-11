@@ -275,9 +275,19 @@ export class CodexRpc extends EventEmitter {
   }
 }
 
+export function isRateLimitError(error) {
+  return (
+    error?.status === 429 ||
+    /\b429\b|rate[_\s-]?limit|too many requests|quota exceeded|concurrency limit|overloaded|限流|请求过于频繁|并发超限/i.test(
+      String(error?.message || error)
+    )
+  );
+}
+
 export function transientConnection(error) {
   return (
     error?.status === 503 ||
+    isRateLimitError(error) ||
     /routing discovery (?:failed|timed out)|timeout|timed out|connection reset|connection closed|reconnecting|overloaded|temporarily unavailable|upstream connect|stream disconnected|连接已断开|接口暂未响应|本地资料服务暂不可用|429|502|503|504/i.test(
       String(error?.message || error)
     )
@@ -298,7 +308,7 @@ async function discover(rpc, method, params) {
 let opening = 0;
 const waiting = [];
 export async function openOntologyThread(rpc, options) {
-  if (opening >= 2) await new Promise(resolve => waiting.push(resolve));
+  if (opening >= 4) await new Promise(resolve => waiting.push(resolve));
   else opening++;
   try {
     return await openCodexThread(rpc, { ...options, ephemeral: true });

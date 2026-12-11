@@ -394,7 +394,7 @@ export class OntologyExtraction {
       confirmSourceScope !== true ||
       !Array.isArray(materialSelection) ||
       !materialSelection.length ||
-      materialSelection.length > 100 ||
+      materialSelection.length > 1000 ||
       materialSelection.some(
         v =>
           !v ||
@@ -459,8 +459,15 @@ export class OntologyExtraction {
     const all = [];
     if (exact) {
       await this.sources.synchronize();
-      const result = await this.catalog({ ...options, records: true, ids: selection.map(key) });
-      all.push(...result.items);
+      const keys = selection.map(key);
+      for (let offset = 0; offset < keys.length; offset += 100) {
+        const result = await this.catalog({
+          ...options,
+          records: true,
+          ids: keys.slice(offset, offset + 100),
+        });
+        all.push(...result.items);
+      }
     } else {
       let offset = 0;
       do {
