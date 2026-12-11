@@ -1,7 +1,31 @@
 import os from 'node:os';
 import { readFileSync } from 'node:fs';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 
-function readHostMetrics() {
+function createEventLoopProbe() {
+  try {
+    const histogram = monitorEventLoopDelay({ resolution: 20 });
+    histogram.enable();
+    return {
+      readMs() {
+        const p99 = Number(histogram.percentile(99)) / 1e6;
+        const max = Number(histogram.max) / 1e6;
+        histogram.reset();
+        const value = Number.isFinite(p99) && p99 > 0 ? p99 : Number.isFinite(max) ? max : 0;
+        return Math.max(0, Math.round(value));
+      },
+      close() {
+        try {
+          histogram.disable();
+        } catch {}
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readHostMetrics(eventLoopProbe = null) {
   const cpus = Math.max(1, os.cpus()?.length || 1);
   const load1m = os.loadavg()?.[0] || 0;
   const totalMem = Math.max(1, os.totalmem() || 1);
@@ -13,6 +37,7 @@ function readHostMetrics() {
       if (match) availMem = Number(match[1]) * 1024;
     } catch {}
   }
+  const eventLoopLagMs = eventLoopProbe ? eventLoopProbe.readMs() : 0;
   return {
     cpus,
     load1m,
@@ -20,6 +45,7 @@ function readHostMetrics() {
     totalMem,
     availMem,
     freeMemRatio: availMem / totalMem,
+    eventLoopLagMs,
   };
 }
 
@@ -44,7 +70,12 @@ export class AdaptiveConcurrencyController {
     this.clock = clock;
     this.minConcurrency = Math.max(1, minConcurrency);
     this.enableHostMetrics = enableHostMetrics;
-    this.metricsProvider = metricsProvider;
+    this._eventLoopProbe =
+      enableHostMetrics && metricsProvider === readHostMetrics ? createEventLoopProbe() : null;
+    this.metricsProvider =
+      metricsProvider === readHostMetrics
+        ? () => readHostMetrics(this._eventLoopProbe)
+        : metricsProvider;
     this.metricsTtlMs = metricsTtlMs;
     this.rateCooldownMs = rateCooldownMs;
     this.transientCooldownMs = transientCooldownMs;
@@ -75,6 +106,11 @@ export class AdaptiveConcurrencyController {
       this._cachedMetrics = null;
     }
     return this._cachedMetrics;
+  }
+
+  close() {
+    this._eventLoopProbe?.close();
+    this._eventLoopProbe = null;
   }
 
   setCollectionBusy(busy) {
@@ -142,6 +178,20 @@ export class AdaptiveConcurrencyController {
         hostCap = Math.max(floor, Math.floor(max * 0.5));
         hostReason = '主机负载偏高限速';
       }
+      const lagMs = Number(metrics.eventLoopLagMs) || 0;
+      if (lagMs >= 3000) {
+        const lagCap = Math.max(floor, Math.floor(max * 0.45));
+        if (lagCap < hostCap) {
+          hostCap = lagCap;
+          hostReason = '主线程繁忙降速';
+        }
+      } else if (lagMs >= 1200) {
+        const lagCap = Math.max(floor, Math.floor(max * 0.65));
+        if (lagCap < hostCap) {
+          hostCap = lagCap;
+          hostReason = '主线程负载偏高限速';
+        }
+      }
     }
     const collectionCap = this.collectionBusy
       ? Math.min(max, Math.max(floor, this.collectionYieldCap))
@@ -188,6 +238,9 @@ export class AdaptiveConcurrencyController {
         ? {
             loadRatio: Number(metrics.loadRatio.toFixed(2)),
             freeMemPct: Math.round(metrics.freeMemRatio * 100),
+            ...(metrics.eventLoopLagMs != null
+              ? { eventLoopLagMs: Math.round(metrics.eventLoopLagMs) }
+              : {}),
           }
         : {}),
     };

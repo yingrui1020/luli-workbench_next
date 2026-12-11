@@ -4022,7 +4022,10 @@ export class KnowledgeAgent extends AgentRuntime {
         record.kind === 'schema' ||
         (record.kind === 'ontology' && record.id !== run.ontologyId)
       )
-        throw new AppError('内容超出本次维护范围', 403);
+        throw new AppError(
+          `内容超出本次维护范围（请确认每条记录都填写了 ontologyId: "${run.ontologyId}" 且未跨本体修改）`,
+          403
+        );
       if (
         (run.overviewRepair ||
           run.materialSelection?.some(r => r.snapshotId) ||

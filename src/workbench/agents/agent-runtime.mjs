@@ -1465,6 +1465,7 @@ export class AgentRuntime {
   async close() {
     this.closed = true;
     clearInterval(this.timer);
+    this.adaptive?.close?.();
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;

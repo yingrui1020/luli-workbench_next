@@ -74,10 +74,29 @@ test('AdaptiveConcurrencyController keeps 24-lane peak, throttles on 429/host/co
     totalMem: 16e9,
     availMem: 8e9,
     freeMemRatio: 0.5,
+    eventLoopLagMs: 40,
   };
   snap = ctrl.snapshot(24);
   assert.equal(snap.effective, 6);
   assert.equal(snap.mode, 'host_pressure');
+
+  // Event-loop lag caps concurrency even when host-wide loadRatio is low
+  hostMetrics = {
+    cpus: 8,
+    load1m: 2,
+    loadRatio: 0.25,
+    totalMem: 16e9,
+    availMem: 10e9,
+    freeMemRatio: 0.62,
+    eventLoopLagMs: 1500,
+  };
+  now += 5000;
+  snap = ctrl.snapshot(24);
+  assert.equal(snap.hostCap, 15);
+  hostMetrics = { ...hostMetrics, eventLoopLagMs: 3500 };
+  now += 5000;
+  snap = ctrl.snapshot(24);
+  assert.equal(snap.hostCap, 10);
 
   // Host recovers; steady successes climb all the way back to 24
   hostMetrics = {
