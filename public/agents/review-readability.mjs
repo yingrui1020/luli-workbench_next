@@ -56,15 +56,84 @@ function tokenizeForDiff(str) {
   return s.match(/[^，。；！？、\n]+[，。；！？、\n]?|\n/g) || [s];
 }
 
+function coalesceDiffOps(ops) {
+  // 1. Merge consecutive identical op types
+  const mergeSame = list => {
+    const out = [];
+    for (const [type, text] of list) {
+      const last = out.at(-1);
+      if (last && last[0] === type) last[1] += text;
+      else out.push([type, text]);
+    }
+    return out;
+  };
+  let cur = mergeSame(ops);
+  // 2. Absorb tiny 1-3 char 'eq' islands surrounded by edits so prose never turns into confetti
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const next = [];
+    for (let i = 0; i < cur.length; i++) {
+      const [type, text] = cur[i];
+      const prev = next.at(-1);
+      const after = cur[i + 1];
+      if (
+        type === 'eq' &&
+        text.trim().length <= 3 &&
+        prev &&
+        prev[0] !== 'eq' &&
+        after &&
+        after[0] !== 'eq'
+      ) {
+        next.push(['del', text], ['add', text]);
+        changed = true;
+      } else {
+        next.push([type, text]);
+      }
+    }
+    // Re-order adjacent del/add runs so deletions appear cleanly before insertions
+    const reordered = [];
+    let i = 0;
+    while (i < next.length) {
+      if (next[i][0] === 'eq') {
+        reordered.push(next[i]);
+        i++;
+      } else {
+        let dels = '';
+        let adds = '';
+        while (i < next.length && next[i][0] !== 'eq') {
+          if (next[i][0] === 'del') dels += next[i][1];
+          else adds += next[i][1];
+          i++;
+        }
+        if (dels) reordered.push(['del', dels]);
+        if (adds) reordered.push(['add', adds]);
+      }
+    }
+    cur = mergeSame(reordered);
+  }
+  return cur;
+}
+
 /**
- * Compute escaped inline diff HTML highlighting deletions and insertions.
+ * Compute escaped inline diff HTML highlighting deletions and insertions,
+ * plus a similarity score so heavily rewritten paragraphs default to side-by-side view.
  */
 export function buildInlineDiffHtml(beforeText, afterText) {
   const before = String(beforeText || '').trim();
   const after = String(afterText || '').trim();
-  if (!before && !after) return { kind: 'empty', html: '' };
-  if (!before) return { kind: 'new', html: `<ins class="rh-diff-add">${e(after)}</ins>` };
-  if (before === after) return { kind: 'unchanged', html: e(after) };
+  if (!before && !after) return { kind: 'empty', html: '', similarity: 1, heavyRewrite: false };
+  if (!before) {
+    return {
+      kind: 'new',
+      html: `<ins class="rh-diff-add">${e(after)}</ins>`,
+      similarity: 0,
+      heavyRewrite: false,
+    };
+  }
+  if (before === after) {
+    return { kind: 'unchanged', html: e(after), similarity: 1, heavyRewrite: false };
+  }
 
   const a = tokenizeForDiff(before);
   const bTokens = tokenizeForDiff(after);
@@ -76,6 +145,8 @@ export function buildInlineDiffHtml(beforeText, afterText) {
     return {
       kind: 'changed',
       html: `<del class="rh-diff-del">${e(before)}</del><ins class="rh-diff-add">${e(after)}</ins>`,
+      similarity: 0,
+      heavyRewrite: true,
     };
   }
 
@@ -115,13 +186,12 @@ export function buildInlineDiffHtml(beforeText, afterText) {
   while (i < m) ops.push(['del', a[i++]]);
   while (j < n) ops.push(['add', bTokens[j++]]);
 
-  // Merge consecutive spans of the same op type
-  const merged = [];
-  for (const [type, token] of ops) {
-    const last = merged.at(-1);
-    if (last && last[0] === type) last[1] += token;
-    else merged.push([type, token]);
-  }
+  const merged = coalesceDiffOps(ops);
+  const eqChars = merged.reduce((sum, [t, c]) => sum + (t === 'eq' ? c.length : 0), 0);
+  const maxChars = Math.max(before.length, after.length, 1);
+  const similarity = eqChars / maxChars;
+  const editSpans = merged.filter(([t]) => t !== 'eq').length;
+  const heavyRewrite = similarity < 0.55 || editSpans > 10;
 
   const html = merged
     .map(([type, chunk]) => {
@@ -131,7 +201,7 @@ export function buildInlineDiffHtml(beforeText, afterText) {
     })
     .join('');
 
-  return { kind: 'changed', html };
+  return { kind: 'changed', html, similarity, heavyRewrite };
 }
 
 function evidenceActionButton(ref) {
@@ -176,15 +246,21 @@ export function renderEvidenceCard(ref, { status = '' } = {}) {
   </article>`;
 }
 
-export function renderRecordDiffView(rec, { diffMode = 'inline', showTitle = false } = {}) {
+export function renderRecordDiffView(rec, { diffMode = 'auto', showTitle = false } = {}) {
   const diff = buildInlineDiffHtml(rec.beforeText, rec.text);
   const canToggleSplit = Boolean(
     rec.beforeText && rec.text && rec.beforeText.trim() !== rec.text.trim()
   );
+  const effectiveMode =
+    diffMode === 'inline' || diffMode === 'split'
+      ? diffMode
+      : diff.heavyRewrite
+        ? 'split'
+        : 'inline';
   const modeSwitcher = canToggleSplit
     ? `<div class="rh-diff-switch" role="group" aria-label="对比视图">
-        ${b('行内高亮', 'history-diff-mode', dat('mode', 'inline'), `rh-diff-tab ${diffMode === 'inline' ? 'is-active' : ''}`)}
-        ${b('左右原文', 'history-diff-mode', dat('mode', 'split'), `rh-diff-tab ${diffMode === 'split' ? 'is-active' : ''}`)}
+        ${b('行内高亮', 'history-diff-mode', dat('mode', 'inline'), `rh-diff-tab ${effectiveMode === 'inline' ? 'is-active' : ''}`)}
+        ${b('左右原文', 'history-diff-mode', dat('mode', 'split'), `rh-diff-tab ${effectiveMode === 'split' ? 'is-active' : ''}`)}
       </div>`
     : '';
 
@@ -195,7 +271,7 @@ export function renderRecordDiffView(rec, { diffMode = 'inline', showTitle = fal
     bodyHtml = `<div class="rh-diff-box"><p class="rh-diff-unchanged-note">正文无改动，仅调整了下方原文依据</p><p class="rh-diff-prose">${diff.html}</p></div>`;
   } else if (diff.kind === 'new') {
     bodyHtml = `<div class="rh-diff-box"><p class="rh-diff-new-note">新增知识内容</p><p class="rh-diff-prose">${e(rec.text)}</p></div>`;
-  } else if (diffMode === 'split') {
+  } else if (effectiveMode === 'split') {
     bodyHtml = `<div class="rh-diff-split">
       <div class="rh-diff-col is-before"><span class="rh-diff-col-label">修改前（现行版本）</span><p class="rh-diff-prose">${e(rec.beforeText)}</p></div>
       <div class="rh-diff-col is-after"><span class="rh-diff-col-label">修改后（本次待发布）</span><p class="rh-diff-prose">${e(rec.text)}</p></div>
@@ -224,10 +300,17 @@ export function renderRecordDiffView(rec, { diffMode = 'inline', showTitle = fal
   const titleHtml = showTitle
     ? `<div class="rh-rec-title-row"><strong>${e(rec.name || rec.id)}</strong>${rec.businessObject ? `<span class="rh-biz-pill">${e(rec.businessObject)}</span>` : ''}</div>`
     : '';
+  const diffTitle = !canToggleSplit
+    ? diff.kind === 'new'
+      ? '待发布正文'
+      : '正文内容'
+    : effectiveMode === 'split'
+      ? '正文改动对照（修改前 vs 修改后）'
+      : '正文改动对照（红删 / 绿增）';
 
   return `<div class="rh-rec-diff-block">
     ${titleHtml}
-    <div class="rh-diff-head"><span>${canToggleSplit ? '正文改动对照（红删 / 绿增）' : diff.kind === 'new' ? '待发布正文' : '正文内容'}</span>${modeSwitcher}</div>
+    <div class="rh-diff-head"><span>${diffTitle}</span>${modeSwitcher}</div>
     ${bodyHtml}
     ${evHtml}
   </div>`;

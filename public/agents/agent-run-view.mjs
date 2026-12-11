@@ -1089,7 +1089,8 @@ export function batchPublishDrawerView(queue = [], policy = null, uiState = {}) 
       : new Set(queue[0] ? [queue[0].id] : []);
   const selectedIds =
     uiState.selectedIds instanceof Set ? uiState.selectedIds : defaultPubSelectedIds(queue);
-  const diffMode = uiState.diffMode === 'split' ? 'split' : 'inline';
+  const diffMode =
+    uiState.diffMode === 'split' || uiState.diffMode === 'inline' ? uiState.diffMode : 'auto';
 
   const groups = new Map();
   for (const item of queue) {
@@ -1231,7 +1232,8 @@ export function batchPublishDrawerView(queue = [], policy = null, uiState = {}) 
 export function issueDrawerView(issue, queue = [], policy = null, uiState = {}) {
   const isSys = issue.type === 'system';
   const isPub = issue.type === 'publish';
-  const diffMode = uiState.diffMode === 'split' ? 'split' : 'inline';
+  const diffMode =
+    uiState.diffMode === 'split' || uiState.diffMode === 'inline' ? uiState.diffMode : 'auto';
   const refsExpanded = Boolean(uiState.refsExpanded);
   const pos = queue.findIndex(item => item.id === issue.id);
   const prev = pos > 0 ? queue[pos - 1] : null;
@@ -1396,7 +1398,7 @@ export function createHistoryController({ state, go, render, reload, control, ro
     mode: null,
     issueId: '',
     issueType: '',
-    diffMode: 'inline',
+    diffMode: 'auto',
     refsExpanded: false,
     expandedPubIds: new Set(),
     selectedPubIds: null,

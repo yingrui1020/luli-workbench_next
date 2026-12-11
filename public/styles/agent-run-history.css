@@ -980,8 +980,15 @@
   flex-direction: column;
   gap: var(--space-2);
 }
+.rh-drawer-head > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 .rh-drawer.rh-issue-drawer {
   width: min(760px, 100vw);
+}
+.rh-issue-drawer-body > * {
+  flex-shrink: 0;
 }
 .rh-drawer-head-main {
   min-width: 0;
