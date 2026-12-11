@@ -261,15 +261,52 @@ export function pendingClaimDrafts(store, ontologyId) {
   return drafts;
 }
 
-export function assessedClaims(
-  store,
-  options,
-  drafts = pendingClaimDrafts(store, options.ontologyId)
-) {
+const assessedClaimsCache = new WeakMap();
+
+function assessedClaimsPendingSignature(store, ontologyId) {
+  const row = store.db
+    .prepare(
+      "SELECT count(*) AS n, coalesce(max(rowid),0) AS maxRowid, coalesce(max(updated_at),'') AS maxUpdated, coalesce(sum(length(payload)),0) AS totalBytes FROM proposals WHERE ontology=? AND state='pending'"
+    )
+    .get(ontologyId);
+  const dataVersion = store.db.prepare('PRAGMA data_version').get()?.data_version ?? 0;
+  return `${dataVersion}:${row.n}:${row.maxRowid}:${row.maxUpdated}:${row.totalBytes}`;
+}
+
+export function assessedClaims(store, options, drafts) {
+  const useCache = drafts === undefined;
   const scopes = store.organizationBooks(options.ontologyId),
     day = dateInZone(options.now);
-  return effectiveClaims(store.snapshot.records, options).map(claim => {
-    const pending = (drafts.get(claim.id) || [])
+  let cacheBucket, cacheKey, cacheValidation;
+  if (useCache) {
+    cacheBucket = assessedClaimsCache.get(store);
+    if (!cacheBucket) {
+      cacheBucket = new Map();
+      assessedClaimsCache.set(store, cacheBucket);
+    }
+    cacheKey = `${options.ontologyId}|${options.projectId ?? ''}|${options.objectId ?? ''}|${Boolean(options.includeAll)}|${day}`;
+    const pendingSig = assessedClaimsPendingSignature(store, options.ontologyId);
+    const scopesSig = JSON.stringify(scopes);
+    const cached = cacheBucket.get(cacheKey);
+    if (
+      cached &&
+      cached.snapshot === store.snapshot &&
+      cached.dataState === store.data?.state &&
+      cached.pendingSig === pendingSig &&
+      cached.scopesSig === scopesSig
+    ) {
+      return cached.result;
+    }
+    cacheValidation = {
+      snapshot: store.snapshot,
+      dataState: store.data?.state,
+      pendingSig,
+      scopesSig,
+    };
+  }
+  const resolvedDrafts = useCache ? pendingClaimDrafts(store, options.ontologyId) : drafts;
+  const result = effectiveClaims(store.snapshot.records, options).map(claim => {
+    const pending = (resolvedDrafts.get(claim.id) || [])
       .filter(d => claimFingerprint(d.record) !== claimFingerprint(claim))
       .map(d => d.p);
     const currentDutyChanged = changedCurrentDuties(claim, scopes, day).length > 0;
@@ -318,6 +355,12 @@ export function assessedClaims(
       ],
     };
   });
+  if (useCache) {
+    if (cacheBucket.size >= 24 && !cacheBucket.has(cacheKey))
+      cacheBucket.delete(cacheBucket.keys().next().value);
+    cacheBucket.set(cacheKey, { ...cacheValidation, result });
+  }
+  return result;
 }
 
 export function ontologyContext(store, id) {

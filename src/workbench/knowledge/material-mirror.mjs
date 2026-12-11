@@ -18,9 +18,11 @@ const digest = /^[a-f0-9]{64}$/;
 const mirrorCacheMb = Math.max(32, Number(process.env.LULI_MIRROR_CACHE_MB) || 256);
 const mirrorCacheLimits = {
   maxBytes: mirrorCacheMb * 1024 ** 2,
-  maxEntryBytes: 32 * 1024 ** 2,
+  maxEntryBytes: 64 * 1024 ** 2,
   maxEntries: 512,
 };
+const MAX_CITATION_INDEX_ENTRIES = 2048;
+const MAX_PROJECTED_SNAPSHOT_ENTRIES = 16;
 function atomic(path, value) {
   const temporary = path + '.' + randomUUID() + '.pending';
   writeFileSync(temporary, value, { flag: 'wx', mode: 0o600 });
@@ -159,67 +161,95 @@ export class MaterialMirror {
     const value = this.state.sources[this.resolveId(id)];
     return value ? structuredClone({ ...value, consumerAllowed: this.isActive(value.id) }) : null;
   }
+  #ensureStateIndexes() {
+    if (this.citationState === this.state) return;
+    this.citationState = this.state;
+    this.citationIndex = new Map();
+    this.citationScopes = new Map();
+    const manifest = this.state.manifest;
+    this.activeSourceIds = new Set((manifest?.sources || []).map(source => source.id));
+    this.excludedVersionKeys = new Set(
+      (manifest?.excludedVersions || []).map(v => `${v.sourceId}~${v.snapshotId}`)
+    );
+  }
   isActive(id) {
-    return !!this.state.manifest?.sources.some(source => source.id === this.resolveId(id));
+    this.#ensureStateIndexes();
+    return this.activeSourceIds.has(this.resolveId(id));
   }
   permitsCitation(evidence) {
+    this.#ensureStateIndexes();
     const id = this.resolveId(evidence.sourceId);
     return (
-      this.isActive(id) &&
-      !(this.state.manifest.excludedVersions || []).some(
-        version => version.sourceId === id && version.snapshotId === evidence.snapshotId
-      ) &&
+      this.activeSourceIds.has(id) &&
+      !this.excludedVersionKeys.has(`${id}~${evidence.snapshotId}`) &&
       this.canReadEvidence(evidence)
     );
   }
-  readableSnapshot(sourceId, snapshotId) {
-    const id = this.resolveId(sourceId),
-      manifest = this.state.manifest;
+  #projectScope(id, snapshotId) {
+    const manifest = this.state.manifest;
     const source = this.state.sources[id],
       policy = manifest?.readPolicies?.[id];
     if (!source || !policy || this.state.removals?.[id]?.blocked)
       throw new AppError('当前无法核实这条原始依据的读取范围，请刷新资料连接', 403);
     if (!(this.state.versions[id] || []).some(version => version.snapshotId === snapshotId))
       throw new AppError('原文不属于指定来源', 404);
-    if (this.citationState !== this.state) {
-      this.citationState = this.state;
-      this.citationScopes = new Map();
-    }
+    const raw = this.readSnapshot(snapshotId);
+    if (!this.sameSource(raw.source?.id, id)) throw new AppError('历史引用来源身份不一致', 422);
+    const snapshot = projectSnapshot(source, raw, policy);
+    const blocks = new Set((snapshot.blocks || []).map(row => row.id));
+    const assets = source.kind === 'chat' ? selectedChatAssets(snapshot, [...blocks]) : snapshot;
+    const indexEntry = {
+      blocks,
+      files: new Set([...(assets.media || []), ...(assets.attachments || [])].map(row => row.id)),
+      people: new Set((snapshot.people || []).map(person => person.openId)),
+    };
+    return { snapshot, indexEntry };
+  }
+  #rememberCitationIndex(key, indexEntry) {
+    if (this.citationIndex.has(key)) this.citationIndex.delete(key);
+    else if (this.citationIndex.size >= MAX_CITATION_INDEX_ENTRIES)
+      this.citationIndex.delete(this.citationIndex.keys().next().value);
+    this.citationIndex.set(key, indexEntry);
+  }
+  readableSnapshot(sourceId, snapshotId) {
+    const id = this.resolveId(sourceId);
+    this.#ensureStateIndexes();
     const key = id + '~' + snapshotId;
-    let scope = this.citationScopes.get(key);
-    if (!scope) {
-      const raw = this.readSnapshot(snapshotId);
-      if (!this.sameSource(raw.source?.id, id)) throw new AppError('历史引用来源身份不一致', 422);
-      const snapshot = projectSnapshot(source, raw, policy);
-      const blocks = new Set((snapshot.blocks || []).map(row => row.id));
-      const assets = source.kind === 'chat' ? selectedChatAssets(snapshot, [...blocks]) : snapshot;
-      scope = {
-        snapshot,
-        blocks,
-        files: new Set([...(assets.media || []), ...(assets.attachments || [])].map(row => row.id)),
-        people: new Set((snapshot.people || []).map(person => person.openId)),
-      };
-      if (this.citationScopes.size >= 128)
+    let snapshot = this.citationScopes.get(key);
+    if (!snapshot) {
+      const projected = this.#projectScope(id, snapshotId);
+      snapshot = projected.snapshot;
+      this.#rememberCitationIndex(key, projected.indexEntry);
+      if (this.citationScopes.size >= MAX_PROJECTED_SNAPSHOT_ENTRIES)
         this.citationScopes.delete(this.citationScopes.keys().next().value);
-      this.citationScopes.set(key, scope);
+      this.citationScopes.set(key, snapshot);
     } else {
       this.citationScopes.delete(key);
-      this.citationScopes.set(key, scope);
+      this.citationScopes.set(key, snapshot);
     }
-    return scope.snapshot;
+    return snapshot;
   }
   canReadEvidence(evidence) {
+    this.#ensureStateIndexes();
     const id = this.resolveId(evidence.sourceId);
     if (!evidence.snapshotId)
       return Boolean(
         this.state.manifest?.readPolicies?.[id] && !this.state.removals?.[id]?.blocked
       );
-    try {
-      this.readableSnapshot(id, evidence.snapshotId);
-    } catch {
-      return false;
+    const key = id + '~' + evidence.snapshotId;
+    let scope = this.citationIndex.get(key);
+    if (!scope) {
+      try {
+        const projected = this.#projectScope(id, evidence.snapshotId);
+        scope = projected.indexEntry;
+        this.#rememberCitationIndex(key, scope);
+      } catch {
+        return false;
+      }
+    } else {
+      this.citationIndex.delete(key);
+      this.citationIndex.set(key, scope);
     }
-    const scope = this.citationScopes.get(id + '~' + evidence.snapshotId);
     return (
       [...(evidence.blockIds || []), evidence.blockId]
         .filter(Boolean)

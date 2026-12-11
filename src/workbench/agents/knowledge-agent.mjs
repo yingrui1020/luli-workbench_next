@@ -802,8 +802,8 @@ export class KnowledgeAgent extends AgentRuntime {
         !finding ||
         input.fingerprint !== run.qualityReview?.fingerprint ||
         !this.store
-          .bootstrap(run.ontologyId)
-          .reviewWork.questions.some(q => q.runId === id && q.key === input.key)
+          .reviewWorkspace(run.ontologyId, { pendingOnly: true })
+          .work.questions.some(q => q.runId === id && q.key === input.key)
       )
         throw new AppError('审查意见已更新，请刷新后核对', 409);
       if (['reading', 'running'].includes(run.status))
@@ -2995,7 +2995,7 @@ export class KnowledgeAgent extends AgentRuntime {
           };
         });
       else if (args.section === 'review')
-        items = this.store.bootstrap(run.ontologyId).proposals.map(proposal => ({
+        items = this.store.reviewProposals(run.ontologyId).map(proposal => ({
           id: proposal.id,
           state: proposal.state,
           title: proposal.title,
@@ -3074,7 +3074,7 @@ export class KnowledgeAgent extends AgentRuntime {
           item => item.id === args.id && inOntology(item, run.ontologyId)
         ) ||
         this.store.contributions(run.ontologyId).find(item => item.id === args.id) ||
-        this.store.bootstrap(run.ontologyId).proposals.find(item => item.id === args.id);
+        this.store.getProposal(run.ontologyId, args.id);
       if (!record) throw new AppError('对象不在本次范围内', 404);
       const json = JSON.stringify(this.store.recordForReading(record, run.ontologyId)),
         offset = Math.max(0, Number(args.offset) || 0),

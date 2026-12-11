@@ -3460,6 +3460,35 @@ export class KnowledgeStore extends Store {
     };
   }
 
+  reviewProposals(ontologyId) {
+    const resetAt =
+      this.snapshot.records.find(r => r.id === ontologyId && r.kind === 'ontology')?.resetAt || '';
+    const pendingRows = this.db
+      .prepare(
+        "SELECT rowid,payload,state FROM proposals WHERE ontology=? AND state='pending' ORDER BY rowid"
+      )
+      .all(ontologyId);
+    const recentFinalized = this.db
+      .prepare(
+        `SELECT rowid,payload,state FROM proposals
+         WHERE ontology=? AND state IN ('accepted','dismissed')
+           AND (?='' OR updated_at>=?)
+         ORDER BY rowid DESC LIMIT 50`
+      )
+      .all(ontologyId, resetAt, resetAt)
+      .reverse();
+    return [...pendingRows, ...recentFinalized]
+      .sort((a, b) => a.rowid - b.rowid)
+      .map(row => ({ ...JSON.parse(row.payload), state: row.state }));
+  }
+
+  getProposal(ontologyId, id) {
+    const row = this.db
+      .prepare('SELECT payload,state FROM proposals WHERE ontology=? AND id=?')
+      .get(ontologyId, id);
+    return row ? { ...JSON.parse(row.payload), state: row.state } : null;
+  }
+
   reviewWorkspace(ontologyId, { pendingOnly = true, includeHistoryProposals = false } = {}) {
     const recordsById = new Map(this.snapshot.records.map(record => [record.id, record]));
     const projectHistory = new Map();

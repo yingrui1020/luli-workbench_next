@@ -108,3 +108,48 @@ test('consumer cache uses HTTP, preserves all chat-window citations and reads wh
     if (!closed) await service.close();
   }
 });
+
+test('canReadEvidence uses lightweight citationIndex without pinning full snapshots or re-reading disk', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'luli-mirror-index-')),
+    service = await startDataService({
+      root: join(root, 'shared'),
+      codeRoot: process.cwd(),
+      automatic: false,
+    });
+  try {
+    const source = service.registry.register({
+      url: 'https://example.larkoffice.com/docx/IndexDoc',
+    }).source;
+    const saved = service.store.saveSource(source, {
+      source,
+      blocks: [{ id: 'b1', text: '测试原文块' }],
+    });
+    const client = new DataClient({
+      url: 'http://127.0.0.1:' + service.port,
+      root: service.store.root,
+    });
+    const mirror = new MaterialMirror(join(root, 'ontology'), client);
+    await mirror.refresh({ requestId: 'index-test' });
+    let readCalls = 0;
+    const origRead = mirror.readSnapshot.bind(mirror);
+    mirror.readSnapshot = id => {
+      readCalls++;
+      return origRead(id);
+    };
+    const ev = { sourceId: source.id, snapshotId: saved.snapshotId, blockId: 'b1' };
+    assert.equal(mirror.permitsCitation(ev), true);
+    assert.equal(mirror.citationIndex.size, 1);
+    assert.equal(mirror.citationScopes.size, 0);
+    assert.equal(readCalls, 1);
+    // Repeated citation checks must hit citationIndex with zero snapshot reads.
+    assert.equal(mirror.permitsCitation(ev), true);
+    assert.equal(mirror.permitsCitation({ ...ev, blockId: 'missing' }), false);
+    assert.equal(readCalls, 1);
+    // readableSnapshot still returns the full projected snapshot and caches it separately.
+    const snap = mirror.readableSnapshot(source.id, saved.snapshotId);
+    assert.equal(snap.blocks[0].id, 'b1');
+    assert.equal(mirror.citationScopes.size, 1);
+  } finally {
+    await service.close();
+  }
+});
