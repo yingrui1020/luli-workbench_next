@@ -736,6 +736,8 @@ export class KnowledgeAgent extends AgentRuntime {
         partialReview: true,
         phase: '阶段候选等待独立审查',
         error: null,
+        connectionRetries: 0,
+        nextRetryAt: null,
         attempt: run.attempt + 1,
         queuedAt: new Date().toISOString(),
         refresh: false,
