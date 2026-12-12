@@ -1614,7 +1614,10 @@ export class KnowledgeAgent extends AgentRuntime {
               backoffMs,
               effectiveConcurrency: throttleState.effective,
               ceilingConcurrency: throttleState.ceiling,
-              reason: safeTaskText(error?.message || '').slice(0, 200),
+              reason: String(error?.message || '')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 200),
             }
           );
           this.schedulePump(backoffMs + 25);
