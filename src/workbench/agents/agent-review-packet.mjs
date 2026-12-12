@@ -343,10 +343,26 @@ export function candidatePacket(
     for (const [key, value] of batch) verifications.set(key, value);
     return { recorded: batch.size, total: verifications.size };
   }
+  function unreadSummary() {
+    const allRows = entries.filter(({ p, r }) => !retained.has(p.id + '/' + r.id));
+    const unreadOffsets = [];
+    for (let i = 0; i < allRows.length; i++) {
+      const { p, r } = allRows[i];
+      if (!reviewed.has(p.id + '/' + r.id)) unreadOffsets.push(i);
+    }
+    return {
+      total: entries.length,
+      read: reviewed.size,
+      remaining: Math.max(0, entries.length - reviewed.size),
+      firstUnreadOffset: unreadOffsets[0] ?? null,
+      sampleUnreadOffsets: unreadOffsets.slice(0, 12),
+    };
+  }
   return {
     read,
     readBlock,
     recordChecks,
+    unreadSummary,
     priorImage,
     updateTargets,
     verifications,

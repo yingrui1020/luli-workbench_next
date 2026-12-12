@@ -567,10 +567,18 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
           }
       const offset = Number(args.offset) || 0,
         items = [...remaining.values()];
+      const unread = packet.unreadSummary?.();
       return {
         items: items.slice(offset, offset + 40),
         total: items.length,
         nextOffset: offset + 40 < items.length ? offset + 40 : null,
+        ...(unread?.remaining
+          ? {
+              unreadCandidates: unread.remaining,
+              firstUnreadCandidateOffset: unread.firstUnreadOffset,
+              sampleUnreadCandidateOffsets: unread.sampleUnreadOffsets,
+            }
+          : {}),
       };
     }
     if (name === 'read_cited_images') {
@@ -597,8 +605,14 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
       }
       if (!connection?.threadId || connection.threadId === run.threadId)
         throw new AppError('执行与审查必须使用不同会话', 403);
-      if (packet.reviewed.size < candidates.reduce((n, p) => n + p.records.length, 0))
-        throw new AppError('请读完全部候选后提交独立审查');
+      if (packet.reviewed.size < candidates.reduce((n, p) => n + p.records.length, 0)) {
+        const unread = packet.unreadSummary?.();
+        const hint =
+          unread && unread.firstUnreadOffset !== null
+            ? `（尚有 ${unread.remaining}/${unread.total} 条未读，请直接调用 read_candidates(offset=${unread.firstUnreadOffset}) 继续读取；未读位置示例：${unread.sampleUnreadOffsets.join(', ')}）`
+            : '';
+        throw new AppError('请读完全部候选后提交独立审查' + hint);
+      }
       const checked = validateReview(args, run.contract);
       for (const f of checked.findings.filter(f => f.severity === 'blocking')) {
         const affected = candidates
@@ -1191,21 +1205,36 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
               citedClaimsRead: citedClaims.size,
             })
           : turn && !topicQueue && rotatedThread
-            ? '继续同一任务的独立依据审查（已切换轻量新审查会话，已读候选、原文核验和 record_checks 进度已保留）。请先用 remaining_evidence 或 read_candidates 核对剩余未审条目与原图，全部核实后立即 submit_review。' +
-              JSON.stringify({
-                contract: scope.contract,
-                reviewedCandidates: packet.reviewed.size,
-                totalCandidates: totalCandidateRecords,
-                verifiedEvidenceCount: packet.evidence.size,
-                recordedChecksCount: packet.verifications.size,
-                priorFindingsCount: scope.priorFindings.length,
-              })
+            ? (() => {
+                const unread = packet.unreadSummary?.();
+                return (
+                  '继续同一任务的独立依据审查（已切换轻量新审查会话，已读候选、原文核验和 record_checks 进度已保留）。' +
+                  (unread?.remaining && unread.firstUnreadOffset !== null
+                    ? `请勿从 0 重读，直接调用 read_candidates(offset=${unread.firstUnreadOffset}) 读完剩余 ${unread.remaining} 条未读候选，再用 remaining_evidence 核对剩余原文或原图，全部核实后立即 submit_review。`
+                    : '全部候选已读完，请用 remaining_evidence 核对剩余未审原文或原图，全部核实后立即 submit_review。') +
+                  JSON.stringify({
+                    contract: scope.contract,
+                    reviewedCandidates: packet.reviewed.size,
+                    totalCandidates: totalCandidateRecords,
+                    unreadCandidates: unread?.remaining || 0,
+                    firstUnreadCandidateOffset: unread?.firstUnreadOffset ?? null,
+                    verifiedEvidenceCount: packet.evidence.size,
+                    recordedChecksCount: packet.verifications.size,
+                    priorFindingsCount: scope.priorFindings.length,
+                  })
+                );
+              })()
             : turn && topicQueue
               ? '继续已有独立审查。尚余 ' +
                 before +
                 ' 条，逐批 review_topic_batch 保存真实语义核验，剩余为零后完成查证与结论。'
               : turn
-                ? '继续独立核对当前已读候选，用 remaining_evidence 核对尚未查看的原文或原图，完成后 submit_review。'
+                ? (() => {
+                    const unread = packet.unreadSummary?.();
+                    return unread?.remaining && unread.firstUnreadOffset !== null
+                      ? `继续独立审查：尚有 ${unread.remaining}/${unread.total} 条候选未读，请直接调用 read_candidates(offset=${unread.firstUnreadOffset}) 补读，并用 remaining_evidence 核对尚未查看的原文或原图，完成后 submit_review。`
+                      : '继续独立核对当前已读候选，用 remaining_evidence 核对尚未查看的原文或原图，完成后 submit_review。';
+                  })()
                 : '审查任务 ' +
                   run.id +
                   '。先 read_candidates。每条确实已通过的知识单独放行。' +
