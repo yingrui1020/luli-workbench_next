@@ -364,17 +364,178 @@ export function reviewToolsFor(readTools, { questionReview = false, topicReview 
   ];
 }
 
-export async function reviewCandidates(agent, run, control, { rpcFactory } = {}) {
-  const candidates = pendingCandidates(agent, run),
-    fingerprint = candidateFingerprint(candidates),
+const DEFAULT_REVIEW_CHUNK_SIZE = 50;
+
+function mergeChunkChecks(chunks) {
+  const rank = { failed: 3, uncertain: 2, passed: 1 };
+  const byCriterion = new Map();
+  for (const chunk of chunks) {
+    for (const check of chunk.checks || []) {
+      const prev = byCriterion.get(check.criterion);
+      if (!prev || (rank[check.status] || 0) > (rank[prev.status] || 0)) {
+        byCriterion.set(check.criterion, { ...check });
+      }
+    }
+  }
+  return [...byCriterion.values()];
+}
+
+function mergeChunkReviews(run, allCandidates, chunks, startedAt) {
+  const proposalHashes = Object.fromEntries(allCandidates.map(p => [p.id, proposalHash(p)]));
+  const fingerprint = candidateFingerprint(allCandidates);
+  const clearedProposalIds = [];
+  const clearedRecords = [];
+  const recordProofs = {};
+  const verificationByRecord = {};
+  const findings = [];
+  const threadIds = [];
+  let reusedRecords = 0;
+  let lastMeta = {};
+  for (const chunk of chunks) {
+    for (const id of chunk.clearedProposalIds || [])
+      if (!clearedProposalIds.includes(id)) clearedProposalIds.push(id);
+    for (const entry of chunk.clearedRecords || []) clearedRecords.push(entry);
+    Object.assign(recordProofs, chunk.recordProofs || {});
+    Object.assign(verificationByRecord, chunk.verificationByRecord || {});
+    for (const f of chunk.findings || []) findings.push(f);
+    for (const tid of chunk.threadIds || (chunk.threadId ? [chunk.threadId] : []))
+      if (tid && !threadIds.includes(tid)) threadIds.push(tid);
+    reusedRecords += Number(chunk.reusedRecords || 0);
+    if (chunk.threadId)
+      lastMeta = {
+        threadId: chunk.threadId,
+        model: chunk.model,
+        effort: chunk.effort,
+      };
+  }
+  const hasBlocking =
+    findings.some(f => f.severity === 'blocking') ||
+    chunks.some(c => c.verdict === 'changes_requested');
+  const hasHuman =
+    findings.some(f => f.severity === 'needs_human') ||
+    chunks.some(c => c.verdict === 'needs_human');
+  const verdict = hasBlocking ? 'changes_requested' : hasHuman ? 'needs_human' : 'passed';
+  const summaryParts = chunks.map(c => c.summary).filter(Boolean);
+  const summary =
+    `分 ${chunks.length} 批完成 ${allCandidates.length} 组候选的独立审查（整组放行 ${clearedProposalIds.length} 组，部分放行 ${clearedRecords.length} 组，发现意见 ${findings.length} 条）。` +
+    (summaryParts.length ? ' ' + summaryParts[summaryParts.length - 1] : '');
+  return trackRepairIssues(run, {
+    verdict,
+    summary: summary.slice(0, 4000),
+    checks: mergeChunkChecks(chunks),
+    findings,
+    ...(directoryOwnsOrganization(run.ontologyId)
+      ? { directoryPolicy: directoryPolicyVersion }
+      : {}),
+    clearedProposalIds,
+    clearedRecords,
+    recordProofs,
+    verificationByRecord,
+    routingVersion: 1,
+    reusedRecords,
+    proposalHashes,
+    fingerprint,
+    contract: run.contract,
+    startedAt,
+    completedAt: new Date().toISOString(),
+    threadId: lastMeta.threadId || threadIds[threadIds.length - 1] || null,
+    ...(threadIds.length > 1 ? { threadIds } : {}),
+    model: lastMeta.model,
+    effort: lastMeta.effort,
+  });
+}
+
+export async function reviewCandidates(
+  agent,
+  run,
+  control,
+  { rpcFactory, chunkSize = DEFAULT_REVIEW_CHUNK_SIZE } = {}
+) {
+  const allCandidates = pendingCandidates(agent, run),
     startedAt = new Date().toISOString();
-  if (!candidates.length)
+  if (!allCandidates.length)
     return {
       verdict: 'not_applicable',
       summary: '未产生待发布候选',
       startedAt,
       completedAt: startedAt,
     };
+  if (run.publishedGeneration || allCandidates.length <= chunkSize) {
+    return reviewCandidateSubset(agent, run, control, allCandidates, { rpcFactory });
+  }
+  const hashById = new Map(allCandidates.map(p => [p.id, proposalHash(p)]));
+  const saved = agent.repo.getRun(run.id, { includeSnapshot: false }).reviewChunkProgress;
+  const completedChunks = [];
+  const coveredIds = new Set();
+  if (Array.isArray(saved?.chunks)) {
+    for (const chunk of saved.chunks) {
+      const ids = Object.keys(chunk.proposalHashes || {});
+      if (ids.length && ids.every(id => hashById.get(id) === chunk.proposalHashes[id])) {
+        completedChunks.push(chunk);
+        for (const id of ids) coveredIds.add(id);
+      }
+    }
+  }
+  const remaining = allCandidates.filter(p => !coveredIds.has(p.id));
+  const pendingSlices = [];
+  for (let i = 0; i < remaining.length; i += chunkSize)
+    pendingSlices.push(remaining.slice(i, i + chunkSize));
+  const totalChunks = completedChunks.length + pendingSlices.length;
+  for (const slice of pendingSlices) {
+    if (control.stopped || agent.closed) throw new AppError('审查已停止', 409);
+    const currentIndex = completedChunks.length + 1;
+    agent.repo.updateRun(run.id, {
+      phase: `分批独立审查（第 ${currentIndex}/${totalChunks} 批，共 ${allCandidates.length} 组）`,
+    });
+    const chunkResult = await reviewCandidateSubset(agent, run, control, slice, {
+      rpcFactory,
+      chunkMeta: {
+        index: currentIndex,
+        total: totalChunks,
+        totalCandidates: allCandidates.length,
+        allCandidates,
+      },
+    });
+    completedChunks.push(chunkResult);
+    agent.repo.updateRun(run.id, {
+      reviewChunkProgress: {
+        startedAt: saved?.startedAt || startedAt,
+        totalCandidates: allCandidates.length,
+        chunks: completedChunks,
+      },
+      connectionRetries: 0,
+    });
+    const doneProposals = completedChunks.reduce(
+      (n, c) => n + Object.keys(c.proposalHashes || {}).length,
+      0
+    );
+    agent.repo.log(
+      run.id,
+      'review-chunk',
+      `已完成第 ${currentIndex}/${totalChunks} 批独立审查（累计已审 ${doneProposals}/${allCandidates.length} 组，本批放行 ${(chunkResult.clearedProposalIds || []).length} 整组）`,
+      { chunk: currentIndex, totalChunks, doneProposals, totalCandidates: allCandidates.length }
+    );
+  }
+  const merged = mergeChunkReviews(
+    run,
+    allCandidates,
+    completedChunks,
+    saved?.startedAt || startedAt
+  );
+  agent.repo.updateRun(run.id, { reviewChunkProgress: null });
+  return merged;
+}
+
+async function reviewCandidateSubset(
+  agent,
+  run,
+  control,
+  candidates,
+  { rpcFactory, chunkMeta = null } = {}
+) {
+  const subsetIds = new Set(candidates.map(p => p.id)),
+    fingerprint = candidateFingerprint(candidates),
+    startedAt = new Date().toISOString();
   const proposalHashes = Object.fromEntries(candidates.map(p => [p.id, proposalHash(p)]));
   const previous = withSavedProofs(
     agent.store.db,
@@ -853,7 +1014,11 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
             extraHint
         );
       }
-      if (candidateFingerprint(pendingCandidates(agent, run)) !== fingerprint)
+      const currentPending = pendingCandidates(agent, run);
+      const currentCheck = chunkMeta
+        ? currentPending.filter(p => subsetIds.has(p.id))
+        : currentPending;
+      if (candidateFingerprint(currentCheck) !== fingerprint)
         throw new AppError('审查期间候选发生变化，请重新审查', 409);
       const peers = agent.store.db
         .prepare(
@@ -1153,28 +1318,48 @@ export async function reviewCandidates(agent, run, control, { rpcFactory } = {})
         contract: run.contract,
       },
     });
-    const coverageMatrix = computeSectionCoverage(agent, run, candidates);
+    const coverageMatrix =
+      !chunkMeta || chunkMeta.index === 1
+        ? computeSectionCoverage(agent, run, chunkMeta?.allCandidates || candidates)
+        : null;
     const scope = {
       previouslyApprovedUnchanged: retained.size,
       previousApprovalsToRecheck: recheckingIds.size,
       contract: run.contract,
       task: run.instruction,
+      ...(chunkMeta
+        ? {
+            reviewChunk: {
+              current: chunkMeta.index,
+              total: chunkMeta.total,
+              chunkProposals: candidates.length,
+              totalProposals: chunkMeta.totalCandidates,
+              note: '本次为大文档分批独立审查，只核对本批返回的候选；读完本批候选与原文后请立即 submit_review，其余批次由系统自动衔接。',
+            },
+          }
+        : {}),
       ...(run.publishedGeneration
         ? {
             overviewReview:
               '请用 read_published_brief(claimIds) 逐条读取综述引用的知识，对照正文、年份、范围和估算条件。综述范围是当前已发布知识。按本次契约做覆盖、可读性与查证验收，直接用一个分项给出的关键词或对象调用 read_published_brief，说明命中哪条知识、能判断到哪里。',
           }
-        : {
-            sources: coverageMatrix.sources,
-            sectionCoverage: coverageMatrix.sectionCoverage,
-          }),
+        : coverageMatrix
+          ? {
+              sources: coverageMatrix.sources,
+              sectionCoverage: coverageMatrix.sectionCoverage,
+            }
+          : {}),
       execution: run.summary,
       sourceCoverage: run.sourceCoverage || [],
       decisions: run.reviewDecisions || [],
-      priorFindings: (previous?.findings || run.qualityReview?.findings || []).map(f => ({
-        ...f,
-        issueKey: f.issueKey || findingKey(f),
-      })),
+      priorFindings: (previous?.findings || run.qualityReview?.findings || [])
+        .filter(
+          f => !chunkMeta || !f.proposalIds?.length || f.proposalIds.some(pid => subsetIds.has(pid))
+        )
+        .map(f => ({
+          ...f,
+          issueKey: f.issueKey || findingKey(f),
+        })),
       program: run.programChecks,
     };
     scope.coverageGaps = reviewGapPage(run.gaps);

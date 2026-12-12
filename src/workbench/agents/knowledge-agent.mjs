@@ -1685,6 +1685,7 @@ export class KnowledgeAgent extends AgentRuntime {
     update({
       qualityReview,
       reviewReady: qualityReview.verdict === 'error',
+      ...(qualityReview.verdict !== 'error' ? { reviewChunkProgress: null } : {}),
       connectionRetries: 0,
       error: null,
       reviewCheckpoint: null,
