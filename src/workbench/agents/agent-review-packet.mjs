@@ -260,7 +260,7 @@ export function candidatePacket(
         } catch {}
         if (!raw) continue;
         const bytes = JSON.stringify(raw).length;
-        if (bytes > 3800) {
+        if (bytes > 2400) {
           omitted.add(key);
           continue;
         }
@@ -268,7 +268,7 @@ export function candidatePacket(
         keys.push(key);
       }
       const nextSize = JSON.stringify(row).length + JSON.stringify(extra).length;
-      if (items.length && (size + nextSize > 18000 || items.length >= 40)) break;
+      if (items.length && (size + nextSize > 48000 || items.length >= 40)) break;
       size += nextSize;
       items.push(row);
       Object.assign(originals, extra);
