@@ -1433,6 +1433,7 @@ export class AgentRuntime {
         status: 'queued',
         phase: '等待继续执行',
         nextRetryAt: null,
+        connectionRetries: 0,
         attempt: run.attempt + 1,
         queuedAt: new Date().toISOString(),
         refresh: false,

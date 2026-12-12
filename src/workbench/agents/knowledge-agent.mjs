@@ -910,6 +910,8 @@ export class KnowledgeAgent extends AgentRuntime {
         reviewReady: true,
         phase: '继续独立审查',
         error: null,
+        connectionRetries: 0,
+        nextRetryAt: null,
         attempt: run.attempt + 1,
         queuedAt: new Date().toISOString(),
         refresh: false,
@@ -932,6 +934,8 @@ export class KnowledgeAgent extends AgentRuntime {
         status: 'queued',
         phase: '待 AI 返工',
         error: null,
+        connectionRetries: 0,
+        nextRetryAt: null,
         repairRound: (run.repairRound || 0) + 1,
         attempt: run.attempt + 1,
         queuedAt: new Date().toISOString(),
@@ -1458,6 +1462,7 @@ export class KnowledgeAgent extends AgentRuntime {
         const progress = this.progress(run.id);
         stalls = progress === previousProgress ? stalls + 1 : 0;
         previousProgress = progress;
+        if (after.connectionRetries > 0) update({ connectionRetries: 0 });
         const totalRunTokens = this.repo.tokens.summary(after)?.totals?.totalTokens || 0;
         const effectiveBudget = Number(after.tokenBudgetLimit) || this.tokenBudget;
         if (effectiveBudget > 0 && totalRunTokens >= effectiveBudget) {
