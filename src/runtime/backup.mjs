@@ -3,54 +3,80 @@ import {
   mkdirSync,
   cpSync,
   readdirSync,
-  statSync,
   readFileSync,
   writeFileSync,
   existsSync,
-  linkSync,
   rmSync,
+  createReadStream,
 } from 'node:fs';
+import { mkdir, cp, readdir, stat, writeFile, link, rm } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { randomUUID } from 'node:crypto';
-import { AppError, sha } from '../workbench/knowledge/store.mjs';
+import { AppError } from '../workbench/knowledge/store.mjs';
 import { hashFile } from '../materials/sync/collection-assets.mjs';
 import { pruneBackups } from './backup-retention.mjs';
 const IMMUTABLE_CACHE_FILE = /^(?:raw\/[a-f0-9]{64}\.json|assets\/[a-f0-9]{64}\.[a-z0-9]+)$/;
-function walk(root) {
-  return readdirSync(root, { withFileTypes: true }).flatMap(e =>
-    e.isDirectory() ? walk(join(root, e.name)) : [join(root, e.name)]
-  );
+const yieldEventLoop = () => new Promise(resolveImmediate => setImmediate(resolveImmediate));
+
+async function walkAsync(root) {
+  const entries = await readdir(root, { withFileTypes: true });
+  const files = [];
+  for (const e of entries) {
+    const full = join(root, e.name);
+    if (e.isDirectory()) files.push(...(await walkAsync(full)));
+    else files.push(full);
+  }
+  return files;
 }
-function linkImmutable(from, to) {
-  mkdirSync(to, { recursive: true, mode: 0o700 });
-  for (const path of walk(from)) {
+
+function hashFileAsync(path) {
+  return new Promise((resolveHash, rejectHash) => {
+    const hash = createHash('sha256');
+    const stream = createReadStream(path, { highWaterMark: 1024 * 1024 });
+    stream.on('data', chunk => hash.update(chunk));
+    stream.on('error', rejectHash);
+    stream.on('end', () => resolveHash(hash.digest('hex')));
+  });
+}
+
+async function linkImmutableAsync(from, to) {
+  await mkdir(to, { recursive: true, mode: 0o700 });
+  const paths = await walkAsync(from);
+  for (let i = 0; i < paths.length; i++) {
+    const path = paths[i];
     const dest = join(to, relative(from, path));
-    mkdirSync(resolve(dest, '..'), { recursive: true, mode: 0o700 });
+    await mkdir(resolve(dest, '..'), { recursive: true, mode: 0o700 });
     try {
-      linkSync(path, dest);
+      await link(path, dest);
     } catch {
-      cpSync(path, dest);
+      await cp(path, dest);
     }
+    if ((i + 1) % 32 === 0) await yieldEventLoop();
   }
 }
-function copyMaterialCache(from, to) {
-  mkdirSync(to, { recursive: true, mode: 0o700 });
+
+async function copyMaterialCacheAsync(from, to) {
+  await mkdir(to, { recursive: true, mode: 0o700 });
   if (!existsSync(from)) return;
-  for (const path of walk(from)) {
+  const paths = await walkAsync(from);
+  for (let i = 0; i < paths.length; i++) {
+    const path = paths[i];
     const rel = relative(from, path).replaceAll('\\', '/');
     if (rel.endsWith('.pending')) continue;
     const dest = join(to, rel);
-    mkdirSync(resolve(dest, '..'), { recursive: true, mode: 0o700 });
+    await mkdir(resolve(dest, '..'), { recursive: true, mode: 0o700 });
     if (IMMUTABLE_CACHE_FILE.test(rel)) {
       try {
-        linkSync(path, dest);
+        await link(path, dest);
+        if ((i + 1) % 32 === 0) await yieldEventLoop();
         continue;
       } catch {
         // Cross-device fallback to a regular copy.
       }
     }
-    cpSync(path, dest);
+    await cp(path, dest);
+    if ((i + 1) % 32 === 0) await yieldEventLoop();
   }
 }
 export async function createBackup(
@@ -59,12 +85,12 @@ export async function createBackup(
 ) {
   const id = new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomUUID().slice(0, 8),
     root = join(store.root, 'backups', id),
-    copyTree = copyDirectory || ((from, to) => cpSync(from, to, { recursive: true }));
+    copyTree = copyDirectory || ((from, to) => cp(from, to, { recursive: true }));
   let manifest;
   let files;
   let publication;
   try {
-    mkdirSync(join(root, 'runtime'), { recursive: true, mode: 0o700 });
+    await mkdir(join(root, 'runtime'), { recursive: true, mode: 0o700 });
     // Freeze the database first. Git objects and raw captures are immutable and never pruned.
     const database = join(root, 'runtime', 'runtime.sqlite');
     await copyDatabase(store.db, database);
@@ -72,14 +98,14 @@ export async function createBackup(
     // referenced immutable version even if collection advances during the backup.
     if (store.data.remote) {
       // The ontology backs up only its own immutable HTTP cache, never the shared writer's database.
-      if (copyDirectory) copyDirectory(store.data.root, join(root, 'material-cache'));
-      else copyMaterialCache(store.data.root, join(root, 'material-cache'));
+      if (copyDirectory) await copyDirectory(store.data.root, join(root, 'material-cache'));
+      else await copyMaterialCacheAsync(store.data.root, join(root, 'material-cache'));
     } else {
-      mkdirSync(join(root, 'materials', 'runtime'), { recursive: true, mode: 0o700 });
+      await mkdir(join(root, 'materials', 'runtime'), { recursive: true, mode: 0o700 });
       await backup(store.data.db, join(root, 'materials', 'runtime', 'data.sqlite'));
-      linkImmutable(store.rawRoot, join(root, 'materials', 'raw'));
+      await linkImmutableAsync(store.rawRoot, join(root, 'materials', 'raw'));
     }
-    copyTree(store.repo, join(root, 'knowledge', 'repository.git'));
+    await copyTree(store.repo, join(root, 'knowledge', 'repository.git'));
     const db = new DatabaseSync(pathToFileURL(database).href + '?mode=ro&immutable=1', {
       readOnly: true,
     });
@@ -90,11 +116,19 @@ export async function createBackup(
     } finally {
       db.close();
     }
-    files = walk(root).map(path => ({
-      path: relative(root, path),
-      bytes: statSync(path).size,
-      sha256: hashFile(path),
-    }));
+    const allPaths = await walkAsync(root);
+    files = [];
+    for (let i = 0; i < allPaths.length; i++) {
+      const path = allPaths[i];
+      const info = await stat(path);
+      const sha256 = await hashFileAsync(path);
+      files.push({
+        path: relative(root, path),
+        bytes: info.size,
+        sha256,
+      });
+      if ((i + 1) % 16 === 0) await yieldEventLoop();
+    }
     manifest = {
       id,
       formatVersion: store.data.remote ? 3 : 2,
@@ -112,12 +146,14 @@ export async function createBackup(
         : {}),
       files,
     };
-    writeFileSync(join(root, 'manifest.json'), JSON.stringify(manifest), {
+    await writeFile(join(root, 'manifest.json'), JSON.stringify(manifest), {
       mode: 0o600,
       flag: 'wx',
     });
   } catch (error) {
-    rmSync(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true }).catch(() =>
+      rmSync(root, { recursive: true, force: true })
+    );
     throw error;
   }
   if (prune) {

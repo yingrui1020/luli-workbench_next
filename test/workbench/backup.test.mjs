@@ -177,3 +177,40 @@ test('backup retention keeps recent 3, daily last up to 7 Beijing days, protecte
   assert.equal(existsSync(fresh), true);
   assert.equal(existsSync(join(backupsRoot, 'd01-protected')), true);
 });
+
+test('createBackup yields to the event loop while copying and hashing files', async () => {
+  const parent = mkdtempSync(join(tmpdir(), 'luli-backup-async-')),
+    store = new Store(join(parent, 'data'));
+  try {
+    store.publish([{ id: 'ops', kind: 'ontology', name: '运营', body: '' }]);
+    const cacheRoot = join(store.root, 'material-cache');
+    mkdirSync(join(cacheRoot, 'raw'), { recursive: true });
+    for (let i = 0; i < 40; i++) {
+      const body = JSON.stringify({ blocks: [{ id: `b${i}`, text: `材料-${i}` }] });
+      writeFileSync(join(cacheRoot, 'raw', sha(body) + '.json'), body);
+    }
+    const remoteStore = {
+      root: store.root,
+      db: store.db,
+      repo: store.repo,
+      data: {
+        remote: true,
+        root: cacheRoot,
+        state: { manifest: { id: 'm-async', cursor: 1, scope: null } },
+      },
+    };
+    let timerTicks = 0;
+    const timer = setInterval(() => {
+      timerTicks++;
+    }, 1);
+    try {
+      const saved = await createBackup(remoteStore);
+      assert.ok(saved.files >= 40);
+      assert.ok(timerTicks >= 1, 'expected event loop timers to fire during createBackup');
+    } finally {
+      clearInterval(timer);
+    }
+  } finally {
+    store.close();
+  }
+});
