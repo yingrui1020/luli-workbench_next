@@ -6,10 +6,10 @@
 
 | 类型 | 入口 | 用途 |
 | --- | --- | --- |
-| 开发入口 | [AGENTS.md](../AGENTS.md) | 开发与协作总规则（配合本地忽略的 `AGENTS.local.md`） |
+| 开发入口 | [AGENTS.md](../AGENTS.md) | 任务范围、产品判断与协作规则（配合本地忽略的 `AGENTS.local.md`） |
 | 产品规则 | [产品与业务规则](product/workbench-product-rules.md) | 产品职责、AI native 原则与跨模块业务约束 |
 | 设计入口 | [DESIGN.md](../DESIGN.md) | 产品与设计方案总索引 |
-| 视觉与组件 | [通用设计规范](design/workbench-design-system.md) | 颜色、间距、字号、公共控件与对比度基准 |
+| 设计与体验 | [通用设计规范](design/workbench-design-system.md) | 区分必须遵守的规则、常用做法和自主设计空间，按用户任务验收 |
 | 系统架构 | [工作台架构与模块边界](engineering/workbench-architecture.md) | 双服务分工、分层目录归属与核心验收用例 |
 | 工程约定 | [工程与协作规范](engineering/project-conventions.md) | 写入边界、数据安全、运行与交付检查要求 |
 | 实现状态 | [实现与验收状态](status.md) | 各模块上线状态与工程治理记录 |

@@ -15,10 +15,17 @@ const cssFiles = allCssFiles.filter(name => name !== 'tokens.css');
 const stripCssComments = text => text.replace(/\/\*[\s\S]*?\*\//g, '');
 const declaredCssVars = new Set();
 
-// Home page UI overhaul is intentionally deferred; keep home-workspace.css temporarily allowlisted for non-5-tier font sizes.
-const ALLOWED_FONT_SIZES = new Set([22, 16, 14, 13, 12]);
-const FONT_SCALE_DEFERRED_ALLOWLIST = new Set(['home-workspace.css']);
-const NON_5_TIER_LEGACY_BUDGET = new Map();
+// Keep existing small home labels until they are redesigned, without exempting new home text.
+const legacyHomeLabels = new Map([
+  ['.home-kpi-tag', 11],
+  ['.home-chart-legend', 11],
+  ['.home-workspace .home-axis-text', 10],
+  ['.home-donut-lbl', 11],
+  ['.home-donut-legend', 11],
+  ['.home-todo-tag', 11],
+  ['.home-tt-badge', 11],
+  ['.home-tt-section-cap', 11],
+]);
 
 for (const name of allCssFiles) {
   const source = stripCssComments(readFileSync(join(publicDir, name), 'utf8'));
@@ -45,38 +52,23 @@ for (const name of allCssFiles) {
       );
     }
   }
-  if (!FONT_SCALE_DEFERRED_ALLOWLIST.has(name)) {
-    const nonFiveTierHits = [];
-    for (const match of source.matchAll(/font-size\s*:\s*([0-9]+(?:\.[0-9]+)?)px\b/gi)) {
-      const size = Number(match[1]);
-      if (size > 0 && !ALLOWED_FONT_SIZES.has(size)) nonFiveTierHits.push(`${size}px`);
-    }
-    for (const match of source.matchAll(
-      /\bfont\s*:[^;]*?\b([0-9]+(?:\.[0-9]+)?)px(?:\s*\/|\s)/gi
-    )) {
-      const size = Number(match[1]);
-      if (size > 0 && !ALLOWED_FONT_SIZES.has(size)) nonFiveTierHits.push(`${size}px`);
-    }
-    const budget = NON_5_TIER_LEGACY_BUDGET.get(name) || 0;
-    if (nonFiveTierHits.length > budget) {
-      failures.push(
-        `public/styles/${name} 含非五档字号（${nonFiveTierHits.join(', ')}），仅允许 22/16/14/13/12px 或 tokens.css 变量`
-      );
-    }
-  }
-  const boldHits = [];
-  for (const match of source.matchAll(/font-weight\s*:\s*(700|800|900|bold|bolder)\b/gi)) {
-    boldHits.push(match[1]);
-  }
-  for (const match of source.matchAll(
-    /\bfont\s*:[^;]*?\b(700|800|900|bold|bolder)\b(?=[^;]*(?:\d+px|var\())/gi
-  )) {
-    boldHits.push(match[1]);
-  }
-  if (boldHits.length) {
-    failures.push(
-      `public/styles/${name} 含非三档字重（${boldHits.join(', ')}），规范仅允许 400 / 500 / 600`
+  const smallText = [];
+  for (const [, selector, block] of source.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    // Only inspect literal sizes. In "font", the value after "/" is line height.
+    const sizes = block.matchAll(
+      /(?:^|;)\s*(?:font(?:-size)?|--[\w-]+-font(?:-size)?)\s*:\s*([^;/]+)/gi
     );
+    for (const [, value] of sizes) {
+      const px = value.match(/(?:^|\s)(\d*\.?\d+)px\b/i);
+      if (!px) continue;
+      const size = Number(px[1]);
+      if (size === 0 || size >= 12) continue;
+      if (name === 'home-workspace.css' && legacyHomeLabels.get(selector.trim()) === size) continue;
+      smallText.push(`${selector.trim()} ${size}px`);
+    }
+  }
+  if (smallText.length) {
+    failures.push(`public/styles/${name} 含小于 12px 的文字（${smallText.join(', ')}）`);
   }
   const missingVars = new Set();
   for (const match of source.matchAll(/\bvar\(\s*(--[A-Za-z0-9_-]+)\b/g)) {

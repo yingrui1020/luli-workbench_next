@@ -62,8 +62,10 @@ export function checkDesignContract(root = projectRoot) {
     const variable = cells[2]?.match(/^`(--[\w-]+)`$/)?.[1];
     if (!variable) continue;
     const value = cells[1]?.replaceAll('`', '');
-    if (!/^(#[\da-f]{6}|\d+px)$/i.test(value))
-      failures.push(`规范变量 ${variable} 缺少明确的基准值。`);
+    const validValue = variable.endsWith('-weight')
+      ? /^\d+(?:\.\d+)?$/.test(value) && Number(value) >= 1 && Number(value) <= 1000
+      : /^(#[\da-f]{6}|\d+(?:\.\d+)?px)$/i.test(value);
+    if (!validValue) failures.push(`规范变量 ${variable} 缺少明确的基准值。`);
     if (expectations.has(variable)) failures.push(`规范重复定义 ${variable}。`);
     expectations.set(variable, normalize(value));
     if (variables.get(variable) !== normalize(value))
