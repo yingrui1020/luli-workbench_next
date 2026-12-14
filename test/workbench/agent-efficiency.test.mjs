@@ -7,6 +7,7 @@ import { topicReviewQueue } from '../../src/workbench/knowledge/overview-topic-r
 import { reviewSlices } from '../../src/workbench/agents/agent-reviewer.mjs';
 import { reviewOutcome } from '../../src/workbench/agents/agent-review-flow.mjs';
 import { KnowledgeAgent } from '../../src/workbench/agents/knowledge-agent.mjs';
+import { TASK_CONTRACTS } from '../../src/workbench/agents/agent-contracts.mjs';
 import {
   checkTopicCoverage,
   composeTopicOverview,
@@ -31,12 +32,19 @@ test('自动综述只沿用未变、已读且逐条无异议的归属，正文�
     ontologyId: 'ops',
     epoch: 1,
     trigger: 'publication',
-    contract: { version: 7 },
+    contract: TASK_CONTRACTS.overview,
     overviewSince: 1,
     baseRecords: [{ id: 'ops', overview: '初稿' }],
   };
   const prior = {
     ...base,
+    contract: {
+      ...base.contract,
+      writingRequirements: base.contract.writingRequirements.replace(
+        /^先用 read_overview_knowledge.*\n\n/m,
+        ''
+      ),
+    },
     id: 'prior',
     publishedGeneration: 4,
     overviewTopicWork: [group],
@@ -45,6 +53,7 @@ test('自动综述只沿用未变、已读且逐条无异议的归属，正文�
   };
   const run = {
     ...base,
+    overviewCarry: { inventory: 'new', read: 0, assigned: 0, checked: 0 },
     id: 'new',
     createdAt: '2',
     publishedGeneration: 5,
@@ -73,6 +82,27 @@ test('自动综述只沿用未变、已读且逐条无异议的归属，正文�
   });
   const corpus = { items, version: 'new' };
   const current = [{ ...group, topic: '改后', claimIds: ['edited'] }];
+  assert.notEqual(prior.contract.writingRequirements, run.contract.writingRequirements);
+  const different = {
+    ...run,
+    contract: {
+      ...base.contract,
+      writingRequirements: base.contract.writingRequirements + '\n按新的地区划分逐条核对。',
+    },
+  };
+  repo.updateRun = (id, patch) => Object.assign(different, patch);
+  assert.deepEqual(carryOverview(repo, different, corpus, current), current);
+  assert.equal(different.overviewCarry.checked, 0);
+  assert.ok(different.overviewCarry.evaluated);
+  const draft = { ...run, id: 'draft', overviewTopicWork: current };
+  const edit = group => ({ tool: 'save_overview_topics', input: { groups: [group] } });
+  repo.log(draft.id, 'tool', '', edit({ section: '业务', topic: '日期', remove: true }));
+  repo.updateRun = (id, patch) => Object.assign(draft, patch);
+  assert.deepEqual(carryOverview(repo, draft, corpus, current), current);
+  assert.equal(draft.overviewCarry.checked, 0);
+  run.overviewTopicWork = current;
+  repo.log(run.id, 'tool', '', edit({ section: '业务', topic: '改后', numbers: [7] }));
+  repo.updateRun = (id, patch) => Object.assign(run, patch);
   assert.deepEqual(carryOverview(repo, { ...run, previewOnly: true }, corpus, current), current);
   const groups = carryOverview(repo, run, corpus, current);
   assert.deepEqual(

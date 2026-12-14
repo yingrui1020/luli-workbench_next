@@ -39,10 +39,29 @@ export function sectionIndex(items, groups) {
   }));
 }
 
+// The V7 instructions in 59dd2d0 added one paragraph on paging, tool order
+// and resumption. Ignore only that exact paragraph when comparing assignment
+// criteria. All other wording, including evidence and scope requirements, matters.
+const pagingInstructions = 'aa21df027832a6e039bdccf636d4a0b6e7f74959e9f45cf022ad88d3c4ff41d1';
+function assignmentContract(contract) {
+  if (contract?.version !== 7 || typeof contract.writingRequirements !== 'string') return contract;
+  const paragraphs = contract.writingRequirements.split('\n\n');
+  return {
+    ...contract,
+    writingRequirements: paragraphs.filter(text => sha(text) !== pagingInstructions).join('\n\n'),
+  };
+}
+
 function compatibleSource(old, run) {
   const base = r => r.baseRecords?.find(b => b.id === r.ontologyId);
   const context = r =>
-    canonical([r.contract, r.guideSnapshot, r.sourceIds, base(r).overview, base(r).overviewMeta]);
+    canonical([
+      assignmentContract(r.contract),
+      r.guideSnapshot,
+      r.sourceIds,
+      base(r).overview,
+      base(r).overviewMeta,
+    ]);
   return (
     old &&
     !old.legacy &&
@@ -111,6 +130,35 @@ function priorLinks(repo, old) {
   return new Map(saved.records.map(r => [r.id, { ...r, origin: r.origin || saved.source }]));
 }
 
+// When compatibility is re-evaluated after writing has begun, a not-yet-filled
+// topic can be distinguished from a deletion only with an additive edit history.
+function additiveDraft(repo, run) {
+  let saved = false;
+  for (const { payload } of repo.db
+    .prepare(
+      "SELECT payload FROM agent_run_events WHERE run_id=? AND type='tool' AND json_extract(payload,'$.tool')='save_overview_topics'"
+    )
+    .iterate(run.id)) {
+    const edits = JSON.parse(payload).input?.groups;
+    if (
+      !Array.isArray(edits) ||
+      !edits.length ||
+      edits.some(
+        g =>
+          !g?.section ||
+          !g.topic ||
+          g.remove ||
+          g.replace ||
+          g.removeNumbers?.length ||
+          !g.numbers?.length
+      )
+    )
+      return false;
+    saved = true;
+  }
+  return saved;
+}
+
 // Transfer individual independent checks only. Never inherit a verdict or a proposal.
 export function carryOverview(repo, run, corpus, current) {
   if (
@@ -120,10 +168,11 @@ export function carryOverview(repo, run, corpus, current) {
     run.reviewReady ||
     run.repairRound ||
     run.changes?.length ||
-    run.overviewCarry?.inventory === corpus.version
+    (run.overviewCarry?.inventory === corpus.version &&
+      (run.overviewCarry.source || run.overviewCarry.evaluated))
   )
     return current;
-  const marker = { inventory: corpus.version, read: 0, assigned: 0, checked: 0 };
+  const marker = { inventory: corpus.version, evaluated: true, read: 0, assigned: 0, checked: 0 };
   const row = repo.db
     .prepare(
       `SELECT id FROM agent_runs WHERE ontology=? AND (status='partial' OR
@@ -158,6 +207,12 @@ export function carryOverview(repo, run, corpus, current) {
   const now = index(current);
   const merged = new Map(current.map(g => [topicKey(g), { ...g, claimIds: [...g.claimIds] }]));
   const oldGroups = new Map(old.overviewTopicWork.map(g => [topicKey(g), g]));
+  const sections = new Set(current.map(g => g.section));
+  const mayFill =
+    run.overviewTopicWork &&
+    run.overviewCarry?.inventory === corpus.version &&
+    !run.overviewCarry.source &&
+    additiveDraft(repo, run);
   const ids = [],
     checks = [],
     corrections = [];
@@ -186,7 +241,12 @@ export function carryOverview(repo, run, corpus, current) {
     if (now.has(id) && canonical(now.get(id).sort()) !== canonical(topics)) continue;
     // Never undo removals or introduce whole new sections halfway through a draft.
     if (!now.has(id)) {
-      if (run.overviewTopicWork && (seen.has(id) || topics.some(t => !merged.has(t)))) continue;
+      if (
+        run.overviewTopicWork &&
+        (seen.has(id) ||
+          topics.some(t => !merged.has(t) && !(mayFill && sections.has(oldGroups.get(t).section))))
+      )
+        continue;
       for (const key of topics) {
         if (!merged.has(key)) merged.set(key, { ...oldGroups.get(key), claimIds: [] });
         merged.get(key).claimIds.push(id);
