@@ -451,6 +451,32 @@ test('runMetadata retries retryable rate-limit/timeout failures and does not ret
   assert.equal(permCalls, 1);
 });
 
+test('document list calculates visible blocks once per displayed version', t => {
+  const store = new DataStore(mkdtempSync(join(tmpdir(), 'luli-visible-doc-')));
+  t.after(() => store.close());
+  const registry = new SourceRegistry(store);
+  const library = new MaterialLibrary(store);
+  const catalog = new MaterialCatalog(store, { registry, people: new PeopleStore(store), library });
+  const source = { id: 'exhibit', kind: 'document', title: '展板说明' };
+  const saved = store.saveSource(source, { source, blocks: [{ id: 'b', text: '入口位置' }] });
+  const read = library.readableSnapshot.bind(library);
+  let reads = 0;
+  library.readableSnapshot = (...args) => {
+    reads++;
+    return read(...args);
+  };
+  const result = catalog.list({ kind: 'document', usage: 'all', records: 'workspace' });
+  assert.equal(reads, 1);
+  const item = result.items[0];
+  assert.equal(item.records[0].snapshotId, saved.snapshotId);
+  assert.equal(item.records[0].blockCount, 1);
+  assert.equal(item.records[0].recordToken, item.recordToken);
+  assert.equal(
+    item.recordToken,
+    catalog.selectionItem(store.getSource(source.id), saved.snapshotId).recordToken
+  );
+});
+
 test('MaterialConsumer prunes stale full-catalog workbench sync manifests while preserving task manifests', t => {
   const root = mkdtempSync(join(tmpdir(), 'luli-manifest-prune-'));
   const store = new DataStore(root);

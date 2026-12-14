@@ -222,7 +222,17 @@ test('1.1 & 1.2: 跨轮提炼不滚雪球成巨型提案，外部对象无害增
     },
   });
 
+  const history = store.history.bind(store);
+  let lookups = 0;
+  store.history = id => {
+    lookups++;
+    return history(id);
+  };
   const wsAfterHarmless = store.reviewWorkspace('ops', { pendingOnly: true });
+  const firstReads = lookups;
+  assert.ok(firstReads > 0);
+  store.reviewWorkspace('ops');
+  assert.equal(lookups, firstReads);
   const laneBProp = wsAfterHarmless.proposals.find(p => p.id === laneBPropId);
   assert.equal(laneBProp.targetChanged, false);
   assert.deepEqual(laneBProp.changedReferences, []);
@@ -236,6 +246,7 @@ test('1.1 & 1.2: 跨轮提炼不滚雪球成巨型提案，外部对象无害增
     },
   });
   const wsAfterBodyRewrite = store.reviewWorkspace('ops', { pendingOnly: true });
+  assert.ok(lookups > firstReads);
   assert.equal(wsAfterBodyRewrite.proposals.find(p => p.id === laneBPropId).targetChanged, true);
 });
 

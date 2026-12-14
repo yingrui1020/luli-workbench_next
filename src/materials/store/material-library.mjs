@@ -115,8 +115,11 @@ export class MaterialLibrary {
     const snapshot = this.store.readSnapshot(snapshotId);
     return this.registry?.readableSnapshot?.(source, snapshot) ?? snapshot;
   }
-  metadata(source, snapshotId = source.snapshotId) {
-    const snap = snapshotId ? this.readableSnapshot(source, snapshotId) : null;
+  metadata(
+    source,
+    snapshotId = source.snapshotId,
+    snap = snapshotId ? this.readableSnapshot(source, snapshotId) : null
+  ) {
     const coverage = snap?.source?.coverage || source.coverage || null;
     const id = this.store.resolveId(source.id);
     const { count, capturedAt } = this.store.db

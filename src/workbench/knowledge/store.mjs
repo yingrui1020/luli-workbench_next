@@ -229,12 +229,13 @@ export class Store {
     }
   }
   git(args, input, env = {}) {
+    const batch = args[0] === 'cat-file' && args[1] === '--batch';
     const result = execFileSync(
       'git',
       ['--git-dir', this.repo, '--work-tree', join(this.root, 'runtime'), ...args],
       {
         input,
-        encoding: 'utf8',
+        encoding: batch ? null : 'utf8',
         maxBuffer: 64 * 1024 * 1024,
         env: {
           ...process.env,
@@ -246,7 +247,7 @@ export class Store {
         },
       }
     );
-    return args[0] === 'show' ? result : result.trim();
+    return batch || args[0] === 'show' ? result : result.trim();
   }
   publication() {
     return (
@@ -1055,10 +1056,31 @@ export class Store {
           .split('\n')
           .filter(Boolean)
       : [];
-    return commits.map(line => {
+    const entries = commits.map(line => {
       const [commitId, createdAt, ...subject] = line.split('|');
-      return { commitId, createdAt, action: subject.join('|'), record: this.version(id, commitId) };
+      return { commitId, createdAt, action: subject.join('|') };
     });
+    if (!entries.length) return [];
+    // Only use ancestors returned by the log above. Arbitrary version requests
+    // still go through version() and its ancestry check.
+    try {
+      const paths = entries.map(({ commitId }) => commitId + ':' + id + '.md\n');
+      const bytes = this.git(['cat-file', '--batch'], paths.join(''));
+      let offset = 0;
+      return entries.map(entry => {
+        const line = bytes.indexOf(10, offset);
+        const header = bytes.toString('ascii', offset, line).match(/^[a-f0-9]{40,64} blob (\d+)$/);
+        if (!header) throw Error('历史记录读取失败');
+        const end = line + 1 + Number(header[1]);
+        if (bytes[end] !== 10) throw Error('历史记录不完整');
+        const record = parseMarkdown(bytes.toString('utf8', line + 1, end));
+        offset = end + 1;
+        return { ...entry, record };
+      });
+    } catch {
+      // A combined response may exceed the process buffer even if each file fits.
+      return entries.map(entry => ({ ...entry, record: this.version(id, entry.commitId) }));
+    }
   }
   version(id, commitId) {
     if (!validId(id) || !/^[a-f0-9]{40,64}$/.test(commitId || ''))

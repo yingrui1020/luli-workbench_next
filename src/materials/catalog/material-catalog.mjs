@@ -142,14 +142,18 @@ export class MaterialCatalog {
           summaryText(snapshot.derived?.summary);
     return (title + ' ' + (typeof summary === 'string' ? summary : '')).toLowerCase();
   }
-  metadata(source, snapshotId, { compactPending = false } = {}) {
-    const base = this.library.metadata(source, snapshotId),
-      snapshot = snapshotId ? this.library.readableSnapshot(source, snapshotId) : {};
+  metadata(
+    source,
+    snapshotId,
+    { compactPending = false } = {},
+    snapshot = snapshotId ? this.library.readableSnapshot(source, snapshotId) : {}
+  ) {
+    const base = this.library.metadata(source, snapshotId, snapshot);
     const own = snapshot.source || {},
       usage = this.registry.state(source.id, snapshotId),
       config = this.registry.settings(source.id);
     const author = own.author ?? snapshot.document?.author ?? null,
-      online = this.registry.metadata(source.id, snapshotId);
+      online = this.registry.metadata(source.id, snapshotId, snapshot.source);
     const brief =
       !snapshot.readScope?.restricted && this.derivations?.summary(source.id, snapshotId);
     const versions = displayVersions(this.store, source),
@@ -279,7 +283,7 @@ export class MaterialCatalog {
   }
   recordParts(source, snapshotId, options) {
     const snapshot = this.library.readableSnapshot(source, snapshotId),
-      item = this.metadata(source, snapshotId, options);
+      item = this.metadata(source, snapshotId, options, snapshot);
     const range =
       source.kind === 'chat'
         ? recordedRange(snapshot, this.registry.effective(source.id).range)

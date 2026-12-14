@@ -39,6 +39,29 @@ function setup() {
   s.publish([ontology('ops'), ontology('product'), person, role]);
   return { s, root };
 }
+
+test('history batches only published ancestors and preserves Unicode and trailing newlines', t => {
+  const { s } = setup();
+  t.after(() => s.close());
+  for (const body of ['不同长度的内容🍂', '末尾有换行\n\n']) {
+    s.publish(s.snapshot.records.map(r => (r.id === 'ops' ? { ...r, body } : r)));
+  }
+  const git = s.git.bind(s);
+  const operations = [];
+  s.git = (...args) => {
+    operations.push(args[0][0]);
+    return git(...args);
+  };
+  const rows = s.history('ops');
+  assert.deepEqual(operations, ['log', 'cat-file']);
+  assert.equal(rows.length, 3);
+  for (const row of rows) assert.deepEqual(row.record, s.version('ops', row.commitId));
+  s.git = (...args) => {
+    if (args[0][0] === 'cat-file') return Buffer.from('incomplete');
+    return git(...args);
+  };
+  assert.deepEqual(s.history('ops'), rows);
+});
 function cmd(s, record, id = 'operation-1') {
   return {
     operationId: id,

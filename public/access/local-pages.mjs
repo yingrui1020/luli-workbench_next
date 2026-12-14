@@ -32,6 +32,7 @@ const warmed = new Set(),
 const listeners = new Set();
 const notify = () => listeners.forEach(fn => fn());
 const queue = [];
+const foreground = new Set();
 
 let session = '',
   tickets = {},
@@ -50,8 +51,23 @@ const pinKey = () => storeName + ':favorites:' + pinUser;
 const stored = id => !!ticket(id) && entries.get(id)?.stamp === ticket(id);
 const changed = (id, stamp) => stamp !== ticket(id) || !session;
 const isFree = () =>
-  !document.hidden && navigator.onLine && !navigator.connection?.saveData && online;
+  !foreground.size &&
+  !document.hidden &&
+  navigator.onLine &&
+  !navigator.connection?.saveData &&
+  online;
 export const listenPages = fn => listeners.add(fn);
+
+// Let a slow first page finish saving before idle preloads compete for the same connection.
+export function beginPageRequest(path) {
+  if (!byPath.has(path)) return;
+  const request = {};
+  foreground.add(request);
+  return () => {
+    foreground.delete(request);
+    if (!foreground.size) schedule();
+  };
+}
 
 function openDb() {
   if (!dbTask)

@@ -1,6 +1,7 @@
 import { escape as e, icon, showToast } from '../core/ui.mjs';
 import { useScopedCache, invalidateMemoryCache } from '../core/workspace-cache.mjs';
 import {
+  beginPageRequest,
   bindPages,
   clearPages,
   localResponse,
@@ -216,16 +217,22 @@ function watchRequests() {
           }
         }, 500)
       : null;
+    const finish = get ? beginPageRequest(path) : null;
+    let saving;
     try {
       const result = await raw(input, { ...init, headers: h });
       if (result.status === 401) {
         leave();
         throw Error('请重新登录');
       }
-      if (get && result.ok) void rememberResponse(path, result);
+      if (get && result.ok) saving = rememberResponse(path, result);
       if (!get && result.ok) void inspect();
       return result;
     } finally {
+      if (finish) {
+        if (saving) void saving.then(finish, finish);
+        else finish();
+      }
       clearTimeout(timer);
       if (displayed && !controller) finishProgress(false);
     }

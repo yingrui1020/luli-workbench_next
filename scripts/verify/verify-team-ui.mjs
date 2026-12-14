@@ -347,8 +347,15 @@ try {
   const me = (active = await browser.newPage());
   me.setDefaultTimeout(8000);
   me.on('pageerror', e => errors.push(e.message));
+  let homeRequests = 0;
+  await me.route('**/api/home/overview?*', async route => {
+    homeRequests++;
+    await delay(1900);
+    await route.continue();
+  });
   await me.goto(local);
   await me.locator('.home-kpi-value').first().waitFor();
+  assert.equal(homeRequests, 1, '慢速首屏未完成时不能再发起相同的预加载');
   await me.locator('#perm-nav').click();
   await me.getByText('飞书团队共享', { exact: true }).waitFor();
   await me.getByText('周一至周五 08:00', { exact: true }).waitFor();

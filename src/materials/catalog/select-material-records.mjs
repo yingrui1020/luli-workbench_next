@@ -164,10 +164,12 @@ export function describeRecord(row) {
   };
 }
 
-export function selectionDescriptor(catalog, row) {
-  const { snapshot, item } = catalog.recordParts(row.source, row.snapshotId, {
-    compactPending: true,
-  });
+export function selectionDescriptor(catalog, row, displayedDocument) {
+  const { snapshot, item } = displayedDocument
+    ? { item: displayedDocument }
+    : catalog.recordParts(row.source, row.snapshotId, {
+        compactPending: true,
+      });
   const hasFallbackNote =
     row.source.kind === 'meeting' &&
     item.blockCount === 0 &&

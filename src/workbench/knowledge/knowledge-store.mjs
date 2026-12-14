@@ -1502,6 +1502,7 @@ export class KnowledgeStore extends Store {
         versions = this.history(id);
       } catch {
         /* Keep the change blocked if its baseline cannot be checked. */
+        return null;
       }
       historyCache.set(id, new Map(versions.map(({ record }) => [hash(record), record])));
     }
@@ -3491,7 +3492,7 @@ export class KnowledgeStore extends Store {
 
   reviewWorkspace(ontologyId, { pendingOnly = true, includeHistoryProposals = false } = {}) {
     const recordsById = new Map(this.snapshot.records.map(record => [record.id, record]));
-    const projectHistory = new Map();
+    const projectHistory = this.#generationHistoryCache();
     let rows;
     if (pendingOnly) {
       rows = this.db

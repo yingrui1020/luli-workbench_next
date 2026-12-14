@@ -296,7 +296,10 @@ export function unifiedSearch(catalog, options = {}) {
         newestFirst(catalog, latest, chosen) < 0
           ? latest
           : null;
-      const permitted = selected.map(r => selectionDescriptor(catalog, r));
+      // The displayed document has already been projected to the current read scope.
+      const permitted = selected.map(r =>
+        selectionDescriptor(catalog, r, r === chosen && r.source.kind === 'document' ? item : null)
+      );
       return {
         ...item,
         materialId,
