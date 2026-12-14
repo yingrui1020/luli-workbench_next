@@ -1,16 +1,64 @@
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AdaptiveConcurrencyController } from '../../src/workbench/agents/adaptive-concurrency.mjs';
 import { sampleLargeTables } from '../../src/workbench/knowledge/large-table-sampling.mjs';
-import { isRateLimitError, transientConnection } from '../../src/clients/codex-client.mjs';
+import {
+  executeCodexTurn,
+  isRateLimitError,
+  transientConnection,
+} from '../../src/clients/codex-client.mjs';
 import { ReviewedPublication } from '../../src/workbench/knowledge/reviewed-publication.mjs';
 import { KnowledgeStore } from '../../src/workbench/knowledge/knowledge-store.mjs';
 import { KnowledgeAgent } from '../../src/workbench/agents/knowledge-agent.mjs';
 import { BatchOrchestrator } from '../../src/workbench/agents/batch-orchestrator.mjs';
 import { filterExtractionItems } from '../../public/materials/extraction-dialog.mjs';
+
+test('review timeout tracks real activity but ignores heartbeats and unrelated turns', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const rpc = new EventEmitter();
+  rpc.request = async () => ({ turn: { id: 'review' } });
+  const scope = { threadId: 'reviewer', turnId: 'review' };
+  const start = () => executeCodexTurn(rpc, { ...scope, prompt: 'review', idleMs: 60_000 });
+  const session = start();
+  await Promise.resolve();
+  t.mock.timers.tick(50_000);
+  rpc.emit('toolActivity', scope);
+  t.mock.timers.tick(50_000);
+  rpc.emit('event', { method: 'item/agentMessage/delta', params: { ...scope, delta: '进展' } });
+  t.mock.timers.tick(50_000);
+  const usage = {
+    method: 'thread/tokenUsage/updated',
+    params: { ...scope, tokenUsage: { total: { totalTokens: 8 } } },
+  };
+  rpc.emit('event', usage);
+  t.mock.timers.tick(50_000);
+  assert.equal(rpc.listenerCount('event'), 1);
+  rpc.emit('event', usage);
+  rpc.emit('event', { method: 'heartbeat', params: scope });
+  rpc.emit('toolActivity', { ...scope, turnId: 'other' });
+  rpc.emit('toolActivity', { ...scope, threadId: 'other' });
+  const failed = assert.rejects(
+    session.done,
+    e => e.code === 'TURN_IDLE' && transientConnection(e)
+  );
+  t.mock.timers.tick(10_000);
+  await failed;
+  assert.equal(rpc.listenerCount('event'), 0);
+  assert.equal(rpc.listenerCount('toolActivity'), 0);
+  const healthy = start();
+  await Promise.resolve();
+  rpc.emit('event', {
+    method: 'turn/completed',
+    params: { ...scope, turn: { id: 'review', status: 'completed' } },
+  });
+  assert.equal((await healthy.done).turnId, 'review');
+  t.mock.timers.tick(120_000);
+  assert.equal(rpc.listenerCount('disconnected'), 0);
+});
 
 test('AdaptiveConcurrencyController keeps 24-lane peak, throttles on 429/host/collection, and ramps back up', () => {
   let now = 1_000_000;

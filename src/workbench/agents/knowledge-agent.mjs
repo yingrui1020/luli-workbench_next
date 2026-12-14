@@ -1588,7 +1588,8 @@ export class KnowledgeAgent extends AgentRuntime {
       if (!control.stopped && !this.closed) {
         const fresh = this.repo.getRun(run.id),
           retry = fresh.connectionRetries || 0;
-        const maxRetries = this.hasInjectedExecutor ? 3 : 8;
+        const stalled = error.code === 'TURN_IDLE';
+        const maxRetries = stalled ? 1 : this.hasInjectedExecutor ? 3 : 8;
         if (transientConnection(error) && retry < maxRetries) {
           const rateLimited = isRateLimitError(error);
           const throttleState = this.adaptive.recordThrottle({
@@ -1605,9 +1606,11 @@ export class KnowledgeAgent extends AgentRuntime {
             queuedAt: new Date().toISOString(),
             nextRetryAt,
             connectionRetries: retry + 1,
-            phase: rateLimited
-              ? `感知限流，退避 ${Math.max(1, Math.round(backoffMs / 1000))} 秒后自动重试`
-              : `连接暂时中断，退避 ${Math.max(1, Math.round(backoffMs / 1000))} 秒后自动重试`,
+            phase: stalled
+              ? '审查长时间无响应，保留进度后重连一次'
+              : rateLimited
+                ? `感知限流，退避 ${Math.max(1, Math.round(backoffMs / 1000))} 秒后自动重试`
+                : `连接暂时中断，退避 ${Math.max(1, Math.round(backoffMs / 1000))} 秒后自动重试`,
             error: null,
           });
           this.repo.log(
@@ -1633,7 +1636,16 @@ export class KnowledgeAgent extends AgentRuntime {
         }
         update({
           status: 'failed',
-          phase: '执行未完成，进度已保留',
+          phase: stalled ? '审查重连后仍无响应，进度已保留' : '执行未完成，进度已保留',
+          ...(stalled && {
+            reviewReady: true,
+            qualityReview: {
+              ...fresh.qualityReview,
+              verdict: 'error',
+              summary: error.message,
+              completedAt: new Date().toISOString(),
+            },
+          }),
           nextRetryAt: null,
           error: String(error.message || '执行失败').slice(0, 1000),
         });
@@ -1669,6 +1681,7 @@ export class KnowledgeAgent extends AgentRuntime {
             };
     } catch (error) {
       if (control.stopped || this.closed) return;
+      if (error.code === 'TURN_IDLE') throw error;
       if (transientConnection(error) || /审查期间候选发生变化/.test(error.message))
         throw Object.assign(new Error('连接已断开或候选已更新，重新独立审查'), { cause: error });
       qualityReview = {

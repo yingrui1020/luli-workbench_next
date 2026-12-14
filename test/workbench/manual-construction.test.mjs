@@ -623,6 +623,51 @@ test('repairing a changed dependency requires its entire current version and a n
   assert.equal(store.snapshot.records.find(r => r.id === record.id).objectId, topic.id);
 });
 
+test('a silent reviewer reconnects once without redoing extraction or losing the proposal', async t => {
+  const { store, topic } = setup(t),
+    sources = new SourceService(store, { codeRoot });
+  let executions = 0,
+    reviews = 0;
+  const agent = new KnowledgeAgent(store, sources, {
+    codeRoot,
+    automatic: false,
+    executor: async ({ tool }) => {
+      executions++;
+      await tool('read_source', { sourceId: 'doc' });
+      await tool('submit_changes', { records: [topic], reason: '新增候选' });
+      return tool('finish', {
+        summary: '已核对',
+        sourceCoverage: [{ sourceId: 'doc', summary: '范围已核对' }],
+      });
+    },
+    reviewer: async () => {
+      reviews++;
+      throw Object.assign(Error('模型连续 45 分钟无进展'), { code: 'TURN_IDLE', status: 504 });
+    },
+  });
+  t.after(async () => {
+    await agent.close();
+    await sources.close();
+  });
+  const run = agent.repo.createRun({ ontologyId: 'ops', sourceIds: ['doc'] });
+  agent.schedulePump = () => {};
+  await agent.execute(run);
+  const queued = agent.repo.getRun(run.id);
+  assert.equal(queued.status, 'queued');
+  assert.ok(queued.reviewReady);
+  assert.equal(queued.connectionRetries, 1);
+  await agent.execute(queued);
+  const failed = agent.repo.getRun(run.id);
+  assert.equal(executions, 1);
+  assert.equal(reviews, 2);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.qualityReview.verdict, 'error');
+  assert.ok(failed.reviewReady);
+  assert.equal(failed.changes.length, 1);
+  assert.equal(failed.changes[0].proposalId, queued.changes[0].proposalId);
+  assert.match(failed.phase, /重连后仍无响应/);
+});
+
 test('repair, independent re-review and metering preserve the original job', async t => {
   const { store, topic } = setup(t),
     sources = new SourceService(store, { codeRoot });

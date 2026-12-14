@@ -1472,6 +1472,7 @@ async function reviewCandidateSubset(
       const session = agent.recordedTurn(run, 'review', rpc, {
         ...connection,
         prompt,
+        idleMs: 45 * 60_000,
         onEvent: event => {
           if (event.method === 'thread/tokenUsage/updated') {
             lastThreadUsage = event.params.tokenUsage;
@@ -1481,7 +1482,12 @@ async function reviewCandidateSubset(
       });
       transcript = session.transcript;
       control.session = session;
-      await session.done;
+      try {
+        await session.done;
+      } catch (error) {
+        // A validated submit_review can precede a stalled end-of-turn notification.
+        if (!result || error.code !== 'TURN_IDLE') throw error;
+      }
       threadTurns++;
       if (topicQueue)
         turnsWithoutProgress =

@@ -171,7 +171,8 @@ export class CodexRpc extends EventEmitter {
     if (message.method && message.id !== undefined) {
       if (message.method === 'item/tool/call' && this.onTool) {
         const key = message.params.callId;
-        if (!this.calls.has(key))
+        if (!this.calls.has(key)) {
+          this.emit('toolActivity', message.params);
           this.calls.set(
             key,
             Promise.resolve()
@@ -191,6 +192,7 @@ export class CodexRpc extends EventEmitter {
                 ],
               }))
           );
+        }
         this.calls.get(key).then(result => {
           if (!this.closed) {
             try {
@@ -433,14 +435,38 @@ export async function openCodexThread(
 
 export function executeCodexTurn(
   rpc,
-  { threadId, prompt, effort, onEvent = () => {}, onStarted = () => {} }
+  { threadId, prompt, effort, onEvent = () => {}, onStarted = () => {}, idleMs = 0 }
 ) {
   let turnId = null,
     final = '',
     lastError = null,
     settled = false;
   const done = new Promise((resolve, reject) => {
+    let timer,
+      reported = 0;
+    const progress = p => {
+      if (
+        !idleMs ||
+        settled ||
+        !turnId ||
+        (p.threadId && p.threadId !== threadId) ||
+        (p.turnId && p.turnId !== turnId)
+      )
+        return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        finish(
+          Object.assign(Error('模型连续 ' + Math.round(idleMs / 60000) + ' 分钟无进展'), {
+            code: 'TURN_IDLE',
+            status: 504,
+          })
+        );
+      }, idleMs);
+      timer.unref?.();
+    };
     const cleanup = () => {
+      clearTimeout(timer);
+      rpc.off('toolActivity', progress);
       rpc.off('event', event);
       rpc.off('disconnected', disconnected);
     };
@@ -455,9 +481,20 @@ export function executeCodexTurn(
       const p = m.params || {};
       if (p.threadId && p.threadId !== threadId) return;
       if (p.turnId && turnId && p.turnId !== turnId) return;
+      if (idleMs && turnId && p.turn?.id && p.turn.id !== turnId) return;
       if (m.method === 'turn/started') {
         turnId = p.turn?.id || turnId;
         onStarted(turnId);
+        progress(p);
+      }
+      // Ignore connection heartbeats, rate-limit notices and repeated usage totals.
+      if (idleMs && (p.threadId === threadId || (turnId && p.turnId === turnId))) {
+        if (m.method?.startsWith('item/') && (p.item || p.delta)) progress(p);
+        const total = p.tokenUsage?.total?.totalTokens;
+        if (m.method === 'thread/tokenUsage/updated' && total > reported) {
+          reported = total;
+          progress(p);
+        }
       }
       if (m.method === 'item/completed' && p.item?.type === 'agentMessage')
         final = p.item.text || final;
@@ -482,6 +519,7 @@ export function executeCodexTurn(
     };
     rpc.on('event', event);
     rpc.on('disconnected', disconnected);
+    if (idleMs) rpc.on('toolActivity', progress);
     rpc
       .request('turn/start', {
         threadId,
@@ -489,8 +527,10 @@ export function executeCodexTurn(
         ...(effort ? { effort } : {}),
       })
       .then(r => {
+        if (settled) return;
         turnId = r.turn.id;
         onStarted(turnId);
+        progress({ threadId, turnId });
       })
       .catch(e => finish(e));
   });
