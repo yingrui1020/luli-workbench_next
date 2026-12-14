@@ -16,13 +16,6 @@ export function pageList(day, ontology = 'ops') {
     ],
     ['reading', '团队本体', 'permissions&view=permissions&tab=reading', 'access', '/team/reading'],
     [
-      'library',
-      '资料库 · 文档',
-      'materials&view=library&kind=document',
-      'materials',
-      library('document'),
-    ],
-    [
       'guide',
       '指南与综述',
       'ontology&view=guide&ontology=ops',
@@ -36,14 +29,25 @@ export function pageList(day, ontology = 'ops') {
       'ontology',
       '/api/workspace?ontology=ops&section=knowledge&id=&slim=1&mode=claims&limit=20&offset=0&claimStatus=usable',
     ],
-    ['chat', '资料库 · 群聊', 'materials&view=library&kind=chat', 'materials', library('chat')],
     [
-      'meeting',
-      '资料库 · 会议纪要',
-      'materials&view=library&kind=meeting',
-      'materials',
-      library('meeting'),
+      'structure',
+      '知识结构',
+      'ontology&view=structure&ontology=ops',
+      'ontology',
+      '/api/workspace?ontology=ops&section=structure&id=',
     ],
+    ...[
+      ['document', '文档'],
+      ['chat', '群聊'],
+      ['meeting', '会议纪要'],
+      ['manual', '人工材料'],
+    ].map(([kind, label]) => [
+      kind === 'document' ? 'library' : kind,
+      '资料库 · ' + label,
+      'materials&view=library&kind=' + kind,
+      'materials',
+      library(kind),
+    ]),
     [
       'collections',
       '采集管理',
@@ -58,6 +62,20 @@ export function pageList(day, ontology = 'ops') {
       'people&view=people',
       'people',
       '/materials/api/people?q=&offset=0&limit=50',
+    ],
+    [
+      'orgbooks',
+      '组织与分工',
+      'people&view=orgbooks',
+      'people',
+      '/materials/api/org/directory?pending=count&type=company&includeDefault=1',
+    ],
+    [
+      'voices',
+      '发言与录音',
+      'people&view=voices',
+      'people',
+      '/materials/api/voice-samples?group=person&q=&offset=0&limit=20',
     ],
     ['projects', '项目列表', 'projects&view=projects', 'projects', '/api/projects'],
     [
@@ -79,6 +97,4 @@ export function pageList(day, ontology = 'ops') {
   const byPath = new Map(catalog.flatMap(page => page.paths.map(path => [path, page])));
   return { catalog, byId, byPath };
 }
-// Finish the lightweight lists before starting the slower document query.
-export const defaults = ['guide', 'knowledge', 'people', 'projects', 'meeting', 'library'];
 export const maxPage = 1536 * 1024;

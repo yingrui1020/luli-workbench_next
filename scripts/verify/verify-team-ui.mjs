@@ -10,6 +10,8 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { fixtureConfig } from '../../test/support/team-feishu.mjs';
 import { KnowledgeStore } from '../../src/workbench/knowledge/knowledge-store.mjs';
+import { pageList, today } from '../../src/shared/page-list.mjs';
+import { workbenchModules } from '../../public/core/workbench-route.mjs';
 const root = mkdtempSync(join(tmpdir(), 'luli-team-ui-'));
 console.log('临时验收目录', root);
 async function freePort() {
@@ -199,6 +201,11 @@ try {
   await p.getByText('已共享 3 项资料', { exact: true }).waitFor();
   await p.getByText('阅读团队本体', { exact: true }).click();
   await p.getByText('隔离测试本体', { exact: true }).waitFor();
+  await p.locator('#sync-summary').click();
+  await p.locator('[data-cache-row=reading] .ready').waitFor();
+  await p.locator('[data-cache-row=permissions] .ready').waitFor();
+  assert.equal(await p.locator('.cache-page').count(), 2);
+  await p.locator('#sync-summary').click();
   const reading = await (await api(member, '/team/reading')).text();
   assert.ok(!reading.includes('内部指南'));
   assert.ok(reading.includes('模拟人员已确认活动流程。'));
@@ -249,24 +256,17 @@ try {
   await a.locator('#home-module .home-kpi-value, #home-module .home-kpi').first().waitFor();
   await a.locator('#sync-summary').click();
   await a.locator('[data-cache-row=home] .ready').waitFor();
-  const autoCount = page => page.locator('.cache-sub b').innerText();
-  const toggle = id => a.locator('[data-cache-row=' + id + '] .cache-star').click();
-  assert.equal(await autoCount(a), '自动更新 7 页');
-  for (const id of ['people', 'projects', 'meeting', 'library', 'guide', 'knowledge'])
-    await a.locator('[data-cache-row=' + id + '] .ready').waitFor();
+  async function allCached(page) {
+    assert.equal(await page.locator('.cache-page').count(), 15);
+    assert.equal(await page.locator('[data-cache-op=favorite]').count(), 0);
+    assert.doesNotMatch(await page.locator('#sync-scope').innerText(), /常用|星标/);
+    await page.waitForFunction(() => document.querySelectorAll('.cache-page .ready').length === 15);
+    assert.equal(await page.locator('.cache-total b').innerText(), '已存本机 15 / 15 页');
+  }
+  await allCached(a);
   await screenshot(a, 'cache');
-  // Manual preloading keeps a page unstarred. All other eligible pages may also be pinned.
   await a.locator('[data-cache-row=chat] [data-cache-op=pull]').click();
   await a.locator('[data-cache-row=chat] .ready').waitFor();
-  assert.equal(await autoCount(a), '自动更新 7 页');
-  for (const id of ['chat', 'collections', 'agents', 'permissions']) await toggle(id);
-  assert.equal(await autoCount(a), '自动更新 11 页');
-  for (const id of ['collections', 'agents', 'permissions']) {
-    await a.locator('[data-cache-row=' + id + '] .ready').waitFor();
-  }
-  assert.equal(await a.locator('.cache-page .ready').count(), 11);
-  await toggle('chat');
-  assert.equal(await autoCount(a), '自动更新 10 页');
   // Change a different page from another session while the dashboard stays open.
   const another = await browser.newContext();
   const updated = a.waitForResponse(r => new URL(r.url()).pathname === '/team/detail' && r.ok());
@@ -292,11 +292,7 @@ try {
   const elapsed = await b.evaluate(() => performance.now());
   await b.locator('#sync-summary').click();
   await b.locator('[data-cache-row=home] .ready').waitFor();
-  assert.equal(await autoCount(b), '自动更新 10 页');
-  assert.equal(
-    await b.locator('[data-cache-row=chat] .cache-star').getAttribute('aria-pressed'),
-    'false'
-  );
+  await allCached(b);
   console.log(
     '重开至首页出现，毫秒',
     Math.round(elapsed),
@@ -325,7 +321,33 @@ try {
       !document.querySelector('#catalog-module [aria-busy=true]')
   );
   assert.equal(requests.filter(path => path === '/materials/api/people').length, 0);
-  console.log('默认自动更新 7 页，支持全部 11 页，重开保留星标且未重新下载人员列表');
+  const { catalog, byId } = pageList(today());
+  for (const { id, sections } of workbenchModules)
+    for (const [view] of sections)
+      assert.ok(
+        catalog.some(p => p.hash.startsWith('#module=' + id + '&view=' + view)),
+        view
+      );
+  const downloads = [];
+  b.on('request', r => downloads.push(new URL(r.url()).pathname + new URL(r.url()).search));
+  await b.evaluate(() => {
+    const request = window.fetch;
+    window.viewQueries = [];
+    window.fetch = async (...args) => {
+      const response = await request(...args);
+      const url = new URL(args[0].url || args[0], location.href);
+      if (response.ok) window.viewQueries.push(url.pathname + url.search);
+      return response;
+    };
+  });
+  for (const id of ['orgbooks', 'voices', 'manual', 'structure']) {
+    const path = byId.get(id).paths[0];
+    await b.locator('#sync-summary').click();
+    await b.locator('[data-cache-row=' + id + '] a').click();
+    await b.waitForFunction(path => window.viewQueries.includes(path), path);
+    assert.ok(!downloads.includes(path), id + ' 重开时重复下载');
+  }
+  console.log('全部 15 页已自动缓存，重开后首页、人员目录和新增的四页均命中本机缓存');
   const fresh = await browser.newContext();
   await login(fresh, 'owner');
   const first = (active = await fresh.newPage());
@@ -366,7 +388,7 @@ try {
   await me.locator('.home-kpi-value').first().waitFor();
   assert.equal(homeRequests, 1, '慢速首屏未完成时不能再发起相同的预加载');
   await me.locator('#sync-summary').click();
-  assert.equal(await autoCount(me), '自动更新 7 页');
+  // A previous choice of favorites must not restrict the new automatic queue.
   await me.evaluate(() =>
     localStorage.setItem(
       'luli-encrypted-page-cache-v1:favorites:local',
@@ -376,13 +398,7 @@ try {
   await me.reload();
   await me.locator('#sync-summary').click();
   await me.locator('[data-cache-row=home] .ready').waitFor();
-  assert.equal(await autoCount(me), '自动更新 4 页');
-  assert.deepEqual(
-    await me
-      .locator('.cache-star[aria-pressed=true]')
-      .evaluateAll(nodes => nodes.map(n => n.dataset.page).sort()),
-    ['agents', 'library', 'people']
-  );
+  await allCached(me);
   await me.locator('#sync-summary').click();
   await me.locator('#perm-nav').click();
   await me.getByText('飞书团队共享', { exact: true }).waitFor();

@@ -45,12 +45,10 @@ function describe() {
     return;
   }
   if (!view.access) {
-    target.textContent = '获得工作台访问权限后，可以提前加载常用页面。';
+    target.textContent = '获得访问权限后，工作台会自动缓存你能查看的页面。';
     return;
   }
   const { pages, problem } = pageState();
-  const automatic = pages.filter(p => p.auto).length;
-  const hasHome = pages.some(p => p.id === 'home');
   const ready = pages.filter(p => p.ready);
   const size = pages.reduce((sum, p) => sum + p.bytes, 0);
   const when = value =>
@@ -64,8 +62,6 @@ function describe() {
   const previous = document.activeElement;
   const selected = previous?.dataset?.cacheOp;
   const position = target.querySelector('.cache-pages')?.scrollTop || 0;
-  const star = p =>
-    `<button type="button" class="cache-star" data-cache-op="favorite" data-page="${p.id}" aria-pressed="${p.auto}" title="${p.auto ? '取消自动更新' : '设为常用，自动更新'}" aria-label="${p.title}自动更新"><svg viewBox="0 0 24 24" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="m12 2.8 2.8 5.7 6.3.9-4.55 4.45 1.08 6.25L12 17.15 6.37 20.1l1.08-6.25L2.9 9.4l6.3-.9z"/></svg></button>`;
   const rows = pages
     .map(p => {
       const doing = p.busy || p.queued;
@@ -87,16 +83,15 @@ function describe() {
         ? '上次保存 ' + when(p.saved) + ' · ' + (p.bytes / 1024).toFixed(1) + ' KB'
         : '';
       return `<div class="cache-page" data-cache-row="${p.id}">
-      ${p.id === 'home' ? '<span></span>' : star(p)}<a href="${e(p.hash)}" title="打开${p.title}">${p.title}</a>
-      <span class="cache-state ${doing ? 'fetching' : p.error ? 'failed' : p.ready ? 'ready' : ''}" title="${title}">${p.id === 'home' && p.ready && !doing && !p.error ? '已自动保存' : e(status)}</span>
+      <a href="${e(p.hash)}" title="打开${p.title}">${p.title}</a>
+      <span class="cache-state ${doing ? 'fetching' : p.error ? 'failed' : p.ready ? 'ready' : ''}" title="${title}">${e(status)}</span>
       <button type="button" class="inline-action" data-cache-op="${doing ? 'cancel' : 'pull'}" data-page="${p.id}" aria-label="${verb}${p.title}">${verb}</button></div>`;
     })
     .join('');
   target.innerHTML = `<div class="cache-total"><b>已存本机 ${ready.length} / ${pages.length} 页</b><span>数据占用 ${size < 1024 * 1024 ? (size / 1024).toFixed(1) + ' KB' : (size / 1024 / 1024).toFixed(2) + ' MB'}</span></div>
-    <div class="cache-sub"><b>自动更新 ${automatic} 页</b><span>${hasHome ? '主页自动更新，其他页面点星标加入' : '点星标选择自动更新的页面'}</span></div>
     <div class="cache-pages">${rows}</div>
     <div id="cache-note" role="status">${e(problem || '')}</div>
-    <div class="sync-hint">仅保存各页首屏。浏览时，后台会逐页加载。关闭工作台后暂停更新，重新打开时先核对权限和版本。</div>`;
+    <div class="sync-hint">工作台会在空闲时自动缓存所有可访问页面的首屏。你可以先浏览其他页面。关闭后暂停更新，重开时先核对权限和版本。</div>`;
   target.querySelector('.cache-pages').scrollTop = position;
   if (selected)
     target

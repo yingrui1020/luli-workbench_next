@@ -75,9 +75,9 @@ export function workbenchAccess({ config, client, store, revision, assets, inter
     const part =
       id === 'permissions'
         ? [view.revision, v.material]
-        : ['reading', 'guide', 'knowledge'].includes(id)
+        : ['reading', 'guide', 'knowledge', 'structure'].includes(id)
           ? v.knowledge
-          : ['people', 'library', 'chat', 'meeting'].includes(id)
+          : ['people', 'orgbooks', 'voices', 'library', 'chat', 'meeting', 'manual'].includes(id)
             ? v.material
             : id === 'projects'
               ? v.projects

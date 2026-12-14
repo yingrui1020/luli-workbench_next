@@ -1,4 +1,4 @@
-import { pageList, defaults, maxPage } from '../../src/shared/page-list.mjs';
+import { pageList, maxPage } from '../../src/shared/page-list.mjs';
 let byId = new Map(),
   byPath = new Map(),
   catalog = [];
@@ -16,7 +16,12 @@ const bundles = {
     '/materials/material-sync-ui.mjs',
     '/materials/material-search-results.mjs',
   ],
-  people: ['/people/people-ui.mjs', '/people/person-avatar.mjs', '/materials/catalog-ui.mjs'],
+  people: [
+    '/people/people-ui.mjs',
+    '/people/org-workspace.mjs',
+    '/people/person-avatar.mjs',
+    '/materials/catalog-ui.mjs',
+  ],
   ontology: [
     '/ontology/workbench.mjs',
     '/ontology/ontology-workspace.mjs',
@@ -36,10 +41,11 @@ const foreground = new Set();
 // These pages can receive a new version on every agent progress update.
 const frequent = new Set(['projects', 'agents', 'collections']);
 const refreshInterval = 60000;
+// Cache every authorized page, leaving the two slowest lists until last.
+const slowLists = new Set(['library', 'chat']);
 
 let session = '',
   tickets = {},
-  pins = [],
   current,
   dbTask,
   hydrated = Promise.resolve(),
@@ -49,8 +55,6 @@ let session = '',
 const storeName = 'luli-encrypted-page-cache-v1';
 const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(storeName) : null;
 const ticket = id => tickets[id]?.[0];
-let pinUser = '';
-const pinKey = () => storeName + ':favorites:' + pinUser;
 const stored = id => !!ticket(id) && entries.get(id)?.stamp === ticket(id);
 const changed = (id, stamp) => stamp !== ticket(id) || !session;
 const isFree = () =>
@@ -141,28 +145,9 @@ if (channel)
   channel.onmessage = e => {
     if (session && session === e.data.session) void scan(session);
   };
-function readPins() {
-  const allowed = new Set(catalog.map(p => p.id).filter(id => id !== 'home'));
-  let selected = allowed.has('reading') ? ['reading'] : defaults;
-  try {
-    const list = JSON.parse(localStorage.getItem(pinKey()));
-    if (Array.isArray(list)) selected = list;
-  } catch {}
-  return [...new Set(selected.filter(id => allowed.has(id)))];
-}
-window.addEventListener('storage', ev => {
-  if (ev.key === pinKey()) {
-    pins = readPins();
-    notify();
-    schedule();
-  }
-});
-
 export function clearPages() {
-  pinUser = '';
   session = '';
   tickets = {};
-  pins = [];
   queue.length = 0;
   entries.clear();
   partial.clear();
@@ -183,8 +168,6 @@ export function bindPages(model) {
     if (!globalThis.crypto?.subtle || !globalThis.indexedDB)
       problem = '当前浏览器无法加密保存，请使用 HTTPS 或本机地址。仍可在线浏览。';
     session = model.instance;
-    pinUser = model.view.id;
-    pins = readPins();
     entries.clear();
     hydrated = problem ? Promise.resolve() : scan(session);
   }
@@ -195,7 +178,6 @@ export function bindPages(model) {
       if (current?.id === id) current.abort.abort();
     }
   tickets = fresh;
-  pins = pins.filter(id => !!ticket(id));
   notify();
   void hydrated.then(schedule);
 }
@@ -216,7 +198,6 @@ export function pageState() {
         ready: stored(id),
         saved: entry?.time,
         bytes: entry?.bytes || 0,
-        auto: id === 'home' || pins.includes(id),
         error: errors.get(id),
         busy: current?.id === id,
         queued: queue.some(job => job.id === id),
@@ -303,7 +284,7 @@ async function pull(job) {
   if (!manual) {
     // A different tab might already have saved this page while we waited.
     const existing = await read('info', id);
-    if (existing?.stamp === stamp) {
+    if (existing?.session === session && existing.stamp === stamp && !changed(id, stamp)) {
       entries.set(id, existing);
       return;
     }
@@ -332,7 +313,7 @@ async function drain() {
   if (!queue[0].manual && !isFree()) return;
   const job = queue.shift();
   const { id } = job;
-  if (!ticket(id) || (!job.manual && (stored(id) || (id !== 'home' && !pins.includes(id))))) {
+  if (!ticket(id) || (!job.manual && stored(id))) {
     notify();
     return drain();
   }
@@ -340,10 +321,13 @@ async function drain() {
   job.stamp = ticket(id);
   current = job;
   notify();
-  const timeout = setTimeout(() => {
-    job.timedOut = true;
-    job.abort.abort();
-  }, 25000);
+  const timeout = setTimeout(
+    () => {
+      job.timedOut = true;
+      job.abort.abort();
+    },
+    slowLists.has(id) ? 60000 : 25000
+  );
   try {
     if (navigator.locks)
       await navigator.locks.request(storeName, { signal: job.abort.signal }, () => pull(job));
@@ -372,7 +356,10 @@ function schedule() {
   idle = setTimeout(() => {
     if (!session || !isFree()) return;
     let retry = Infinity;
-    for (const id of ['home', ...pins]) {
+    const pages = [...catalog].sort(
+      (a, b) => Number(slowLists.has(a.id)) - Number(slowLists.has(b.id))
+    );
+    for (const { id } of pages) {
       if (!ticket(id)) continue;
       if (stored(id) || errors.has(id) || current?.id === id || queue.some(q => q.id === id))
         continue;
@@ -397,22 +384,7 @@ window.addEventListener('online', schedule);
 export function pageAction(id, op) {
   if (problem) return problem;
   if (!byId.has(id) || !session || !ticket(id)) return;
-  if (op === 'favorite') {
-    if (id === 'home') return;
-    if (pins.includes(id)) {
-      pins = pins.filter(k => k !== id);
-      const idx = queue.findIndex(q => q.id === id && !q.manual);
-      if (idx >= 0) queue.splice(idx, 1);
-      if (current?.id === id && !current.manual) current.abort.abort();
-    } else {
-      pins.push(id);
-      errors.delete(id);
-    }
-    try {
-      localStorage.setItem(pinKey(), JSON.stringify(pins));
-    } catch {}
-    schedule();
-  } else if (op === 'cancel') {
+  if (op === 'cancel') {
     if (current?.id === id) current.abort.abort();
     const idx = queue.findIndex(q => q.id === id);
     if (idx >= 0) queue.splice(idx, 1);

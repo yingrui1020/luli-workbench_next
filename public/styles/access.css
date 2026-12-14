@@ -423,9 +423,7 @@ body > #transfer {
   font-weight: 600;
 }
 .sync-title,
-.cache-total,
-.cache-pair,
-.cache-sub {
+.cache-total {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -448,40 +446,28 @@ body > #transfer {
 #sync-channel.connected {
   color: var(--success);
 }
-.cache-total,
-.cache-pair {
+.cache-total {
   margin-top: 12px;
 }
-.cache-total b,
-.cache-sub b {
+.cache-total b {
   font-weight: 600;
   color: var(--text);
 }
-.cache-total span,
-.cache-sub span,
-.cache-pair span:last-child {
+.cache-total span {
   font-size: 12px;
   color: var(--text-secondary);
 }
-.cache-pair {
-  margin-top: 4px;
-}
-.cache-sub {
-  margin-top: 12px;
-  padding: 12px 0 7px;
-  border-top: 1px solid var(--row-border);
-  flex-wrap: wrap;
-  gap: 3px;
-}
 .cache-pages {
-  max-height: min(345px, calc(100dvh - 334px));
+  margin-top: 8px;
+  border-top: 1px solid var(--row-border);
+  max-height: min(425px, calc(100dvh - 290px));
   min-height: 110px;
   overflow: auto;
   overscroll-behavior: contain;
 }
 .cache-page {
   display: grid;
-  grid-template-columns: 26px minmax(95px, 1fr) 70px 62px;
+  grid-template-columns: minmax(95px, 1fr) 70px 62px;
   gap: 5px;
   align-items: center;
   min-height: 38px;
@@ -500,32 +486,6 @@ body > #transfer {
 #sync-scope .cache-page a:is(:hover, :focus-visible) {
   color: var(--primary);
   text-decoration: underline;
-}
-.cache-star {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 30px;
-  color: var(--text-muted);
-  cursor: pointer;
-  border: none;
-  border-radius: var(--radius-control);
-  background: transparent;
-}
-.cache-star[aria-pressed='true'] {
-  color: var(--primary);
-}
-.cache-star:hover {
-  background: var(--primary-soft);
-}
-.cache-star svg {
-  width: 16px;
-  height: 16px;
-  stroke: currentColor;
-  fill: none;
-}
-.cache-star[aria-pressed='true'] svg {
-  fill: currentColor;
 }
 .cache-state {
   font-size: 12px;
@@ -561,9 +521,8 @@ body > #transfer {
   }
   .cache-page {
     gap: 3px;
-    grid-template-columns: 24px 1fr 56px 54px;
+    grid-template-columns: 1fr 56px 54px;
   }
-  .cache-pair,
   .cache-total {
     gap: 4px;
     flex-wrap: wrap;
@@ -1047,7 +1006,7 @@ body > #transfer {
   gap: 16px;
 }
 .team-login a:focus-visible,
-.cache-star:focus-visible {
+#sync-scope .cache-page a:focus-visible {
   outline: 2px solid var(--primary);
 }
 #team-dialog .share-controls .share-range span:last-child {
