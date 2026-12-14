@@ -249,21 +249,25 @@ try {
   await a.locator('#home-module .home-kpi-value, #home-module .home-kpi').first().waitFor();
   await a.locator('#sync-summary').click();
   await a.locator('[data-cache-row=home] .ready').waitFor();
-  await a.locator('[data-cache-row=people] [data-cache-op=pull]').click();
-  for (const id of ['people', 'library', 'guide', 'knowledge'])
+  const autoCount = page => page.locator('.cache-sub b').innerText();
+  const toggle = id => a.locator('[data-cache-row=' + id + '] .cache-star').click();
+  assert.equal(await autoCount(a), '自动更新 7 页');
+  for (const id of ['people', 'projects', 'meeting', 'library', 'guide', 'knowledge'])
     await a.locator('[data-cache-row=' + id + '] .ready').waitFor();
   await screenshot(a, 'cache');
-  // Ensure every optional entry downloads and can be scheduled without navigating to it.
-  for (const id of ['chat', 'meeting', 'collections', 'projects', 'agents']) {
-    await a.locator('[data-cache-row=' + id + '] [data-cache-op=pull]').click();
+  // Manual preloading keeps a page unstarred. All other eligible pages may also be pinned.
+  await a.locator('[data-cache-row=chat] [data-cache-op=pull]').click();
+  await a.locator('[data-cache-row=chat] .ready').waitFor();
+  assert.equal(await autoCount(a), '自动更新 7 页');
+  for (const id of ['chat', 'collections', 'agents', 'permissions']) await toggle(id);
+  assert.equal(await autoCount(a), '自动更新 11 页');
+  for (const id of ['collections', 'agents', 'permissions']) {
     await a.locator('[data-cache-row=' + id + '] .ready').waitFor();
   }
+  assert.equal(await a.locator('.cache-page .ready').count(), 11);
+  await toggle('chat');
+  assert.equal(await autoCount(a), '自动更新 10 页');
   // Change a different page from another session while the dashboard stays open.
-  await a.locator('[data-cache-row=permissions] .cache-star').click();
-  assert.match(await a.locator('#cache-note').innerText(), /最多/);
-  await a.locator('[data-cache-row=guide] .cache-star').click();
-  await a.locator('[data-cache-row=permissions] .cache-star').click();
-  await a.locator('[data-cache-row=permissions] .ready').waitFor();
   const another = await browser.newContext();
   const updated = a.waitForResponse(r => new URL(r.url()).pathname === '/team/detail' && r.ok());
   await login(another, 'later');
@@ -288,6 +292,11 @@ try {
   const elapsed = await b.evaluate(() => performance.now());
   await b.locator('#sync-summary').click();
   await b.locator('[data-cache-row=home] .ready').waitFor();
+  assert.equal(await autoCount(b), '自动更新 10 页');
+  assert.equal(
+    await b.locator('[data-cache-row=chat] .cache-star').getAttribute('aria-pressed'),
+    'false'
+  );
   console.log(
     '重开至首页出现，毫秒',
     Math.round(elapsed),
@@ -316,7 +325,7 @@ try {
       !document.querySelector('#catalog-module [aria-busy=true]')
   );
   assert.equal(requests.filter(path => path === '/materials/api/people').length, 0);
-  console.log('手动提前加载后，打开人员目录未重新下载列表');
+  console.log('默认自动更新 7 页，支持全部 11 页，重开保留星标且未重新下载人员列表');
   const fresh = await browser.newContext();
   await login(fresh, 'owner');
   const first = (active = await fresh.newPage());
@@ -356,6 +365,25 @@ try {
   await me.goto(local);
   await me.locator('.home-kpi-value').first().waitFor();
   assert.equal(homeRequests, 1, '慢速首屏未完成时不能再发起相同的预加载');
+  await me.locator('#sync-summary').click();
+  assert.equal(await autoCount(me), '自动更新 7 页');
+  await me.evaluate(() =>
+    localStorage.setItem(
+      'luli-encrypted-page-cache-v1:favorites:local',
+      JSON.stringify(['home', 'people', 'people', 'library', 'agents', 'reading', 'unknown'])
+    )
+  );
+  await me.reload();
+  await me.locator('#sync-summary').click();
+  await me.locator('[data-cache-row=home] .ready').waitFor();
+  assert.equal(await autoCount(me), '自动更新 4 页');
+  assert.deepEqual(
+    await me
+      .locator('.cache-star[aria-pressed=true]')
+      .evaluateAll(nodes => nodes.map(n => n.dataset.page).sort()),
+    ['agents', 'library', 'people']
+  );
+  await me.locator('#sync-summary').click();
   await me.locator('#perm-nav').click();
   await me.getByText('飞书团队共享', { exact: true }).waitFor();
   await me.getByText('周一至周五 08:00', { exact: true }).waitFor();

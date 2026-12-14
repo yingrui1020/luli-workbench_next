@@ -48,7 +48,9 @@ function describe() {
     target.textContent = '获得工作台访问权限后，可以提前加载常用页面。';
     return;
   }
-  const { pages, problem, pins } = pageState();
+  const { pages, problem } = pageState();
+  const automatic = pages.filter(p => p.auto).length;
+  const hasHome = pages.some(p => p.id === 'home');
   const ready = pages.filter(p => p.ready);
   const size = pages.reduce((sum, p) => sum + p.bytes, 0);
   const when = value =>
@@ -91,10 +93,10 @@ function describe() {
     })
     .join('');
   target.innerHTML = `<div class="cache-total"><b>已存本机 ${ready.length} / ${pages.length} 页</b><span>数据占用 ${size < 1024 * 1024 ? (size / 1024).toFixed(1) + ' KB' : (size / 1024 / 1024).toFixed(2) + ' MB'}</span></div>
-    <div class="cache-sub"><b>常用页面 ${pins.length}/3</b><span>星标页自动更新，其他页可提前加载</span></div>
+    <div class="cache-sub"><b>自动更新 ${automatic} 页</b><span>${hasHome ? '主页自动更新，其他页面点星标加入' : '点星标选择自动更新的页面'}</span></div>
     <div class="cache-pages">${rows}</div>
     <div id="cache-note" role="status">${e(problem || '')}</div>
-    <div class="sync-hint">仅保存各页默认首屏。可以先看其他页面，后台会逐页加载。关闭工作台后暂停更新，重开时先核对权限和版本。</div>`;
+    <div class="sync-hint">仅保存各页首屏。浏览时，后台会逐页加载。关闭工作台后暂停更新，重新打开时先核对权限和版本。</div>`;
   target.querySelector('.cache-pages').scrollTop = position;
   if (selected)
     target

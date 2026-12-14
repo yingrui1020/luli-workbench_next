@@ -79,6 +79,6 @@ export function pageList(day, ontology = 'ops') {
   const byPath = new Map(catalog.flatMap(page => page.paths.map(path => [path, page])));
   return { catalog, byId, byPath };
 }
-export const defaults = ['library', 'guide', 'knowledge'];
-export const maxAuto = 3;
+// Finish the lightweight lists before starting the slower document query.
+export const defaults = ['guide', 'knowledge', 'people', 'projects', 'meeting', 'library'];
 export const maxPage = 1536 * 1024;
