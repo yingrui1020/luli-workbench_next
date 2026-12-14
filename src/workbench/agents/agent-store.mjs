@@ -1209,7 +1209,8 @@ export class AgentRepository {
     const excluded = exclude.length
       ? ' AND id NOT IN (' + exclude.map(() => '?').join(',') + ')'
       : '';
-    // Keep revisions of one source in arrival order while workers take other sources in parallel.
+    // Give an interrupted review one chance at the next free slot. The runtime
+    // still checks backoff and source locks. Repeated retries join the regular queue.
     const row = this.db
       .prepare(
         `SELECT a.id FROM agent_runs a WHERE a.status='queued' AND a.archived_at=''
@@ -1219,7 +1220,10 @@ export class AgentRepository {
         AND json_extract(b.payload,'$.sourceIds[0]')=json_extract(a.payload,'$.sourceIds[0]')))
       ` +
           excluded +
-          " ORDER BY COALESCE(json_extract(a.payload,'$.queuedAt'),a.created_at),a.rowid LIMIT 1"
+          ` ORDER BY CASE WHEN json_extract(a.payload,'$.reviewReady')=1
+             AND json_extract(a.payload,'$.connectionRetries')=1
+             AND json_extract(a.payload,'$.nextRetryAt') IS NOT NULL THEN 0 ELSE 1 END,
+             COALESCE(json_extract(a.payload,'$.queuedAt'),a.created_at),a.rowid LIMIT 1`
       )
       .get(scopeTrigger, scopeTrigger, ...exclude);
     return row ? this.getRun(row.id) : null;

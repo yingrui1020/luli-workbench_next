@@ -1762,8 +1762,8 @@ export class KnowledgeAgent extends AgentRuntime {
             phase: stalled
               ? '审查长时间无响应，保留进度后重连一次'
               : rateLimited
-                ? `感知限流，退避 ${Math.max(1, Math.round(backoffMs / 1000))} 秒后自动重试`
-                : `连接暂时中断，退避 ${Math.max(1, Math.round(backoffMs / 1000))} 秒后自动重试`,
+                ? '模型服务限流，等待空位自动重试'
+                : '连接暂时中断，等待空位自动重连',
             error: null,
           });
           this.repo.log(

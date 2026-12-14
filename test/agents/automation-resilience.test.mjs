@@ -526,3 +526,44 @@ test('agent.control stop transitions waiting runs to stopped so stale waiting ru
   const stopped = await agent.control(run.id, { action: 'stop' });
   assert.equal(stopped.status, 'stopped');
 });
+
+test('首次断线复审等到重连时间后优先，连续重试按原队列，后续定时器不能推迟已有唤醒', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luli-review-retry-'));
+  const store = new KnowledgeStore(dir);
+  store.publish([{ id: 'ops', kind: 'ontology', name: '运营本体', body: '' }]);
+  let time = Date.now();
+  const agent = new KnowledgeAgent(
+    store,
+    {},
+    {
+      codeRoot: process.cwd(),
+      automatic: false,
+      executor: async () => ({ text: '' }),
+      clock: () => new Date(time),
+    }
+  );
+  t.after(async () => {
+    await agent.close();
+    store.close();
+  });
+  const repo = agent.repo;
+  const first = repo.createRun({ ontologyId: 'ops', requestId: 'ordinary' });
+  const review = repo.createRun({ ontologyId: 'ops', requestId: 'pending-review' });
+  repo.updateRun(review.id, {
+    reviewReady: true,
+    connectionRetries: 1,
+    queuedAt: new Date(time + 1000).toISOString(),
+    nextRetryAt: new Date(time + 6000).toISOString(),
+  });
+  assert.equal(agent.nextRunnable().id, first.id);
+  const timer = agent.retryTimer;
+  assert.ok(timer);
+  agent.schedulePump(20000);
+  assert.equal(agent.retryTimer, timer);
+  time += 6500;
+  assert.equal(agent.nextRunnable().id, review.id);
+  repo.updateRun(review.id, { connectionRetries: 2 });
+  assert.equal(agent.nextRunnable().id, first.id);
+  repo.updateRun(review.id, { reviewReady: false, connectionRetries: 1 });
+  assert.equal(agent.nextRunnable().id, first.id);
+});

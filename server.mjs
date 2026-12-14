@@ -120,8 +120,10 @@ const dataClient = new DataClient({
   root: materialRoot,
   url: external?.url || `http://127.0.0.1:${ownedData.port}`,
 });
+let dataBusyAtStartup = false;
 if (external) {
   const health = await dataClient.request('/health').catch(() => null);
+  dataBusyAtStartup = Boolean(health?.busy);
   if ((teamConfig && !health?.teamEnabled) || (!teamConfig && health?.teamEnabled))
     throw Error('工作台与资料服务的团队设置不一致');
 }
@@ -225,6 +227,8 @@ const agent = new AgentRuntime(store, sources, {
   }),
   explorations = new ExplorationStore(store),
   extraction = new OntologyExtraction(store, sources, agent);
+// Respect the collection limit before recovery starts the first wave of jobs.
+agent.adaptive.setCollectionBusy(dataBusyAtStartup);
 const publisher = new ReviewedPublication(store, agent, {
   overviewCooldownMs: automatic ? 180_000 : 0,
 });

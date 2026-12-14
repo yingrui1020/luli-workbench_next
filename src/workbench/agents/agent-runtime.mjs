@@ -474,10 +474,13 @@ export class AgentRuntime {
   schedulePump(delayMs) {
     if (this.closed) return;
     const wait = Math.max(20, Math.min(65_000, Math.trunc(Number(delayMs) || 20)));
+    const due = Number(this.clock()) + wait;
+    if (this.retryTimer && this.retryDue <= due) return;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
+    this.retryDue = due;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       if (!this.closed) this.pump().catch(() => {});
@@ -487,7 +490,6 @@ export class AgentRuntime {
   nextRunnable() {
     const excluded = [...this.controls.keys()];
     const nowMs = Number(this.clock());
-    let soonestRetryMs = Infinity;
     const sourceKeys = run => run.sourceIds.map(id => this.store.data.resolveId(id));
     const allSources = new Set(),
       batchSources = new Set();
@@ -504,7 +506,7 @@ export class AgentRuntime {
     while ((run = this.repo.nextRun(excluded))) {
       const retryAt = run.nextRetryAt ? Date.parse(run.nextRetryAt) : 0;
       if (retryAt > nowMs) {
-        soonestRetryMs = Math.min(soonestRetryMs, retryAt - nowMs);
+        this.schedulePump(retryAt - nowMs + 25);
         excluded.push(run.id);
         continue;
       }
@@ -517,7 +519,6 @@ export class AgentRuntime {
         return run;
       excluded.push(run.id);
     }
-    if (Number.isFinite(soonestRetryMs)) this.schedulePump(soonestRetryMs + 25);
     return null;
   }
   async pump() {
