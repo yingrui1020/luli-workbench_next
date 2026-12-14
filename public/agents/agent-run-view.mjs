@@ -1824,10 +1824,9 @@ export function createHistoryController({ state, go, render, reload, control, ro
         next.setSelectionRange(selection, selection);
     }
   }
-  document.addEventListener('input', event => {
-    if (event.target.id !== 'history-search' || event.isComposing) return;
+  coreUi.onSearchInput(document, '#history-search', input => {
     const f = historyFilter(state.ontology);
-    f.text = event.target.value;
+    f.text = input.value;
     f.page = 0;
     clearTimeout(searchTimer);
     const ontology = state.ontology;

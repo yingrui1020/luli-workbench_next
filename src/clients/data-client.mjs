@@ -176,14 +176,16 @@ export class DataClient {
     if (!path.startsWith('/v1/')) throw new AppError('资料页面接口无效');
     let sessionResponse, response;
     try {
+      const service = { Authorization: 'Bearer ' + this.#serviceToken(true) };
       sessionResponse = await fetch(this.url + '/materials/api/session', {
+        headers: service,
         redirect: 'error',
         signal: AbortSignal.timeout(10000),
       });
       const { session } = await sessionResponse.json();
       response = await fetch(this.url + path.replace('/v1/', '/materials/api/'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Luli-Data-Session': session },
+        headers: { ...service, 'Content-Type': 'application/json', 'X-Luli-Data-Session': session },
         body: JSON.stringify(input),
         redirect: 'error',
         signal: AbortSignal.timeout(60000),

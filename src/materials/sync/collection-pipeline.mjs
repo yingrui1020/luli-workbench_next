@@ -64,6 +64,7 @@ export class CollectionPipeline {
       people,
       catalog,
       rosterSheets = () => [],
+      sharing = null,
       executors = {},
       checkOnline,
       checkProbe,
@@ -84,6 +85,7 @@ export class CollectionPipeline {
       });
     this.rosterSheets = rosterSheets;
     this.executors = executors;
+    this.sharing = sharing;
     this.checkOnline = checkOnline;
     this.checkProbe = checkProbe;
     this.bindingReader = bindingReader;
@@ -571,12 +573,17 @@ export class CollectionPipeline {
         throw new AppError('来源不在当前确认范围内，请先通过来源管理确认', 403);
       this.registry.assertCollectable(sourceId);
       const policy = this.registry.effective(sourceId);
+      const grant = this.sharing?.managed(sourceId) ? this.sharing.current(sourceId) : null;
+      if (this.sharing?.managed(sourceId) && !grant)
+        throw new AppError('共享已停止，不再获取新版本', 403);
       if (source.kind === 'chat' && !policy.range?.from)
         throw new AppError('请先设置群聊的采集起始时间');
       const range =
         source.kind === 'chat'
           ? {
-              from: new Date(policy.range.from).toISOString(),
+              from: new Date(
+                grant ? Math.max(Date.parse(policy.range.from), grant.since) : policy.range.from
+              ).toISOString(),
               to: new Date(
                 Math.min(policy.range.to ? Date.parse(policy.range.to) : asOf, asOf)
               ).toISOString(),
@@ -1217,7 +1224,9 @@ export class CollectionPipeline {
       if (!slot || hasSlot.get(slot.key, slot.slot)) continue;
       const policy = this.registry.effective(source.id);
       if (
-        policy.executor === 'manual' ||
+        (this.sharing?.managed(source.id)
+          ? !this.sharing.current(source.id)
+          : policy.executor === 'manual') ||
         (source.kind === 'chat' &&
           (!policy.range?.from ||
             Date.parse(policy.range.from) >=
@@ -1496,13 +1505,17 @@ export class CollectionPipeline {
         item.entryStateVersion !== this.store.entryState(current.id).version)
     )
       throw new AppError('原任务对应的入口或授权已变更，需重新采集', 409);
+    const shared = this.sharing?.managed(item.sourceId);
+    if (shared && !this.sharing.current(item.sourceId)) throw new AppError('共享已停止', 403);
     if (current.kind !== 'document' || !nativeEntry(current)) return null;
-    if (!this.bindingReader) {
+    if (!shared && !this.bindingReader) {
       if (this.store.materialBinding(current.id))
         throw new AppError('缺少该原入口独立的飞书访问核验，未归档', 403);
       return null;
     }
-    const observation = await this.bindingReader(current, { signal, includeRevision: true });
+    const observation = shared
+      ? await this.sharing.verify(current, signal)
+      : await this.bindingReader(current, { signal, includeRevision: true });
     const result = this.store.recordMaterialIdentity(current.id, observation);
     if (
       item.originalMaterialId &&
@@ -1514,6 +1527,7 @@ export class CollectionPipeline {
     return { ...result, observation };
   }
   async compareItem(task, item, index, signal) {
+    if (this.sharing?.managed(item.sourceId)) throw new AppError('请通过共享账号更新核对', 409);
     await this.verifyEntry(item, signal);
     const { findings, ...result } = await checkSource({
       store: this.store,
@@ -1562,6 +1576,7 @@ export class CollectionPipeline {
         };
       }
     }
+    const shared = this.sharing?.managed(item.sourceId);
     const update = task.mode === 'incremental' && !item.captureId;
     let plan = {};
     if (update)
@@ -1572,7 +1587,13 @@ export class CollectionPipeline {
           ? { ...item, policy: { ...item.policy, parts: item.repairParts } }
           : item,
         source: initial,
-        checkOnline: this.checkOnline,
+        checkOnline: shared
+          ? async source => ({
+              identity: source.identity,
+              checkedAt: verified.observation.checkedAt,
+              revision: verified.observation.revision,
+            })
+          : this.checkOnline,
         signal,
       });
 
@@ -1612,7 +1633,9 @@ export class CollectionPipeline {
       return plan.outcome;
     }
 
-    const executor = this.executors[item.policy.executor];
+    const executor = shared
+      ? job => this.sharing.capture(job)
+      : this.executors[item.policy.executor];
     if (!executor) throw new AppError('尚未配置此执行方式，请在策略调整中选择已接入的采集器', 409);
     const captureParts =
       update && item.source.kind === 'meeting'
@@ -1656,6 +1679,7 @@ export class CollectionPipeline {
     }
     const revision = verified?.observation?.revision;
     const cacheKey =
+      !shared &&
       revision != null &&
       verified.proof.nativeKind === 'docx' &&
       !item.captureId &&
@@ -1732,6 +1756,8 @@ export class CollectionPipeline {
         throw error;
       }
     }
+    if (shared && this.sharing.current(item.sourceId)?.id !== result.grantId)
+      throw new AppError('共享范围已变更，取消保存', 409);
     const saved = this.archive(item, result, id, {
       previous: plan.previous,
       captureParts,

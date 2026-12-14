@@ -38,6 +38,7 @@
     "format": "prettier --write \"*.mjs\" \"src/**/*.mjs\" \"public/**/*.mjs\" \"public/**/*.css\" \"scripts/**/*.mjs\" \"test/**/*.mjs\"",
     "format:check": "prettier --check \"*.mjs\" \"src/**/*.mjs\" \"public/**/*.mjs\" \"public/**/*.css\" \"scripts/**/*.mjs\" \"test/**/*.mjs\"",
     "check:knowledge-evidence": "node scripts/verify/verify-knowledge-evidence.mjs",
+    "check:team-ui": "node scripts/verify/verify-team-ui.mjs",
     "check:ontology-ui": "node scripts/verify/verify-ontology-ui.mjs"
   },
   "dependencies": {

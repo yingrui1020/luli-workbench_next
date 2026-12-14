@@ -32,6 +32,12 @@ const SHARED_MATERIALS_JS = [
 const SHARED_MATERIALS_CSS = ['styles/tokens.css', 'styles/controls.css', 'styles/styles.css'];
 
 const WORKBENCH_ONLY_JS = [
+  'access/start.mjs',
+  'access/local-pages.mjs',
+  'access/sync-status.mjs',
+  'access/permissions.mjs',
+  'access/picker.mjs',
+  'access/worker.mjs',
   'core/app.mjs',
   'core/search.mjs',
   'core/workspace-state.mjs',
@@ -76,6 +82,7 @@ const WORKBENCH_ONLY_JS = [
 ];
 
 const WORKBENCH_ONLY_CSS = [
+  'styles/access.css',
   'styles/home-workspace.css',
   'styles/agent-run-history.css',
   'styles/project-workspace.css',

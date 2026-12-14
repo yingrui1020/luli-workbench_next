@@ -5,6 +5,11 @@ const MAX_MEMORY_ENTRIES = 60;
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
 
 let dbPromise = null;
+let encryptedOnly = false;
+export function useScopedCache() {
+  encryptedOnly = true;
+  invalidateMemoryCache();
+}
 const memoryStore = new Map();
 
 function pruneMemory() {
@@ -58,6 +63,7 @@ export function invalidateMemoryCache(prefix = null) {
 }
 
 function openDb() {
+  if (encryptedOnly) return Promise.resolve(null);
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   if (dbPromise) return dbPromise;
   dbPromise = new Promise(resolve => {

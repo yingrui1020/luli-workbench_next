@@ -28,6 +28,13 @@ test('the shared router distinguishes identically named sections', () => {
     ['agents', 'agents', 'agents', 'runs', 'decision']
   );
   assert.equal(redirected.ontology, 'ops');
+  const bookmark = resolveWorkbenchRoute(
+    '#module=ontology&view=review&ontology=ops&id=proposal-example'
+  );
+  assert.equal(bookmark.owner, 'ontology');
+  assert.equal(bookmark.view, 'review');
+  assert.equal(bookmark.id, 'proposal-example');
+  assert.deepEqual(resolveWorkbenchRoute(canonicalWorkbenchHash(bookmark)), bookmark);
 });
 test('legacy material links keep their module and evidence location', () => {
   const legacy =

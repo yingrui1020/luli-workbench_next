@@ -267,6 +267,9 @@ try {
       );
     }
     await search.fill('让利比例');
+    await knowledgePage.waitForFunction(
+      () => document.querySelector('[aria-label="排序"]')?.value === 'auto'
+    );
     assert.equal(await sort.inputValue(), 'auto');
     const fact = knowledgePage
       .locator('tr')
@@ -282,9 +285,11 @@ try {
     const type = menu.getByLabel('知识类型');
     assert.equal(await menu.locator('select').count(), 2);
     await type.selectOption('relation');
+    await knowledgePage.locator('.knowledge-list-row').first().waitFor({ state: 'detached' });
     assert.ok(await menu.evaluate(el => el.open));
     assert.equal(await knowledgePage.locator('.knowledge-list-row').count(), 0);
     await type.selectOption('fact');
+    await fact.waitFor();
     assert.ok(await fact.isVisible());
     await type.press('Escape');
     assert.ok(await toggle.evaluate(el => el === document.activeElement && !el.parentElement.open));
@@ -357,6 +362,7 @@ try {
       await field.fill('运营');
       if (isGraph) assert.equal(await sort.count(), 0);
       else {
+        await sort.locator('option[value=auto]').waitFor({ state: 'attached' });
         assert.deepEqual(await sort.locator('option').allTextContents(), ['相关度', ...options]);
         assert.equal(await sort.inputValue(), 'count');
         await sort.selectOption('name');
@@ -440,6 +446,8 @@ try {
     return response.json();
   };
   await page.goto(base);
+  await page.locator('.home-kpi-value').first().waitFor();
+  await openSection('guide');
   await page.locator('.reader-toolbar').waitFor();
   const graphRequested = () =>
     page.evaluate(() =>
@@ -461,8 +469,10 @@ try {
   await tab('指南').click();
   await page.evaluate(() => scrollTo(0, 650));
   await page.waitForTimeout(150);
-  await tab('综述').click();
-  await tab('指南').click();
+  // Playwright auto-scrolls an off-screen tab into view before a pointer click.
+  // Activate it without moving the reading position under test.
+  await tab('综述').evaluate(el => el.click());
+  await tab('指南').evaluate(el => el.click());
   assert.ok(Math.abs((await page.evaluate(() => scrollY)) - 650) < 5);
   await page.reload();
   await page.locator('.reader-toolbar').waitFor();
@@ -487,6 +497,7 @@ try {
   await page.getByRole('heading', { name: '让价率', exact: true }).waitFor();
   assert.equal(await page.locator('#list-filter').inputValue(), '让利比例');
   await page.locator('#list-filter').fill('');
+  await page.locator('[data-object-select="person"]').waitFor();
   await page.locator('[data-object-select="topic"]').check();
   await page.locator('[data-object-select="person"]').check();
   await action('ow-seeds').click();
@@ -701,12 +712,14 @@ try {
   await tab('知识类型').click();
   assert.deepEqual(await page.locator('.schema-table tbody tr td:first-child').allTextContents(), [
     '事实与规则',
+    '人员任职',
     '对象关系',
   ]);
   assert.equal(await page.locator('.assignment-diagram').count(), 0);
   await tab('关系规则').click();
   await page.locator('#filter-ruleFilter').selectOption('role:responsible_for:concept');
   await action('ow-rule').click();
+  await page.getByRole('button', { name: '负责指标', exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: '负责指标', exact: true }).count(), 1);
   await action('ow-back').click();
   assert.equal(
@@ -743,8 +756,9 @@ try {
   assert.equal(await modal.locator('[name="reason"]').inputValue(), '继续保留原口径');
   await modal.locator('[type="submit"]').click();
   await modal.waitFor({ state: 'hidden' });
-  await page.getByText('目前没有待确认的建议。', { exact: true }).waitFor();
+  await page.locator('#history-search').waitFor();
   const reviewed = await (await fetch(base + '/api/bootstrap')).json();
+  assert.equal(reviewed.proposals.filter(p => p.state === 'pending').length, 0);
   assert.equal(reviewed.proposals.find(p => p.id === proposalId)?.state, 'dismissed');
   assert.equal(reviewed.claims.find(c => c.id === 'fact').text, '让价率按当前口径计算。');
   await openSection('library');

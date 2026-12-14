@@ -4020,6 +4020,19 @@ export class KnowledgeStore extends Store {
       const claimById = new Map(
         fullResult.records.filter(r => r.kind === 'claim').map(r => [r.id, r])
       );
+      const matchedObjects = q
+        ? new Set(
+            allObjects
+              .filter(o =>
+                [o.name, ...(o.aliases || [])].some(value =>
+                  String(value || '')
+                    .toLocaleLowerCase()
+                    .includes(q)
+                )
+              )
+              .map(o => o.id)
+          )
+        : null;
       const filteredClaims = fullResult.claims.filter(c => {
         if (filterClaimType && c.claimType !== filterClaimType) return false;
         if (filterStatus === 'usable' && !c.usable) return false;
@@ -4044,7 +4057,13 @@ export class KnowledgeStore extends Store {
           const rec = claimById.get(c.id);
           const hay =
             `${c.name || ''} ${rec?.text || ''} ${c.scope?.region || ''}`.toLocaleLowerCase();
-          if (!hay.includes(q)) return false;
+          if (
+            !hay.includes(q) &&
+            ![c.objectId, c.fromId, c.toId, c.personId, c.roleId, c.orgUnitId].some(id =>
+              matchedObjects.has(id)
+            )
+          )
+            return false;
         }
         return true;
       });

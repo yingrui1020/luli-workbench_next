@@ -3,6 +3,9 @@ import { resolveWorkbenchRoute, canonicalWorkbenchHash, routeHash } from './work
 import { closeTransientOverlays } from './ui.mjs';
 import { hasWarmCache } from './workspace-cache.mjs';
 
+import { start, permitted, attachAccount } from '../access/start.mjs';
+const access = await start();
+
 let owner = '',
   currentHash = '',
   currentHistory = null,
@@ -15,6 +18,7 @@ let catalogHostPromise = null;
 
 const sectionOwner = module => module;
 function defaultHref(module, section) {
+  if (module === 'permissions') return '#module=permissions&view=permissions&tab=reading';
   if (module === 'home') return routeHash({ module: 'home', view: 'home' });
   if (module === 'agents') return routeHash({ module: 'agents', view: 'agents' });
   if (module === 'projects')
@@ -24,22 +28,32 @@ function defaultHref(module, section) {
   return routeHash({ module, view: section || module });
 }
 
-const shell = createWorkbenchShell(document.getElementById('app'), {
-  hrefFor(module, section) {
-    return controllers[sectionOwner(module)]?.href(section) || defaultHref(module, section);
-  },
-  onNavigate(module, section) {
-    const target = controllers[sectionOwner(module)]?.href(section) || defaultHref(module, section);
-    navigate(target, { focus: true });
-  },
-  onExpandModule(moduleId) {
-    if (moduleId === 'projects') {
-      ensureController('projects')
-        .then(controller => controller.refreshMenu?.())
-        .catch(() => {});
-    }
-  },
-});
+const shell =
+  access &&
+  createWorkbenchShell(document.getElementById('app'), {
+    ...(access.view.owner && access.view.access
+      ? {}
+      : {
+          modules: access.view.access
+            ? [{ id: 'permissions', name: '团队本体', icon: 'shapes', sections: [] }]
+            : [],
+        }),
+    hrefFor(module, section) {
+      return controllers[sectionOwner(module)]?.href(section) || defaultHref(module, section);
+    },
+    onNavigate(module, section) {
+      const target =
+        controllers[sectionOwner(module)]?.href(section) || defaultHref(module, section);
+      navigate(target, { focus: true });
+    },
+    onExpandModule(moduleId) {
+      if (moduleId === 'projects') {
+        ensureController('projects')
+          .then(controller => controller.refreshMenu?.())
+          .catch(() => {});
+      }
+    },
+  });
 
 const noteRoute = () => {
   currentHash = location.hash;
@@ -95,6 +109,11 @@ function ensureController(targetOwner) {
   if (controllers[targetOwner]) return Promise.resolve(controllers[targetOwner]);
   if (pendingControllers.has(targetOwner)) return pendingControllers.get(targetOwner);
   const promise = (async () => {
+    if (targetOwner === 'permissions') {
+      const { createPermissions } = await import('../access/permissions.mjs');
+      controllers.permissions = createPermissions(shell);
+      return controllers.permissions;
+    }
     if (targetOwner === 'home') {
       const { createHome } = await import('../home/home-workspace.mjs');
       controllers.home = createHome({
@@ -206,7 +225,8 @@ function navigate(hash, { focus = false, historyState = {}, scroll } = {}) {
   transition({ focus });
 }
 async function transition({ focus = false, force = false } = {}) {
-  const next = resolveWorkbenchRoute(location.hash, {
+  if (!access) return;
+  const next = resolveWorkbenchRoute(permitted(location.hash), {
     legacyCatalog: location.pathname.startsWith('/materials'),
   });
   const hash = canonicalWorkbenchHash(next);
@@ -298,4 +318,13 @@ if (returnKey) {
     }
   } catch {}
 }
+if (access)
+  attachAccount(shell, changes => {
+    if (
+      owner === 'permissions' &&
+      changes.some(id => ['permissions', 'reading'].includes(id)) &&
+      !document.querySelector('dialog[open]')
+    )
+      transition({ force: true });
+  });
 transition();

@@ -33,7 +33,7 @@ export function createWorkbenchShell(
     const pageTitle = resolvePageTitle(next, fallbackLabel);
     doc.title = pageTitle && pageTitle !== SITE_TITLE ? `${pageTitle} · ${SITE_TITLE}` : SITE_TITLE;
   }
-  root.innerHTML = `<a class="skip-link" href="#main-content">跳到内容</a><div class="app-shell workbench-shell"><button class="navigation-scrim" data-shell-menu="close" tabindex="-1" aria-hidden="true"></button><aside class="sidebar" id="workbench-sidebar" aria-label="工作台导航"><div class="sidebar-brand"><span class="brand-mark" aria-hidden="true">陆</span><b>陆离工作台</b><button class="sidebar-close icon-only" data-shell-menu="close" aria-label="关闭导航">${icon('close')}</button></div><nav class="sidebar-tabs" id="workbench-navigation" aria-label="主导航"></nav><div class="sidebar-bottom"><div class="sidebar-profile"><span class="avatar" aria-hidden="true">陆</span><span>个人工作台</span></div></div></aside><div class="main-shell"><header class="topbar"><div class="breadcrumb"><button class="menu-toggle icon-only" id="workbench-menu-toggle" data-shell-menu="open" aria-label="展开导航" aria-expanded="false" aria-controls="workbench-sidebar">${icon('menu')}</button><div class="shell-context" id="workbench-context"></div></div></header><main id="main-content" tabindex="-1"><div class="home-workspace" id="home-module" hidden></div><div id="ontology-module" hidden></div><div class="project-workspace" id="projects-module" hidden></div><div class="catalog-main materials-app" id="catalog-module" hidden></div></main></div></div>`;
+  root.innerHTML = `<a class="skip-link" href="#main-content">跳到内容</a><div class="app-shell workbench-shell"><button class="navigation-scrim" data-shell-menu="close" tabindex="-1" aria-hidden="true"></button><aside class="sidebar" id="workbench-sidebar" aria-label="工作台导航"><div class="sidebar-brand"><span class="brand-mark" aria-hidden="true">陆</span><b>陆离工作台</b><button class="sidebar-close icon-only" data-shell-menu="close" aria-label="关闭导航">${icon('close')}</button></div><nav class="sidebar-tabs" id="workbench-navigation" aria-label="主导航"></nav><div class="sidebar-bottom"><div class="sidebar-profile"><span class="avatar" aria-hidden="true">陆</span><span>个人工作台</span></div></div></aside><div class="main-shell"><header class="topbar"><div class="breadcrumb"><button class="menu-toggle icon-only" id="workbench-menu-toggle" data-shell-menu="open" aria-label="展开导航" aria-expanded="false" aria-controls="workbench-sidebar">${icon('menu')}</button><div class="shell-context" id="workbench-context"></div></div></header><main id="main-content" tabindex="-1"><div id="permissions-module" hidden></div><div class="home-workspace" id="home-module" hidden></div><div id="ontology-module" hidden></div><div class="project-workspace" id="projects-module" hidden></div><div class="catalog-main materials-app" id="catalog-module" hidden></div></main></div></div>`;
   const nav = root.querySelector('#workbench-navigation'),
     context = root.querySelector('#workbench-context'),
     frame = root.querySelector('.app-shell');
@@ -127,6 +127,7 @@ export function createWorkbenchShell(
     setTitle(title) {
       syncDocumentTitle({ ...active, title });
     },
+    permissions: root.querySelector('#permissions-module'),
     home: root.querySelector('#home-module'),
     projects: root.querySelector('#projects-module'),
     ontology: root.querySelector('#ontology-module'),
@@ -146,14 +147,18 @@ export function createWorkbenchShell(
       renderNavigation();
     },
     show(owner) {
+      const permissions = root.querySelector('#permissions-module');
+      if (permissions) permissions.hidden = owner !== 'permissions';
       const slot =
-        owner === 'home'
-          ? 'home'
-          : owner === 'projects'
-            ? 'projects'
-            : ['catalog', 'materials', 'people'].includes(owner)
-              ? 'catalog'
-              : 'ontology';
+        owner === 'permissions'
+          ? 'permissions'
+          : owner === 'home'
+            ? 'home'
+            : owner === 'projects'
+              ? 'projects'
+              : ['catalog', 'materials', 'people'].includes(owner)
+                ? 'catalog'
+                : 'ontology';
       root.querySelector('#home-module').hidden = slot !== 'home';
       root.querySelector('#projects-module').hidden = slot !== 'projects';
       root.querySelector('#ontology-module').hidden = slot !== 'ontology';

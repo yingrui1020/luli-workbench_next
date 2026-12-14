@@ -278,12 +278,13 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
   }
   async function ensureFullRecord(id) {
     if (!id || !state.data?.slim || hydratedRecordIds.has(id)) return;
+    const page = state.data;
     const existing = record(id) || claims().find(c => c.id === id);
     if (existing && existing._fullHydrated) return;
     try {
       const detail = await api('/api/record?id=' + encodeURIComponent(id));
       const full = detail?.record;
-      if (!full || !state.data) return;
+      if (!full || page !== state.data) return;
       hydratedRecordIds.add(id);
       full._fullHydrated = true;
       const recIdx = (state.data.records || []).findIndex(r => r.id === id);
@@ -385,8 +386,8 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
     pendingAutoOpenDecision = false;
     pendingIssueId = params.get('issueId') || '';
 
-    // Merge legacy Ontology view=review into Agent Execution History pending-decision view.
-    if (state.view === 'review') {
+    // The queue moved to execution history. Keep direct proposal bookmarks readable.
+    if (state.view === 'review' && !state.id) {
       state.view = 'agents';
       state.agentTab = 'runs';
       state.agentPage = '';
@@ -1457,7 +1458,12 @@ export function createWorkbench({ app, modal, shell, navigate, isActive, onRoute
           .replaceWith(region);
       }
     } else {
+      const openFilter = app.querySelector('[data-filter-menu][open]')?.id;
       app.innerHTML = markup;
+      if (openFilter) {
+        const menu = document.getElementById(openFilter);
+        if (menu && app.contains(menu)) menu.open = true;
+      }
     }
     mountListControls(app);
     shell.expandWorkspace(expanded);

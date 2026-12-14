@@ -33,7 +33,7 @@ export async function verifyAgentRunHistory(browser, base, runId) {
   }
   try {
     await Promise.all([
-      page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects'),
+      page.waitForResponse(response => new URL(response.url()).pathname === '/api/agent/workspace'),
       page.goto(base + path),
     ]);
     await row.waitFor();

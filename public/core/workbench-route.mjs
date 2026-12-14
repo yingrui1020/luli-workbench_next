@@ -63,6 +63,14 @@ export const routeHash = route =>
 export function resolveWorkbenchRoute(hash, { legacyCatalog = false } = {}) {
   const params = Object.fromEntries(new URLSearchParams(hash.replace(/^#/, '')));
   let module = params.module;
+  if (module === 'permissions')
+    return {
+      module,
+      owner: module,
+      view: module,
+      navSection: module,
+      tab: params.tab || 'overview',
+    };
   if (!workbenchModules.some(item => item.id === module)) {
     const emptyRoot = !legacyCatalog && !params.module && !params.view && !params.ontology;
     module = emptyRoot
@@ -100,7 +108,8 @@ export function resolveWorkbenchRoute(hash, { legacyCatalog = false } = {}) {
   )
     view = defaults[module];
   if (['projects', 'agents'].includes(module)) view = module;
-  if (module === 'ontology' && view === 'review') {
+  // A link to an individual proposal carries a proposal ID, never an Agent run ID.
+  if (module === 'ontology' && view === 'review' && !params.id) {
     const { module: _m, view: _v, ...rest } = params;
     return {
       ...rest,

@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { browserModuleFiles } from './browser-modules.mjs';
+import { WORKBENCH_STATIC_ASSETS } from './static-assets.mjs';
 
 export function selectEncoding(acceptEncoding) {
   const header = String(acceptEncoding || '').toLowerCase();
@@ -89,16 +91,13 @@ export function sendCompressed(
 export function computeBootAssetHash(baseDir, releaseSha = process.env.LULI_RELEASE_SHA || '') {
   const hash = createHash('sha256');
   if (releaseSha) hash.update(`release:${releaseSha}\n`);
-  const probeFiles = [
-    'public/index.html',
-    'public/materials.html',
-    'public/core/app.mjs',
-    'public/core/materials.mjs',
-    'public/styles/tokens.css',
-    'public/styles/controls.css',
-    'public/styles/styles.css',
-  ];
-  for (const rel of probeFiles) {
+  const probeFiles = ['public/materials.html'];
+  // Every module cached by the browser must take part in the version, including lazy imports.
+  for (const rel of new Set([
+    ...browserModuleFiles,
+    ...probeFiles,
+    ...Object.values(WORKBENCH_STATIC_ASSETS).map(([file]) => 'public/' + file),
+  ])) {
     const full = join(baseDir, rel);
     if (!existsSync(full)) continue;
     try {
@@ -115,7 +114,9 @@ export function stampHtmlAssets(html, version) {
   if (!version) return html;
   return String(html).replace(
     /(<(?:link|script)\b[^>]*?\b(?:href|src)=["'])(\/[^"'?#]+\.(?:css|mjs|js))(["'])/gi,
-    (_, prefix, path, quote) => `${prefix}${path}?v=${version}${quote}`
+    // Module imports must match their preload URL, including the query string.
+    (raw, prefix, path, quote) =>
+      prefix.includes('modulepreload') ? raw : `${prefix}${path}?v=${version}${quote}`
   );
 }
 

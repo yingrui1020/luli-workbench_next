@@ -1,2 +1,17 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>陆离工作台</title><link rel="stylesheet" href="/styles/tokens.css"><link rel="stylesheet" href="/styles/styles.css"><link rel="stylesheet" href="/styles/controls.css"><link rel="stylesheet" href="/styles/agent-run-history.css"><link rel="stylesheet" href="/styles/home-workspace.css"><link rel="stylesheet" href="/styles/project-workspace.css"><link rel="stylesheet" href="/styles/relation-canvas.css"><link rel="stylesheet" href="/styles/team-graph.css"></head><body><div id="app"><div class="loading" role="status">正在打开工作台…</div></div><dialog id="modal"></dialog><dialog id="catalog-modal" aria-labelledby="catalog-dialog-title"></dialog><div id="toast" role="status" aria-live="polite"></div><script type="module" src="/core/app.mjs"></script></body></html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>陆离工作台</title><link rel="stylesheet" href="/styles/tokens.css"><link rel="stylesheet" href="/styles/styles.css"><link rel="stylesheet" href="/styles/controls.css"><link rel="stylesheet" href="/styles/agent-run-history.css"><link rel="stylesheet" href="/styles/home-workspace.css"><link rel="stylesheet" href="/styles/project-workspace.css"><link rel="stylesheet" href="/styles/relation-canvas.css"><link rel="stylesheet" href="/styles/team-graph.css"><link rel="stylesheet" href="/styles/access.css"><link rel="preload" href="/team/start" as="fetch" crossorigin="use-credentials"><link rel="modulepreload" href="/access/start.mjs">
+<link rel="modulepreload" href="/access/local-pages.mjs">
+<link rel="modulepreload" href="/access/sync-status.mjs">
+<link rel="modulepreload" href="/src/shared/page-list.mjs">
+<link rel="modulepreload" href="/core/ui.mjs">
+<link rel="modulepreload" href="/core/html.mjs">
+<link rel="modulepreload" href="/core/workbench-shell.mjs">
+<link rel="modulepreload" href="/core/workbench-route.mjs">
+<link rel="modulepreload" href="/core/image-viewer.mjs">
+<link rel="modulepreload" href="/core/workspace-cache.mjs">
+<link rel="modulepreload" href="/home/home-workspace.mjs">
+<link rel="modulepreload" href="/home/home-charts.mjs">
+<link rel="modulepreload" href="/core/reading-markdown.mjs">
+<link rel="modulepreload" href="/vendor/marked.esm.mjs">
+<link rel="modulepreload" href="/src/shared/markdown-structure.mjs">
+<link rel="modulepreload" href="/src/shared/vendor/marked.esm.mjs"></head><body><div id="app"><div class="loading" role="status">正在打开工作台…</div></div><dialog id="modal"></dialog><dialog id="catalog-modal" aria-labelledby="catalog-dialog-title"></dialog><div id="toast" role="status" aria-live="polite"></div><dialog id="team-dialog" aria-labelledby="team-title"></dialog><div id="transfer" hidden></div><script type="module" src="/core/app.mjs"></script></body></html>

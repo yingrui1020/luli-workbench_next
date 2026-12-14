@@ -740,7 +740,12 @@ export function createEditor({
     if (action === 'reload-review') {
       close();
       await load();
-      go('agents', '', { agentTab: 'runs' });
+      // Keep a pending proposal open on its saved link so the draft can be resumed.
+      if (
+        state.view !== 'review' ||
+        !state.data.proposals?.some(p => p.id === state.id && p.state === 'pending')
+      )
+        go('agents', '', { agentTab: 'runs' });
       return true;
     }
     if (action === 'amend-proposal') {

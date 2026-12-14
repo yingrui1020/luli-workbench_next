@@ -423,7 +423,12 @@ export function createOntologyWorkspace(ctx) {
     state.page = Math.min(state.page, Math.max(0, Math.ceil(totalCount / 20) - 1));
     const shown = serverPaged ? filtered : filtered.slice(state.page * 20, state.page * 20 + 20),
       open = state.previewClosed !== '1';
-    const selected = state.id ? claims().find(c => c.id === state.id) : shown[0],
+    // A link from the guide can target a claim outside this filtered page.
+    const linked = state.id && record(state.id);
+    const selected = state.id
+        ? (claims().find(c => c.id === state.id) ??
+          (linked?.kind === 'claim' && linked.ontologyId === state.ontology ? linked : null))
+        : shown[0],
       index = filtered.findIndex(c => c.id === selected?.id);
     const pattern = knowledgeSearchPattern(state.filter);
     const highlightPattern = pattern ? new RegExp(pattern.source, 'giu') : null;

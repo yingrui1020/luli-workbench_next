@@ -1,3 +1,4 @@
+import { TeamSharing } from '../sharing/team.mjs';
 import { directoryGraphScopes } from '../../people/organization-graph.mjs';
 import http from 'node:http';
 import { OrganizationDirectory } from '../../people/organization-directory.mjs';
@@ -79,6 +80,7 @@ export async function startDataService({
   contactDirectoryOptions = {},
   chatAvatarReader,
   collectionExecutors = {},
+  teamConfig = null,
 } = {}) {
   root = dataDirectory(root, codeRoot);
   const restoreReviewRequired =
@@ -149,7 +151,20 @@ export async function startDataService({
   const organization = new MaterialOrganization(store, { registry, catalog, people, voice });
   catalog.organization = organization;
   let browserCaptures;
+  const sharing = teamConfig
+    ? new TeamSharing({ store, registry, people, config: teamConfig })
+    : null;
+  if (
+    !sharing &&
+    store.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_access_config'")
+      .get()
+  ) {
+    store.close();
+    throw Error('此资料库已启用团队授权，必须提供原有团队设置');
+  }
   const pipeline = new CollectionPipeline(store, {
+    sharing,
     registry,
     people,
     catalog,
@@ -180,6 +195,7 @@ export async function startDataService({
     },
     automatic,
   });
+  sharing?.attach(pipeline);
   browserCaptures = new BrowserCaptures(store, {
     registry,
     pipeline,
@@ -216,6 +232,12 @@ export async function startDataService({
       if (!hosts.includes(req.headers.host)) throw new AppError('主机地址不匹配', 403);
       const url = new URL(req.url, 'http://127.0.0.1');
       const browserPath = url.pathname.startsWith('/materials/');
+      if (teamConfig && browserPath) {
+        const provided = Buffer.from(req.headers.authorization || '');
+        const secret = Buffer.from('Bearer ' + token);
+        if (provided.length !== secret.length || !timingSafeEqual(provided, secret))
+          throw new AppError('请通过工作台登录后访问资料', 403);
+      }
       if (browserPath) {
         if (
           url.pathname.startsWith('/materials/api/') &&
@@ -369,6 +391,7 @@ export async function startDataService({
           ok: true,
           service: 'luli-data',
           schemaVersion: 2,
+          teamEnabled: Boolean(sharing),
           automationEnabled: automatic,
           restoreReviewRequired,
           release: process.env.LULI_RELEASE_SHA || null,
@@ -381,6 +404,8 @@ export async function startDataService({
         (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))
       )
         throw new AppError('资料服务身份无效', 403);
+      if (!browserApi && req.method === 'POST' && url.pathname === '/v1/team' && sharing)
+        return send(res, 200, await sharing.handle(await body(req)));
       const params = Object.fromEntries(url.searchParams);
       if (req.method === 'GET' && url.pathname === '/v1/org/directory')
         return send(res, 200, orgDirectory.view(params));

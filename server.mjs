@@ -18,7 +18,7 @@ import { MaterialOrganizerAgent } from './src/materials/organization/material-or
 import { AgentModelService } from './src/workbench/agents/agent-model-service.mjs';
 import { configureCodexProviders } from './src/clients/codex-client.mjs';
 import http from 'node:http';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -48,6 +48,9 @@ import { ExplorationStore } from './src/workbench/exploration/exploration-store.
 import { startDataService } from './src/materials/store/data-service.mjs';
 import { DataClient } from './src/clients/data-client.mjs';
 import { dataDirectory } from './src/runtime/data-directory.mjs';
+import { workbenchAccess } from './src/runtime/workbench-access.mjs';
+import { teamSettings } from './src/materials/sharing/feishu.mjs';
+import { computeBootAssetHash } from './src/runtime/http-cache.mjs';
 import { browserModuleFile } from './src/runtime/browser-modules.mjs';
 import { WORKBENCH_STATIC_ASSETS } from './src/runtime/static-assets.mjs';
 import { readJsonBody as body, sendJson as json } from './src/runtime/http-router.mjs';
@@ -92,11 +95,19 @@ const port = Number(process.env.PORT || local.port || 55815),
 const external = process.env.LULI_DATA_SERVICE_URL
   ? { root: process.env.LULI_MATERIAL_ROOT, url: process.env.LULI_DATA_SERVICE_URL }
   : !process.env.LULI_DATA_ROOT && local.dataService;
+const teamConfig = isolatedDataRoot ? null : teamSettings(local);
+// Do not pass application secrets to agents, collectors or Git subprocesses.
+delete process.env.LULI_FEISHU_APP_SECRET;
+delete process.env.LULI_TEAM_KEY;
 const materialRoot = dataDirectory(external?.root || join(root, 'materials'), here);
+const teamMarker = join(root, 'runtime', 'team-enabled');
+if (!teamConfig && existsSync(teamMarker))
+  throw Error('此工作台已启用团队模式，请恢复原有团队配置');
 const ownedData = external
   ? null
   : await startDataService({
       root: materialRoot,
+      teamConfig,
       codeRoot: here,
       workbenchUrl: 'http://127.0.0.1:' + port,
       legacyRoot: root,
@@ -106,6 +117,15 @@ const dataClient = new DataClient({
   root: materialRoot,
   url: external?.url || `http://127.0.0.1:${ownedData.port}`,
 });
+if (external) {
+  const health = await dataClient.request('/health').catch(() => null);
+  if ((teamConfig && !health?.teamEnabled) || (!teamConfig && health?.teamEnabled))
+    throw Error('工作台与资料服务的团队设置不一致');
+}
+if (teamConfig && !existsSync(teamMarker)) {
+  mkdirSync(join(root, 'runtime'), { recursive: true });
+  writeFileSync(teamMarker, 'enabled', { mode: 0o600, flag: 'wx' });
+}
 const materialMirror = new MaterialMirror(root, dataClient);
 let connectionError = null;
 try {
@@ -264,6 +284,8 @@ const revisionTableScopes = {
   reviewed_publication: ['proposals', 'review'],
   agent_runs: ['review', 'agents'],
   goal_runs: ['agents'],
+  goal_projects: ['agents'],
+  goal_project_order: ['agents'],
 };
 for (const [table, scopes] of Object.entries(revisionTableScopes)) {
   if (!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
@@ -294,7 +316,8 @@ function workspaceRevision(section = null) {
     new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
   ].join('/');
 }
-const sendStaticAsset = createStaticAssetResponder(here);
+const bootVersion = computeBootAssetHash(here);
+const sendStaticAsset = createStaticAssetResponder(here, { assetVersion: bootVersion });
 const sendWorkspaceMemo = createResponseMemo(16);
 const reviewPages = new Map();
 function currentReview(ontology) {
@@ -1112,7 +1135,23 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
 
 const homeOverviewCache = new Map();
 let homeReportRevision = 0;
+let settingsRevision = 0;
 
+const access = workbenchAccess({
+  config: teamConfig,
+  client: dataClient,
+  store,
+  assets: bootVersion,
+  internalKey: teamConfig
+    ? readFileSync(join(materialRoot, 'runtime', 'service-token'), 'utf8').trim()
+    : null,
+  revision: () => {
+    const material = [materialMirror.state.manifest?.cursor || 0, settingsRevision];
+    const knowledge = workspaceRevision('knowledge');
+    const all = workspaceRevision() + '-' + homeReportRevision;
+    return { material, knowledge, projects: all, all };
+  },
+});
 const server = http.createServer(async (req, res) => {
   res.req = req;
   res.startedAt = performance.now();
@@ -1126,14 +1165,25 @@ const server = http.createServer(async (req, res) => {
   try {
     const host = req.headers.host,
       localPort = req.socket.localPort;
-    if (![`127.0.0.1:${localPort}`, `localhost:${localPort}`].includes(host))
+    if (
+      ![`127.0.0.1:${localPort}`, `localhost:${localPort}`].includes(host) &&
+      (!teamConfig || new URL(teamConfig.origin).host !== host)
+    )
       throw new AppError('主机地址不匹配', 403);
     const url = new URL(req.url, `http://${host}`),
       ontology = url.searchParams.get('ontology') || 'ops';
+    const browserOrigin = teamConfig?.origin || `http://${host}`;
+    if (
+      (url.pathname.startsWith('/team/') ||
+        url.pathname.startsWith('/api/') ||
+        url.pathname.startsWith('/materials/api/')) &&
+      (await access.handle(req, res, url))
+    )
+      return;
     if (url.pathname.startsWith('/materials/api/')) {
       if (
         req.headers['sec-fetch-site'] === 'cross-site' ||
-        (req.headers.origin && req.headers.origin !== `http://${host}`)
+        (req.headers.origin && req.headers.origin !== browserOrigin)
       )
         throw new AppError('请求来源不匹配', 403);
       if (req.method === 'GET' && url.pathname === '/materials/api/session')
@@ -1340,6 +1390,7 @@ const server = http.createServer(async (req, res) => {
           ) {
             headers['cache-control'] = 'public, max-age=3600';
           }
+          if (teamConfig) headers['cache-control'] = 'private, no-store';
           res.writeHead(response.status, headers);
           if (response.body) {
             const stream = Readable.fromWeb(response.body);
@@ -1382,6 +1433,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === 'POST' && writes.includes(endpoint)) {
         const value = await dataClient.humanRequest(path, await body(req));
+        if (endpoint === 'sync-settings') settingsRevision++;
         if (
           ['source/config', 'source/entry-state', 'material/decision', 'people/command'].includes(
             endpoint
@@ -1395,7 +1447,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method !== 'GET') {
       if (req.headers['x-luli-session'] !== nonce) throw new AppError('页面已过期，请刷新', 403);
       const origin = req.headers.origin;
-      if (origin && origin !== `http://${host}`) throw new AppError('请求来源不匹配', 403);
+      if (origin && origin !== browserOrigin) throw new AppError('请求来源不匹配', 403);
     }
     if (req.method === 'GET' && url.pathname === '/api/backups')
       return json(res, 200, listBackups(store));
@@ -1993,7 +2045,7 @@ const server = http.createServer(async (req, res) => {
       );
       res.writeHead(200, {
         'Content-Type': file.mime || media.mime,
-        'Cache-Control': 'private, max-age=31536000, immutable',
+        'Cache-Control': teamConfig ? 'private, no-store' : 'private, max-age=31536000, immutable',
       });
       return res.end(file.bytes);
     }
@@ -2008,7 +2060,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
         'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(item.name || 'attachment')}`,
-        'Cache-Control': 'private, max-age=31536000, immutable',
+        'Cache-Control': teamConfig ? 'private, no-store' : 'private, max-age=31536000, immutable',
       });
       return res.end(file.bytes);
     }
@@ -2375,6 +2427,7 @@ const server = http.createServer(async (req, res) => {
     }
     const sharedModule = browserModuleFile(url.pathname);
     if (req.method === 'GET' && (sharedModule || Object.hasOwn(files, url.pathname))) {
+      if (url.pathname === '/access/worker.mjs') res.setHeader('Service-Worker-Allowed', '/');
       const [name, type] = sharedModule ? [sharedModule, 'text/javascript'] : files[url.pathname];
       return sendStaticAsset(req, res, sharedModule ? name : join('public', name), type);
     }
@@ -2394,6 +2447,7 @@ server.listen(port, '127.0.0.1', () => {
 async function stop() {
   if (stopping) return;
   stopping = true;
+  access.close();
   server.close();
   if (materialTimer) clearTimeout(materialTimer);
   clearInterval(removalTimer);

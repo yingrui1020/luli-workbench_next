@@ -1,6 +1,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { teamSettings } from './src/materials/sharing/feishu.mjs';
 import { startDataService } from './src/materials/store/data-service.mjs';
 import { applyLarkConfig } from './src/shared/storage-utils.mjs';
 
@@ -19,8 +20,13 @@ const legacyRoot =
   process.env.LULI_IMPORT_LEGACY === '0' || local.dataService?.importLegacy === false
     ? null
     : process.env.LULI_LEGACY_ROOT || local.dataRoot;
+const teamConfig =
+  process.env.LULI_MATERIAL_ROOT && !process.env.LULI_CONFIG_FILE ? null : teamSettings(local);
+delete process.env.LULI_FEISHU_APP_SECRET;
+delete process.env.LULI_TEAM_KEY;
 const service = await startDataService({
   root,
+  teamConfig,
   codeRoot: here,
   workbenchUrl:
     process.env.LULI_WORKBENCH_URL ||

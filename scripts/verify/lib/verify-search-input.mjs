@@ -84,12 +84,21 @@ export async function verifySearchInput(browser, base) {
     }
 
     await route('module=ontology&ontology=ops&view=review');
-    await filter.waitFor({ state: 'attached' });
-    if (!(await filter.isVisible()))
-      await filter.locator('xpath=ancestor::details[1]/summary').click();
-    await compose(filter, 'koujing', '口径');
-    assert.equal(query('filter'), '口径');
-    assert.ok(await filter.isVisible());
+    // The review bookmark now opens the pending decisions in execution history.
+    const pendingSearch = page.locator('#history-search');
+    await pendingSearch.waitFor();
+    assert.equal(query('status'), 'decision');
+    const matched = page.waitForResponse(res => {
+      const url = new URL(res.url());
+      return (
+        url.pathname === '/api/agent/batches' &&
+        url.searchParams.get('q') === '口径' &&
+        url.searchParams.get('status') === 'decision'
+      );
+    });
+    await compose(pendingSearch, 'koujing', '口径');
+    assert.ok((await matched).ok());
+    assert.ok(await pendingSearch.isVisible());
 
     await route('module=ontology&ontology=ops&view=graph');
     const graph = page.locator('#graph-search'),

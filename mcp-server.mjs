@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { frozenModelConfiguration } from './src/workbench/agents/agent-models.mjs';
 import { sourceImageView } from './src/shared/source-image-view.mjs';
 import { McpServer } from '@modelcontextprotocol/server';
@@ -7,23 +8,34 @@ import * as z from 'zod/v4';
 const port = Number(process.env.LULI_WORKBENCH_PORT || 55815);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('工作台端口无效');
 const base = `http://127.0.0.1:${port}`;
+// Explicitly configured server-side integrations only. Never forward a service credential.
+function workbenchFetch(url, options = {}) {
+  const file = process.env.LULI_WORKBENCH_SERVICE_FILE;
+  if (!file) return fetch(url, options);
+  if (new URL(url).origin !== base) throw Error('工作台地址不匹配');
+  const headers = new Headers(options.headers);
+  headers.set('Authorization', 'Bearer ' + readFileSync(file, 'utf8').trim());
+  return fetch(url, { ...options, headers, redirect: 'error' });
+}
 let cachedSession = null;
 async function fetchSession() {
-  const fast = await fetch(`${base}/api/session`, { signal: AbortSignal.timeout(5000) }).catch(
-    () => null
-  );
+  const fast = await workbenchFetch(`${base}/api/session`, {
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => null);
   if (fast?.ok) {
     cachedSession = (await fast.json()).session;
     return cachedSession;
   }
-  const bootstrap = await fetch(`${base}/api/bootstrap`, { signal: AbortSignal.timeout(10000) });
+  const bootstrap = await workbenchFetch(`${base}/api/bootstrap`, {
+    signal: AbortSignal.timeout(10000),
+  });
   if (!bootstrap.ok) throw Error('工作台连接失败');
   cachedSession = (await bootstrap.json()).session;
   return cachedSession;
 }
 async function request(path, body) {
   let nonce = body ? cachedSession || (await fetchSession()) : undefined;
-  let response = await fetch(base + path, {
+  let response = await workbenchFetch(base + path, {
     method: body ? 'POST' : 'GET',
     headers: body ? { 'Content-Type': 'application/json', 'X-Luli-Session': nonce } : {},
     body: body ? JSON.stringify(body) : undefined,
@@ -31,7 +43,7 @@ async function request(path, body) {
   });
   if (body && response.status === 403) {
     nonce = await fetchSession();
-    response = await fetch(base + path, {
+    response = await workbenchFetch(base + path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Luli-Session': nonce },
       body: JSON.stringify(body),
@@ -303,7 +315,7 @@ register(
       offset = page.nextOffset;
     } while (!media && offset !== null);
     if (!media?.asset) throw Error('该来源版本中没有可读取的原图');
-    const response = await fetch(
+    const response = await workbenchFetch(
       `${base}/api/media?source=${encodeURIComponent(args.sourceId)}&snapshot=${encodeURIComponent(media.snapshotId || page.snapshotId)}&asset=${encodeURIComponent(media.asset)}`,
       { signal: AbortSignal.timeout(15000) }
     );
