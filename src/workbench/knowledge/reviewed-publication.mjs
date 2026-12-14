@@ -86,6 +86,39 @@ export class ReviewedPublication {
       '。只调整受影响的业务范围、关键差异和知识引用。用 read_overview_knowledge(view=full,changesOnly=true) 核对新增和变化的知识，并用 save_overview_topics 登记事项。仅新增已有事项的日常明细时，沿用原正文并提交同文候选供独立核对。撤回或失效时复核相关叙述和引用。'
     );
   }
+  canResumeOverview(run, policy) {
+    if (
+      run.trigger !== 'publication' ||
+      run.revokedMaterial ||
+      run.archivedAt ||
+      run.legacy ||
+      run.previewOnly ||
+      (run.epoch || 0) !== (policy.epoch || 0)
+    )
+      return false;
+    if (policy.dirty === policy.scheduled) return true;
+    // New publications may only have added items. Finish the submitted edition
+    // if every original item is still usable at the exact same version.
+    if (
+      !run.reviewReady ||
+      run.qualityReview?.verdict !== 'running' ||
+      !(run.contract?.version >= 7) ||
+      !run.overviewInventoryVersion ||
+      run.publishedGeneration !== policy.scheduled ||
+      run.overviewSince !== policy.covered ||
+      !run.changes?.some(c => c.state === 'pending')
+    )
+      return false;
+    const key = [run.id, policy.dirty, run.attempt].join('/');
+    if (this.staleEdition === key) return false;
+    try {
+      return this.agent.overviewCorpus(run).version === run.overviewInventoryVersion;
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      this.staleEdition = key;
+      return false;
+    }
+  }
   sync(ontologyId) {
     const { store, agent } = this;
     const policy = store.publicationPolicy(ontologyId);
@@ -228,7 +261,7 @@ export class ReviewedPublication {
         next.covered = next.scheduled;
       }
     }
-    if (next.overview_run && next.dirty === next.scheduled && agent.repo.definition().enabled) {
+    if (next.overview_run && next.dirty >= next.scheduled && agent.repo.definition().enabled) {
       const interrupted = store.db
         .prepare(
           "SELECT status,json_extract(payload,'$.publicationRecovery') recovered,json_extract(payload,'$.publicationRecoveryCount') recoveryCount FROM agent_runs WHERE id=?"
@@ -237,13 +270,13 @@ export class ReviewedPublication {
       const recoveryCount = Number(interrupted?.recoveryCount || (interrupted?.recovered ? 1 : 0));
       if (interrupted?.status === 'interrupted' && recoveryCount < 5) {
         const run = agent.repo.getRun(next.overview_run);
-        if (run.trigger === 'publication' && !run.revokedMaterial && !run.archivedAt) {
+        if (this.canResumeOverview(run, next)) {
           agent.repo.updateRun(run.id, {
             status: 'queued',
             publicationRecovery: true,
             publicationRecoveryCount: recoveryCount + 1,
             nextRetryAt: null,
-            queuedAt: new Date().toISOString(),
+            queuedAt: run.queuedAt || new Date().toISOString(),
             phase: '恢复未完成的综述任务',
           });
           queueMicrotask(() => agent.pump());

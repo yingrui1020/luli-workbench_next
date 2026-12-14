@@ -19,6 +19,7 @@ export const DEFAULT_CODEX_PROVIDER = Object.freeze({
 });
 
 let extraProviders = [];
+let exclusiveProvider = null;
 const knownProviderModels = new Map();
 
 function expandHomePath(rawPath, baseDir = process.cwd()) {
@@ -67,26 +68,36 @@ function normalizeProvider(entry, baseDir) {
   });
 }
 
-export function configureCodexProviders(list = [], { baseDir = process.cwd() } = {}) {
-  knownProviderModels.clear();
-  if (!Array.isArray(list) || !list.length) {
-    extraProviders = [];
-    return configuredCodexProviders();
-  }
+export function configureCodexProviders(list = [], { baseDir = process.cwd(), only = null } = {}) {
   const seen = new Set([DEFAULT_CODEX_PROVIDER.id]);
   const next = [];
-  for (const item of list) {
+  for (const item of Array.isArray(list) ? list : []) {
     const normalized = normalizeProvider(item, baseDir);
     if (!normalized || seen.has(normalized.id)) continue;
     seen.add(normalized.id);
     next.push(normalized);
   }
-  extraProviders = next;
+  const selected = next.find(item => item.id === only);
+  if (
+    only !== null &&
+    (!selected?.modelPrefix || !selected.modelProvider || selected.authMode !== 'custom')
+  )
+    throw Error('指定的唯一模型服务不可用，请检查服务名称、模型前缀和独立配置目录');
+  exclusiveProvider = selected || null;
+  knownProviderModels.clear();
+  extraProviders = selected ? [selected] : next;
   return configuredCodexProviders();
 }
 
 export function configuredCodexProviders() {
-  return [DEFAULT_CODEX_PROVIDER, ...extraProviders];
+  return exclusiveProvider ? [exclusiveProvider] : [DEFAULT_CODEX_PROVIDER, ...extraProviders];
+}
+
+export function allowedModel(model) {
+  return (
+    !exclusiveProvider ||
+    (typeof model === 'string' && model.startsWith(exclusiveProvider.modelPrefix))
+  );
 }
 
 export function registerProviderModels(providerId, modelIds = []) {
@@ -99,6 +110,8 @@ export function registerProviderModels(providerId, modelIds = []) {
 }
 
 export function resolveCodexProvider(model) {
+  if (!allowedModel(model)) throw Error('当前工作台只允许使用指定模型服务，请检查模型设置');
+  if (exclusiveProvider) return exclusiveProvider;
   const id = typeof model === 'string' ? model.trim() : '';
   if (!id || !extraProviders.length) return DEFAULT_CODEX_PROVIDER;
   for (const provider of extraProviders) {
@@ -352,7 +365,14 @@ export async function openCodexThread(
   } = {}
 ) {
   if (ephemeral && threadId) throw Error('后台会话只能在当前连接中继续');
-  const route = provider || resolveCodexProvider(model);
+  const route = exclusiveProvider
+    ? resolveCodexProvider(model)
+    : provider || resolveCodexProvider(model);
+  if (
+    exclusiveProvider &&
+    ((provider && provider !== route) || (rpc.codexHome && rpc.codexHome !== route.codexHome))
+  )
+    throw Error('当前工作台不允许切换模型服务');
   rpc.configureProvider?.(route);
   await rpc.initialize();
   if (route.authMode === 'chatgpt') {

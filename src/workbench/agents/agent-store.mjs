@@ -28,6 +28,7 @@ import {
   initialModelDefaults,
   effectiveModelDefinition,
   frozenModelConfiguration,
+  migrateRestrictedModels,
   resolveDirectoryModel,
 } from './agent-models.mjs';
 
@@ -1074,6 +1075,35 @@ export class AgentRepository {
     }
     return result;
   }
+  prepareQueuedModels(run, priorRun) {
+    if (
+      run.status !== 'queued' ||
+      !run.definition ||
+      run.legacy ||
+      run.revokedMaterial ||
+      run.archivedAt
+    )
+      return run;
+    const previous = run.providerMigration?.models || frozenModelConfiguration(run.definition);
+    const models = migrateRestrictedModels(previous, () => this.modelDefaults());
+    if (!models) return run;
+    const providerMigration = { at: now(), attempt: run.attempt, previous, models };
+    const retryLogin =
+      priorRun?.status === 'failed' &&
+      priorRun.queuedAt &&
+      priorRun.error === '请先在本机 Codex 登录 ChatGPT 账号';
+    const saved = this.updateRun(run.id, {
+      providerMigration,
+      ...(retryLogin ? { queuedAt: priorRun.queuedAt } : {}),
+    });
+    this.log(
+      run.id,
+      'model-migration',
+      '原模型服务已停用，后续改用工作台指定服务，保留已完成的进度',
+      providerMigration
+    );
+    return saved;
+  }
   updateRun(id, patch) {
     const current = this.getRun(id, { includeSnapshot: false });
     const status = patch.status || current.status;
@@ -1127,13 +1157,16 @@ export class AgentRepository {
     } else {
       snapshot = this.#getCachedSnapshot(id);
     }
-    return {
+    const saved = {
       ...(snapshot ? { ...snapshot, ...payload } : payload),
       id,
       status,
       createdAt: current.createdAt,
       updatedAt,
     };
+    return status === 'queued' && status !== current.status
+      ? this.prepareQueuedModels(saved, current)
+      : saved;
   }
   listRuns({
     ontologyId = null,

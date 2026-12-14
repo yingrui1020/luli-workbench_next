@@ -108,7 +108,9 @@ export function modelSettingsView(state) {
       ? `已接入来源：${okProviders.map(item => item.label).join('、')}`
       : okProviders.length === 1 && okProviders[0].id !== 'chatgpt'
         ? `当前来源：${okProviders[0].label}`
-        : 'Codex · ChatGPT 订阅';
+        : okProviders.length
+          ? 'Codex · ChatGPT 订阅'
+          : '正在核对模型来源';
   const warningLine = catalog?.warnings?.length
     ? `<p class="small muted agent-model-warning" role="status">部分模型来源暂不可用：${e(catalog.warnings.join('；'))}</p>`
     : '';
@@ -129,7 +131,7 @@ export function modelSettingsView(state) {
             )
             .join(
               ''
-            )}</div><p class="agent-settings-note">保存后用于新任务。正在执行、排队及继续执行的任务保留启动时的配置。</p></section>
+            )}</div><p class="agent-settings-note">${catalog?.exclusive ? '工作台只使用上方指定的模型服务。旧任务续跑时，已停用的模型会换成对应的默认模型，已完成的进度保留。' : '保存后用于新任务。正在执行、排队及继续执行的任务保留启动时的配置。'}</p></section>
     <div class="agent-model-current"><h3>各 Agent 生效总览</h3><span class="small muted">单独设置优先于统一默认</span></div><section class="agent-model-panel">${effectiveTable(snapshot)}</section>`
     }
     <details class="agent-model-scope"><summary>哪些服务使用这里的模型？</summary><dl><dt>工作台启动的 Agent</dt><dd>使用统一默认或单独设置。执行和审查分别记录实际模型。</dd><dt>来源采集、标题获取</dt><dd>通过接口与采集程序完成，不使用这里的生成模型。</dd><dt>外部 Codex 会话</dt><dd>模型由该会话决定。通过 MCP 启动工作台任务时，任务使用这里的设置。</dd><dt>转写与声纹识别</dt><dd>使用专门的语音能力，在对应服务中管理。</dd></dl></details></div>

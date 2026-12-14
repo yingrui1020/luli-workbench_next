@@ -1852,7 +1852,7 @@ export class KnowledgeAgent extends AgentRuntime {
           review: request.target,
         },
       };
-      return this.reviewer(this, { ...current, definition }, control);
+      return this.reviewer(this, { ...current, definition, providerMigration: null }, control);
     }
   }
 

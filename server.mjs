@@ -79,8 +79,11 @@ const configRoot = dirname(configFile);
 const local = existsSync(configFile) ? JSON.parse(readFileSync(configFile, 'utf8')) : {};
 applyLarkConfig(local);
 const isolatedDataRoot = Boolean(process.env.LULI_DATA_ROOT && !process.env.LULI_CONFIG_FILE);
-if (!isolatedDataRoot && Array.isArray(local.modelProviders)) {
-  configureCodexProviders(local.modelProviders, { baseDir: configRoot });
+if (!isolatedDataRoot) {
+  configureCodexProviders(local.modelProviders, {
+    baseDir: configRoot,
+    only: local.exclusiveModelProvider,
+  });
 }
 const root = dataDirectory(process.env.LULI_DATA_ROOT || local.dataRoot, here);
 const materialConsumption =

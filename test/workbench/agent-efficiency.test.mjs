@@ -93,6 +93,19 @@ test('自动综述只沿用未变、已读且逐条无异议的归属，正文�
   assert.equal(audit().verified, 0);
   const changed = { ...run, epoch: 2, overviewCarry: null, overviewTopicWork: null };
   assert.deepEqual(carryOverview(repo, changed, corpus, []), []);
+  db.exec(`UPDATE agent_runs SET status='interrupted',
+    payload=json_set(payload,'$.reviewReady',1,'$.qualityReview',json('{"verdict":"running"}'))`);
+  Object.assign(prior, {
+    status: 'interrupted',
+    reviewReady: true,
+    qualityReview: { verdict: 'running' },
+  });
+  const resumed = { ...run, overviewCarry: null, overviewTopicWork: null };
+  assert.deepEqual(
+    carryOverview(repo, resumed, corpus, current).flatMap(g => g.claimIds),
+    ['edited', 'ok']
+  );
+  assert.equal(resumed.qualityReview, undefined);
 });
 
 test('综述一次提示所有错配标题和引用，按原序号找缺口', () => {

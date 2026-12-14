@@ -54,7 +54,9 @@ export function carryOverview(repo, run, corpus, current) {
   const marker = { inventory: corpus.version, read: 0, assigned: 0, checked: 0 };
   const row = repo.db
     .prepare(
-      `SELECT id FROM agent_runs WHERE ontology=? AND status='partial'
+      `SELECT id FROM agent_runs WHERE ontology=? AND (status='partial' OR
+        (status='interrupted' AND json_extract(payload,'$.reviewReady')=1
+          AND json_extract(payload,'$.qualityReview.verdict')='running'))
     AND created_at<? AND json_extract(payload,'$.taskType')='overview'
     AND json_extract(payload,'$.trigger')='publication'
     AND json_extract(payload,'$.overviewSince')=? ORDER BY created_at DESC LIMIT 1`
@@ -69,7 +71,10 @@ export function carryOverview(repo, run, corpus, current) {
     old.revokedMaterial ||
     old.previewOnly ||
     old.epoch !== run.epoch ||
-    old.qualityReview?.verdict !== 'changes_requested' ||
+    !(
+      old.qualityReview?.verdict === 'changes_requested' ||
+      (old.status === 'interrupted' && old.reviewReady && old.qualityReview?.verdict === 'running')
+    ) ||
     !old.overviewInventoryVersion ||
     !old.overviewTopicWork?.length ||
     !old.publishedGeneration ||

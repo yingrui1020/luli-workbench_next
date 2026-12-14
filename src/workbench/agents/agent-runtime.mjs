@@ -535,7 +535,7 @@ export class AgentRuntime {
           }
           const run = this.nextRunnable();
           if (!run) break;
-          const worker = this.execute(run)
+          const worker = this.execute(this.repo.prepareQueuedModels(run))
             .then(() => this.orchestrator?.runFinished(run.id))
             .finally(() => this.workers.delete(worker));
           this.workers.add(worker);

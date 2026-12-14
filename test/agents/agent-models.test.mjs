@@ -512,3 +512,110 @@ test('custom local model providers aggregate into catalog, group UI options, and
   assert.match(inputsHtml, /<optgroup label="本地网关">/);
   assert.match(inputsHtml, /value="gw\/demo-fast" selected/);
 });
+
+const isolated = {
+  id: 'gateway',
+  authMode: 'custom',
+  modelPrefix: 'gw/',
+  modelProvider: 'local_gateway',
+  codexHome: '/tmp/luli-isolated-gateway',
+  label: '指定模型服务',
+};
+
+test('指定服务独占模型目录和连接，不探测个人账号，缺失或错误配置不回退', async t => {
+  t.after(() => configureCodexProviders([]));
+  const [personal] = configureCodexProviders([]);
+  const only = { only: isolated.id };
+  for (const invalid of [
+    [],
+    [{ ...isolated, enabled: false }],
+    [{ ...isolated, modelPrefix: '' }],
+    [{ ...isolated, authMode: 'chatgpt' }],
+  ]) {
+    assert.throws(() => configureCodexProviders(invalid, only), /唯一模型服务/);
+  }
+  const [provider] = configureCodexProviders([isolated], only);
+  const calls = [];
+  const rpc = {
+    configureProvider(value) {
+      assert.equal(value, provider);
+    },
+    initialize: async () => calls.push('init'),
+    close: async () => {},
+    request: async (method, params) => {
+      calls.push(method);
+      if (method === 'model/list')
+        return { data: [{ id: 'gw/extract' }, { id: 'gw/check' }, { id: 'personal' }] };
+      if (method === 'thread/start') {
+        assert.equal(params.modelProvider, 'local_gateway');
+        return { thread: { id: 'test' }, model: params.model };
+      }
+      if (method === 'config/read') return { config: {} };
+      throw Error(method);
+    },
+  };
+  for (const options of [{ model: 'personal' }, {}, { model: 'gw/check', provider: personal }]) {
+    await assert.rejects(openCodexThread(rpc, options), /模型服务/);
+  }
+  assert.deepEqual(calls, []);
+  const data = await readModelCatalog({
+    providers: [personal],
+    rpcFactory: ({ codexHome }) => {
+      assert.equal(codexHome, isolated.codexHome);
+      return rpc;
+    },
+  });
+  assert.equal(data.exclusive, true);
+  assert.deepEqual(
+    data.models.map(m => m.id),
+    ['gw/extract', 'gw/check']
+  );
+  assert.equal((await openOntologyThread(rpc, pair('gw/check', 'high'))).model, 'gw/check');
+  await assert.rejects(openOntologyThread(rpc, pair('gw/missing', 'high')), /不可用/);
+  assert.equal(calls.includes('account/read'), false);
+  assert.equal(calls.filter(c => c === 'thread/start').length, 1);
+});
+
+test('旧任务切换到唯一服务后保留原记录、已获准角色、候选和审查进度，重复排队不跟随新默认值', t => {
+  t.after(() => configureCodexProviders([]));
+  const { repo, store } = setup(t);
+  const run = repo.createRun({ ontologyId: 'ops', requestId: 'old-failed' });
+  repo.updateRun(run.id, {
+    status: 'failed',
+    error: '旧账号未登录',
+    attempt: 4,
+    reviewChunkProgress: { done: 3 },
+    changes: [{ proposalId: 'p1' }],
+  });
+  repo.saveModelDefaults({
+    expectedVersion: 1,
+    execute: pair('gw/extract', 'high'),
+    review: pair('gw/check', 'high'),
+  });
+  const waiting = repo.createRun({ ontologyId: 'ops', requestId: 'old-queued' });
+  repo.updateRun(waiting.id, {
+    definition: { model: 'gw/special', effort: 'low', reviewModel: 'old', reviewEffort: 'high' },
+  });
+  configureCodexProviders([isolated], { only: isolated.id });
+  const resumed = repo.updateRun(run.id, { status: 'queued', attempt: 5 });
+  assert.deepEqual(resumed.definition, run.definition);
+  assert.deepEqual(modelForRun(resumed), pair('gw/extract', 'high'));
+  assert.deepEqual(modelForRun(resumed, 'review'), pair('gw/check', 'high'));
+  assert.equal(resumed.providerMigration.attempt, 5);
+  assert.equal(resumed.reviewChunkProgress.done, 3);
+  assert.equal(resumed.changes[0].proposalId, 'p1');
+  const mixed = repo.prepareQueuedModels(repo.getRun(waiting.id));
+  assert.equal(modelForRun(mixed).model, 'gw/special');
+  assert.equal(modelForRun(mixed, 'review').model, 'gw/check');
+  repo.saveModelDefaults({ expectedVersion: 2, execute: pair('gw/new'), review: pair('gw/other') });
+  repo.updateRun(run.id, { status: 'running' });
+  repo.updateRun(run.id, { status: 'interrupted' });
+  const again = repo.updateRun(run.id, { status: 'queued' });
+  assert.deepEqual(again.providerMigration, resumed.providerMigration);
+  assert.equal(
+    store.db
+      .prepare("SELECT count(*) n FROM agent_run_events WHERE run_id=? AND type='model-migration'")
+      .get(run.id).n,
+    1
+  );
+});

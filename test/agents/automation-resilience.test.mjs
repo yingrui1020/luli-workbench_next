@@ -413,20 +413,77 @@ test('BatchOrchestrator recover re-queues interrupted extraction runs but skips 
     sourceIds: ['doc-1'],
     trigger: 'manual',
   });
-  const pubRun = agent.repo.createRun({
-    ontologyId: 'ops',
-    taskType: 'overview',
-    overviewRepair: true,
-    trigger: 'publication',
-  });
+  store.setPublicationPolicy('ops', false, true);
+  const pubRun = agent.repo.createRun(
+    { ontologyId: 'ops', taskType: 'overview', overviewRepair: true },
+    { trigger: 'publication', publishedGeneration: 7, overviewSince: 2 }
+  );
   agent.repo.updateRun(extRun.id, { status: 'running' });
   agent.repo.updateRun(extRun.id, { status: 'interrupted' });
   agent.repo.updateRun(pubRun.id, { status: 'running' });
   agent.repo.updateRun(pubRun.id, { status: 'interrupted' });
+  const batch = agent.repo.createBatch({
+    ontologyId: 'ops',
+    epoch: extRun.epoch || 0,
+    status: 'partial',
+  });
+  const retry = (requestId, patch = {}) => {
+    const run = agent.repo.createRun({
+      ontologyId: 'ops',
+      taskType: 'extract',
+      sourceIds: ['doc-1'],
+      requestId,
+    });
+    agent.repo.updateRun(run.id, {
+      status: 'running',
+      batchId: batch.id,
+      repairRound: 3,
+      attempt: 4,
+      queuedAt: batch.updatedAt,
+      autoRecoveryCount: 7,
+      reviewReady: true,
+      reviewChunkProgress: { done: 3 },
+      ...patch,
+    });
+    return agent.repo.updateRun(run.id, { status: 'interrupted' });
+  };
+  const repair = retry('repair'),
+    stale = retry('before', { queuedAt: '2000-01-01T00:00:00Z' }),
+    capped = retry('max', { repairRecovery: { attempt: 4, count: 5 } }),
+    revoked = retry('revoked', { revokedMaterial: true });
+  agent.pump = async () => {};
   const orchestrator = new BatchOrchestrator(agent, { recover: false });
   orchestrator.recover();
   assert.equal(agent.repo.getRun(extRun.id).status, 'queued');
   assert.equal(agent.repo.getRun(pubRun.id).status, 'interrupted');
+  const recovered = agent.repo.getRun(repair.id);
+  assert.equal(recovered.status, 'queued');
+  assert.equal(recovered.queuedAt, repair.queuedAt);
+  assert.equal(recovered.reviewChunkProgress.done, 3);
+  assert.deepEqual(recovered.repairRecovery, { attempt: 4, count: 1 });
+  assert.equal(agent.repo.getBatch(batch.id).status, 'partial');
+  for (const skipped of [stale, capped, revoked])
+    assert.equal(agent.repo.getRun(skipped.id).status, 'interrupted');
+  const publisher = new ReviewedPublication(store, agent);
+  const policy = { dirty: 8, scheduled: 7, covered: 2, epoch: pubRun.epoch || 0 };
+  const submitted = {
+    ...pubRun,
+    reviewReady: true,
+    qualityReview: { verdict: 'running' },
+    publishedGeneration: 7,
+    overviewSince: 2,
+    overviewInventoryVersion: 'exact',
+    contract: { version: 7 },
+    changes: [{ state: 'pending' }],
+  };
+  agent.overviewCorpus = () => ({ version: 'exact' });
+  assert.equal(publisher.canResumeOverview(submitted, policy), true);
+  assert.equal(publisher.canResumeOverview({ ...submitted, revokedMaterial: true }, policy), false);
+  assert.equal(publisher.canResumeOverview({ ...submitted, reviewReady: false }, policy), false);
+  agent.overviewCorpus = () => {
+    throw Object.assign(Error('已变化'), { status: 409 });
+  };
+  assert.equal(publisher.canResumeOverview(submitted, policy), false);
 });
 
 test('agent.control stop transitions waiting runs to stopped so stale waiting runs can unblock lanes', async t => {

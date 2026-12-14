@@ -1,5 +1,6 @@
 import {
   CodexRpc,
+  allowedModel,
   DEFAULT_CODEX_PROVIDER,
   configuredCodexProviders,
   listCodexModels,
@@ -27,7 +28,7 @@ async function readProviderCatalog(source, { cwd, rpcFactory, multi = false }) {
       page = await listCodexModels(rpc);
     for (const item of page.data) {
       const id = item.model || item.id;
-      if (!id) continue;
+      if (!id || !allowedModel(id)) continue;
       let efforts = (item.supportedReasoningEfforts || [])
         .map(entry => entry.reasoningEffort)
         .filter(effort => MODEL_EFFORTS.includes(effort));
@@ -79,8 +80,13 @@ export async function readModelCatalog({
   rpcFactory = options => new CodexRpc(options),
   providers = configuredCodexProviders(),
 } = {}) {
+  const configured = configuredCodexProviders();
   const activeProviders =
-    Array.isArray(providers) && providers.length ? providers : [DEFAULT_CODEX_PROVIDER];
+    configured.length === 1 && configured[0].authMode === 'custom'
+      ? configured
+      : Array.isArray(providers) && providers.length
+        ? providers
+        : configured;
   if (activeProviders.length === 1) {
     const source = activeProviders[0];
     const items = await readProviderCatalog(source, { cwd, rpcFactory, multi: false });
@@ -88,6 +94,7 @@ export async function readModelCatalog({
       models: items,
       checkedAt: new Date().toISOString(),
       provider: source.id === DEFAULT_CODEX_PROVIDER.id ? 'codex-chatgpt' : source.id,
+      ...(source.authMode === 'custom' ? { exclusive: true } : {}),
       providers: [{ id: source.id, label: source.label, status: 'ok', count: items.length }],
     };
   }
@@ -179,7 +186,8 @@ export class AgentModelService {
     for (const pair of pairs) {
       const clean = modelPair(pair),
         model = catalog.models.find(value => value.id === clean.model);
-      if (!model) throw new AppError(`模型 ${clean.model} 当前不可用，请重新选择`);
+      if (!model || !allowedModel(clean.model))
+        throw new AppError(`模型 ${clean.model} 当前不可用，请重新选择`);
       if (!model.efforts.includes(clean.effort))
         throw new AppError(`${clean.model} 不支持 ${clean.effort} 推理强度，请重新选择`);
     }
@@ -225,6 +233,7 @@ export class AgentModelService {
         model: patch.model ?? current.model,
         effort: patch.effort ?? current.effort,
       });
+      if (!allowedModel(pair.model)) throw new AppError('请选择当前工作台允许的模型');
       try {
         await this.validate([pair]);
       } catch (error) {

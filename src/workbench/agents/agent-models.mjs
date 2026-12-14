@@ -1,4 +1,5 @@
 import { AppError } from '../../shared/storage-utils.mjs';
+import { allowedModel } from '../../clients/codex-client.mjs';
 import { DEFAULT_MODEL, DEFAULT_EFFORT } from './agent-contracts.mjs';
 
 export const MODEL_ROLES = ['execute', 'review'];
@@ -70,8 +71,7 @@ export function effectiveModelDefinition(definition, defaults, executeDefaultRol
     reviewEffort: selection.review.effort,
   };
 }
-// Legacy runs must keep their original settings, including an unspecified value.
-// Never resolve a historical or resumed run against today's defaults.
+// This is always the original selection, even after a provider is retired.
 export function frozenModelConfiguration(definition) {
   return (
     definition.modelConfiguration || {
@@ -89,8 +89,21 @@ export function frozenModelConfiguration(definition) {
     }
   );
 }
+// Ordinary settings changes never affect a queued or resumed task. An explicit
+// provider restriction can retire either role. Keep any still-allowed choice.
+export function migrateRestrictedModels(configuration, defaults) {
+  const retired = MODEL_ROLES.filter(role => !allowedModel(configuration[role]?.model));
+  if (!retired.length) return null;
+  const replacements = defaults();
+  if (retired.some(role => !allowedModel(replacements[role]?.model))) return null;
+  const next = { ...configuration, defaultsVersion: replacements.version };
+  for (const role of retired) next[role] = { ...modelPair(replacements[role]), source: 'default' };
+  return next;
+}
+
 export function modelForRun(run, role = 'execute') {
   if (!MODEL_ROLES.includes(role)) throw new AppError('模型职责无效');
-  const { model, effort } = frozenModelConfiguration(run.definition)[role];
+  const { model, effort } = (run.providerMigration?.models ||
+    frozenModelConfiguration(run.definition))[role];
   return { model, effort };
 }

@@ -189,17 +189,43 @@ export class BatchOrchestrator {
       if (recoveredIds.has(id)) continue;
       const run = this.repo.getRun(id);
       if (
-        run.batchId ||
         run.trigger === 'publication' ||
         run.taskType === 'overview' ||
         run.mode === 'overview' ||
         run.agent === 'ontology-overview' ||
-        run.agent === 'overview' ||
-        (run.autoRecoveryCount || 0) >= 5
+        run.agent === 'overview'
       )
         continue;
       const ontology = this.store.snapshot.records.find(record => record.id === run.ontologyId);
       if (!ontology || (ontology.epoch || 0) !== (run.epoch || 0)) continue;
+      // A user may resume a single lane after its batch has finished. Recover
+      // that attempt in its original queue position without reopening siblings.
+      if (run.batchId) {
+        const count = run.repairRecovery?.attempt === run.attempt ? run.repairRecovery.count : 0;
+        if (
+          run.taskType !== 'extract' ||
+          !run.repairRound ||
+          count >= 5 ||
+          !this.repo.definition().enabled
+        )
+          continue;
+        const closed = this.repo.db
+          .prepare(
+            "SELECT 1 FROM agent_batches WHERE id=? AND ontology=? AND status IN ('partial','completed') AND json_extract(payload,'$.deletedAt') IS NULL"
+          )
+          .get(run.batchId, run.ontologyId);
+        if (!closed || !this.canStart(run)) continue;
+        try {
+          this.repo.ensureScope(run.ontologyId, run.sourceIds);
+        } catch {
+          continue;
+        }
+        const repairRecovery = { attempt: run.attempt, count: count + 1 };
+        this.repo.updateRun(id, { status: 'queued', phase: '恢复单项返工与审查', repairRecovery });
+        this.repo.log(id, 'recovery', '保留原排队顺序，继续单项返工与审查', repairRecovery);
+        continue;
+      }
+      if ((run.autoRecoveryCount || 0) >= 5) continue;
       this.repo.updateRun(id, {
         status: 'queued',
         phase: '服务重启后自动恢复',
