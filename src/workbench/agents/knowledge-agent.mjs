@@ -18,7 +18,7 @@ import {
 } from '../../people/organization-scope.mjs';
 import { manualOntology, assessedClaims } from '../knowledge/ontology-governance.mjs';
 import { reviewCandidates } from './agent-reviewer.mjs';
-import { overviewSkillPath } from './agent-contracts.mjs';
+import { candidateFingerprint, overviewSkillPath } from './agent-contracts.mjs';
 import { changedOverviewIds } from '../knowledge/reviewed-publication.mjs';
 import { taskReadingContext, readingReferences } from '../knowledge/reading-context.mjs';
 import { topicReviewQueue } from '../knowledge/overview-topic-review.mjs';
@@ -659,17 +659,97 @@ export class KnowledgeAgent extends AgentRuntime {
     }
   }
 
+  async requestReviewSwitch(run, input) {
+    const active = this.controls.get(run.id);
+    const review = run.qualityReview;
+    const target = modelForRun(run);
+    const previous = modelForRun(run, 'review');
+    const lastRetry = this.repo.db
+      .prepare(
+        "SELECT json_extract(payload,'$.code') code,json_extract(payload,'$.reason') reason FROM agent_run_events WHERE run_id=? AND type='retry' ORDER BY id DESC LIMIT 1"
+      )
+      .get(run.id);
+    if (
+      !active?.session ||
+      active.stopped ||
+      active.reviewSwitch ||
+      this.closed ||
+      run.status !== 'running' ||
+      !run.reviewReady ||
+      review?.verdict !== 'running' ||
+      !review.threadId ||
+      input.expectedThreadId !== review.threadId ||
+      !target.model ||
+      target.model !== input.expectedModel ||
+      previous.model === target.model ||
+      previous.model !== review.model ||
+      run.connectionRetries !== 1 ||
+      !(
+        lastRetry?.code === 'TURN_IDLE' ||
+        (!lastRetry?.code && /^模型连续 \d+ 分钟无进展$/.test(lastRetry?.reason))
+      )
+    )
+      throw new AppError('只能为超时重连后仍在等待的当前审查会话更换一次模型', 409);
+    const candidates = pendingCandidates(this, run);
+    if (
+      !candidates.length ||
+      !review.startedAt ||
+      this.repo.db
+        .prepare(
+          "SELECT 1 FROM agent_run_events WHERE run_id=? AND created_at>=? AND type IN ('tool','message','overview-topic-check') LIMIT 1"
+        )
+        .get(run.id, review.startedAt)
+    )
+      throw new AppError('审查已有进展或候选已更新，保留当前会话', 409);
+    this.repo.ensureScope(run.ontologyId, run.sourceIds);
+    if (!this.repo.definition().enabled) throw new AppError('Agent 已停用');
+    // The request lives on this worker only, never in the saved definition or the job queue.
+    const request = {
+      threadId: review.threadId,
+      fingerprint: candidateFingerprint(candidates),
+      target,
+    };
+    active.reviewSwitch = request;
+    this.repo.log(
+      run.id,
+      'review-switch',
+      '本轮超时重连后仍无进展，申请用原执行模型新建独立审查会话',
+      {
+        threadId: review.threadId,
+        previous,
+        target,
+      }
+    );
+    const session = active.session;
+    const disconnect = () => {
+      if (active.session === session && !active.stopped)
+        active.rpc?.fail(Error('本轮审查已请求更换会话'));
+    };
+    // An acknowledged interrupt need not be followed by a completion event.
+    setTimeout(disconnect, 3000).unref();
+    await session.interrupt().catch(disconnect);
+    return this.repo.getRun(run.id);
+  }
+
   async control(id, input) {
     let run = this.repo.getRun(id);
-    if (['continue', 'instruct', 'review-partial'].includes(input.action) && run.revokedMaterial)
+    const switchReview = input.action === 'switch-stalled-review';
+    if (
+      (switchReview || ['continue', 'instruct', 'review-partial'].includes(input.action)) &&
+      run.revokedMaterial
+    )
       throw new AppError('本轮使用的材料已撤销，请新建提炼任务', 409);
     if (
-      ['continue', 'review-partial'].includes(input.action) &&
+      (switchReview || ['continue', 'review-partial'].includes(input.action)) &&
       (run.legacy ||
         (run.epoch || 0) !==
           (this.store.snapshot.records.find(r => r.id === run.ontologyId)?.epoch || 0))
     )
       throw new AppError('这次任务属于已重建的试验架构，请新建任务');
+    if (switchReview) {
+      if (run.archivedAt) throw new AppError('已归档任务不能复审', 409);
+      return this.requestReviewSwitch(run, input);
+    }
     if (input.action === 'stop' && run.batchId && this.orchestrator && !input._fromBatch) {
       this.orchestrator.stopLaneForRun(run.batchId, id);
     }
@@ -1591,7 +1671,7 @@ export class KnowledgeAgent extends AgentRuntime {
           retry = fresh.connectionRetries || 0;
         const stalled = error.code === 'TURN_IDLE';
         const maxRetries = stalled ? 1 : this.hasInjectedExecutor ? 3 : 8;
-        if (transientConnection(error) && retry < maxRetries) {
+        if (!control.reviewSwitch && transientConnection(error) && retry < maxRetries) {
           const rateLimited = isRateLimitError(error);
           const throttleState = this.adaptive.recordThrottle({
             ceiling: this.concurrencyLimit(),
@@ -1622,6 +1702,7 @@ export class KnowledgeAgent extends AgentRuntime {
               : '进度已保留，退避后自动重连',
             {
               retry: retry + 1,
+              ...(stalled ? { code: 'TURN_IDLE' } : {}),
               rateLimited,
               backoffMs,
               effectiveConcurrency: throttleState.effective,
@@ -1637,8 +1718,12 @@ export class KnowledgeAgent extends AgentRuntime {
         }
         update({
           status: 'failed',
-          phase: stalled ? '审查重连后仍无响应，进度已保留' : '执行未完成，进度已保留',
-          ...(stalled && {
+          phase: control.reviewSwitch
+            ? '本次独立复审未完成，进度已保留'
+            : stalled
+              ? '审查重连后仍无响应，进度已保留'
+              : '执行未完成，进度已保留',
+          ...((stalled || control.reviewSwitch) && {
             reviewReady: true,
             qualityReview: {
               ...fresh.qualityReview,
@@ -1660,6 +1745,45 @@ export class KnowledgeAgent extends AgentRuntime {
     }
   }
 
+  async reviewCurrentCandidates(run, control) {
+    try {
+      return await this.reviewer(this, run, control);
+    } catch (error) {
+      const request = control.reviewSwitch;
+      if (!request || control.stopped || this.closed) throw error;
+      // The old session has closed. Recheck the exact job and proposals before spending a turn.
+      const current = this.repo.getRun(run.id);
+      if (
+        current.status !== 'running' ||
+        current.legacy ||
+        current.archivedAt ||
+        current.revokedMaterial ||
+        !current.reviewReady ||
+        current.qualityReview?.threadId !== request.threadId ||
+        current.qualityReview.verdict !== 'running' ||
+        (this.store.snapshot.records.find(r => r.id === run.ontologyId)?.epoch || 0) !==
+          (current.epoch || 0) ||
+        candidateFingerprint(pendingCandidates(this, current)) !== request.fingerprint
+      )
+        throw new AppError('候选或审查状态已变化，本次未切换模型', 409);
+      this.repo.ensureScope(current.ontologyId, current.sourceIds);
+      if (!this.repo.definition().enabled) throw new AppError('Agent 已停用');
+      this.repo.log(run.id, 'review-restart', '本轮改用原执行模型独立复审，后续任务沿用原配置', {
+        previousThreadId: request.threadId,
+        ...request.target,
+      });
+      const definition = {
+        ...current.definition,
+        modelConfiguration: {
+          ...current.definition.modelConfiguration,
+          execute: modelForRun(current),
+          review: request.target,
+        },
+      };
+      return this.reviewer(this, { ...current, definition }, control);
+    }
+  }
+
   async finishReview(run, control, update) {
     update({ phase: '独立审查候选成果' });
     let qualityReview;
@@ -1673,7 +1797,7 @@ export class KnowledgeAgent extends AgentRuntime {
     try {
       qualityReview =
         reviewer.enabled && inScope
-          ? await this.reviewer(this, run, control)
+          ? await this.reviewCurrentCandidates(run, control)
           : {
               verdict: 'error',
               summary: reviewer.enabled

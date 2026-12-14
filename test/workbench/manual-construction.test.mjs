@@ -23,6 +23,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { KnowledgeStore } from '../../src/workbench/knowledge/knowledge-store.mjs';
 import { AgentRepository, DEFAULT_AGENT } from '../../src/workbench/agents/agent-store.mjs';
+import { modelForRun } from '../../src/workbench/agents/agent-models.mjs';
 import {
   closedSelection,
   validateTargets,
@@ -666,6 +667,94 @@ test('a silent reviewer reconnects once without redoing extraction or losing the
   assert.equal(failed.changes.length, 1);
   assert.equal(failed.changes[0].proposalId, queued.changes[0].proposalId);
   assert.match(failed.phase, /重连后仍无响应/);
+});
+
+test('仅在原审查超时重连且无进展时，允许指定当前会话改用原执行模型独立复审一次', async t => {
+  const { store, topic } = setup(t),
+    sources = new SourceService(store, { codeRoot });
+  const started = Promise.withResolvers(),
+    wait = Promise.withResolvers();
+  const models = [];
+  let executions = 0;
+  const agent = new KnowledgeAgent(store, sources, {
+    codeRoot,
+    automatic: false,
+    executor: async ({ tool }) => {
+      executions++;
+      await tool('read_source', { sourceId: 'doc' });
+      await tool('submit_changes', { records: [topic], reason: '新增候选' });
+      return tool('finish', {
+        summary: '已核对',
+        sourceCoverage: [{ sourceId: 'doc', summary: '范围已核对' }],
+      });
+    },
+    reviewer: async (a, run, control) => {
+      const { model } = modelForRun(run, 'review');
+      models.push(model);
+      if (models.length === 1)
+        throw Object.assign(Error('模型连续 45 分钟无进展'), { code: 'TURN_IDLE', status: 504 });
+      if (models.length === 2) {
+        a.repo.updateRun(run.id, {
+          qualityReview: {
+            verdict: 'running',
+            model,
+            startedAt: new Date().toISOString(),
+            threadId: 'silent',
+          },
+        });
+        control.session = { interrupt: async () => wait.reject(Error('任务已停止')) };
+        started.resolve();
+        return wait.promise;
+      }
+      return {
+        verdict: 'passed',
+        summary: '已独立核对',
+        threadId: 'new-review',
+        model,
+        findings: [],
+      };
+    },
+  });
+  t.after(async () => {
+    await agent.close();
+    await sources.close();
+  });
+  agent.schedulePump = () => {};
+  const original = agent.withReviewer(
+    agent.repo.createRun({ ontologyId: 'ops', sourceIds: ['doc'] })
+  );
+  const selection = {
+    execute: { model: 'writer', effort: 'high' },
+    review: { model: 'reviewer', effort: 'medium' },
+  };
+  const run = agent.repo.updateRun(original.id, {
+    definition: { ...original.definition, modelConfiguration: selection },
+  });
+  const request = {
+    action: 'switch-stalled-review',
+    expectedThreadId: 'silent',
+    expectedModel: 'writer',
+  };
+  await assert.rejects(agent.control(run.id, request), /超时重连/);
+  await agent.execute(run);
+  const retry = agent.execute(agent.repo.getRun(run.id));
+  await started.promise;
+  await assert.rejects(agent.control(run.id, { ...request, expectedThreadId: 'old' }), /超时重连/);
+  await assert.rejects(
+    agent.control(run.id, { ...request, expectedModel: 'external' }),
+    /超时重连/
+  );
+  await agent.control(run.id, request);
+  await retry;
+  const after = agent.repo.getRun(run.id);
+  assert.equal(after.status, 'completed');
+  assert.equal(executions, 1);
+  assert.deepEqual(models, ['reviewer', 'reviewer', 'writer']);
+  assert.equal(after.qualityReview.threadId, 'new-review');
+  assert.equal(after.qualityReview.model, 'writer');
+  assert.deepEqual(after.definition.modelConfiguration, selection);
+  assert.equal(modelForRun(after, 'review').model, 'reviewer');
+  await assert.rejects(agent.control(run.id, request), /超时重连/);
 });
 
 test('repair, independent re-review and metering preserve the original job', async t => {
