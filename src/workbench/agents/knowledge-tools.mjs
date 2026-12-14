@@ -72,9 +72,12 @@ export const KNOWLEDGE_TOOLS = [
   ),
   tool(
     'read_overview_knowledge',
-    '分页读取知识和范围。full 为正文；titles 为题名；topics 为已登记事项，corrections 返回仍需修正的逐条审查意见，topic 可限定一项；unassigned 查未归属，changesOnly 查变化，numbers 指定知识。旧版问答用 questions。',
+    '分页读取知识和范围。撰写时用 pending 从 0 读剩余必读和待归类正文，sections 查准确分项名及可引用序号示例，full 为正文；titles 为题名；topics 为已登记事项，corrections 返回仍需修正的逐条审查意见，topic 可限定一项；unassigned 查未归属，changesOnly 查变化，numbers 指定知识。旧版问答用 questions。',
     {
-      view: { type: 'string', enum: ['full', 'titles', 'questions', 'topics', 'corrections'] },
+      view: {
+        type: 'string',
+        enum: ['full', 'titles', 'questions', 'topics', 'corrections', 'pending', 'sections'],
+      },
       offset: integer,
       topic: string,
       question: string,

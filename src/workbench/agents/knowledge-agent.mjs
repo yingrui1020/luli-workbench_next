@@ -1,3 +1,4 @@
+import { carryOverview, overviewGaps, sectionIndex } from '../knowledge/overview-progress.mjs';
 import { sameContent, recordSnapshot } from './agent-run-history.mjs';
 import { overviewRunId } from '../knowledge/published-topic-catalog.mjs';
 import {
@@ -659,11 +660,49 @@ export class KnowledgeAgent extends AgentRuntime {
     }
   }
 
+  reviewWait(run) {
+    if (
+      run.status !== 'running' ||
+      !run.reviewReady ||
+      run.qualityReview?.verdict !== 'running' ||
+      run.revokedMaterial ||
+      run.archivedAt ||
+      run.legacy
+    )
+      return null;
+    const active = this.controls.get(run.id);
+    if (
+      !active?.session ||
+      active.stopped ||
+      active.reviewSwitch ||
+      this.closed ||
+      !active.reviewClock ||
+      active.reviewClock.threadId !== run.qualityReview.threadId
+    )
+      return null;
+    const minutes = Math.floor((Date.now() - active.reviewClock.at) / 60000);
+    if (minutes < 5) return null;
+    if (!run.definition) run = this.repo.getRun(run.id);
+    const target = modelForRun(run).model;
+    const eligible =
+      minutes >= 15 &&
+      target &&
+      target !== run.qualityReview.model &&
+      modelForRun(run, 'review').model === run.qualityReview.model &&
+      !this.repo.db
+        .prepare(
+          "SELECT 1 FROM agent_run_events WHERE run_id=? AND type IN ('review-restart','review-switch') LIMIT 1"
+        )
+        .get(run.id);
+    return { minutes, threadId: active.reviewClock.threadId, ...(eligible ? { target } : {}) };
+  }
+
   async requestReviewSwitch(run, input) {
     const active = this.controls.get(run.id);
     const review = run.qualityReview;
     const target = modelForRun(run);
     const previous = modelForRun(run, 'review');
+    const waiting = this.reviewWait(run);
     const lastRetry = this.repo.db
       .prepare(
         "SELECT json_extract(payload,'$.code') code,json_extract(payload,'$.reason') reason FROM agent_run_events WHERE run_id=? AND type='retry' ORDER BY id DESC LIMIT 1"
@@ -683,22 +722,33 @@ export class KnowledgeAgent extends AgentRuntime {
       target.model !== input.expectedModel ||
       previous.model === target.model ||
       previous.model !== review.model ||
-      run.connectionRetries !== 1 ||
-      !(
-        lastRetry?.code === 'TURN_IDLE' ||
-        (!lastRetry?.code && /^模型连续 \d+ 分钟无进展$/.test(lastRetry?.reason))
-      )
+      run.archivedAt ||
+      this.repo.db
+        .prepare(
+          "SELECT 1 FROM agent_run_events WHERE run_id=? AND type IN ('review-restart','review-switch') LIMIT 1"
+        )
+        .get(run.id) ||
+      (!waiting?.target &&
+        (run.connectionRetries !== 1 ||
+          !(
+            lastRetry?.code === 'TURN_IDLE' ||
+            (!lastRetry?.code && /^模型连续 \d+ 分钟无进展$/.test(lastRetry?.reason))
+          )))
     )
-      throw new AppError('只能为超时重连后仍在等待的当前审查会话更换一次模型', 409);
+      throw new AppError(
+        '只有审查连续 15 分钟无进展或超时重连仍无响应，才能为当前任务换一次模型',
+        409
+      );
     const candidates = pendingCandidates(this, run);
     if (
       !candidates.length ||
       !review.startedAt ||
-      this.repo.db
-        .prepare(
-          "SELECT 1 FROM agent_run_events WHERE run_id=? AND created_at>=? AND type IN ('tool','message','overview-topic-check') LIMIT 1"
-        )
-        .get(run.id, review.startedAt)
+      (!waiting?.target &&
+        this.repo.db
+          .prepare(
+            "SELECT 1 FROM agent_run_events WHERE run_id=? AND created_at>=? AND type IN ('tool','message','overview-topic-check') LIMIT 1"
+          )
+          .get(run.id, review.startedAt))
     )
       throw new AppError('审查已有进展或候选已更新，保留当前会话', 409);
     this.repo.ensureScope(run.ontologyId, run.sourceIds);
@@ -713,7 +763,7 @@ export class KnowledgeAgent extends AgentRuntime {
     this.repo.log(
       run.id,
       'review-switch',
-      '本轮超时重连后仍无进展，申请用原执行模型新建独立审查会话',
+      '本轮审查长时间无进展，已请求用原执行模型新建独立审查会话',
       {
         threadId: review.threadId,
         previous,
@@ -1311,6 +1361,8 @@ export class KnowledgeAgent extends AgentRuntime {
         uncommittedReads = [],
         deferredRotateOnce = false,
         rolledBackNotice = false;
+      // Failed checks must not repeatedly compose and validate the same large document.
+      let rejectedBody = null;
       const commitTools = new Set([
         'submit_changes',
         'revise_candidate',
@@ -1435,7 +1487,7 @@ export class KnowledgeAgent extends AgentRuntime {
         }
         if (run.publishedGeneration && current.contract?.version >= 7)
           background +=
-            '\n依照任务契约的书写要求。逐页 read_overview_knowledge(view=full)，每页按实际业务内容用 save_overview_topics 分批登记。用 view=topics 看已登记事项。首次或无同版基线时读完全部；有已审基线时核对变更及受影响的归属。用 submit_overview 提交客观、简洁的总览和分项，分项标题与登记时一致，正文只保留业务范围、关键差异和少量 [[序号]]。发布后，知识清单和 MCP 使用同一份已审归属。返工先用 view=corrections 逐条读待修意见；在旧事项用 removeNumbers 移除、在正确事项用 numbers 添加。正文不受影响时沿用已有候选，finish 后复核变化的归属。';
+            '\n依照任务契约的书写要求。先读 read_overview_knowledge(view=pending,offset=0)，每页按实际业务内容用 save_overview_topics 分批登记。每次从 0 继续，直到必读与未归类都为 0。用 view=sections 查看全部分项标题及可用引用序号示例，再写正文。遇到缺口先处理，禁止重复提交相同内容。用 view=topics 看已登记事项。首次或无同版基线时读完全部；有已审基线时核对变更及受影响的归属。用 submit_overview 提交客观、简洁的总览和分项，分项标题与登记时一致，正文只保留业务范围、关键差异和少量 [[序号]]。发布后，知识清单和 MCP 使用同一份已审归属。返工先用 view=corrections 逐条读待修意见；在旧事项用 removeNumbers 移除、在正确事项用 numbers 添加。正文不受影响时沿用已有候选，finish 后复核变化的归属。';
         else if (run.publishedGeneration && current.contract?.version === 6)
           background +=
             '\n本版综述先用 read_overview_knowledge(view=full) 逐页读知识和范围。边读边用 save_overview_questions 分批归入具体问句，同一问句可追加知识。用 [[本轮序号]] 在简答中指向知识。用 view=questions 查已保存的分项、问句与简答；用 unassigned=true 从第一页读取剩余知识。submit_overview 按指定分项顺序合成一份候选，再 finish。已有同版本基线时复用已过审归属，只读变化与受影响的问句。';
@@ -1502,7 +1554,27 @@ export class KnowledgeAgent extends AgentRuntime {
                 );
               } catch {}
             }
-            const out = await this.invoke(run.id, name, args, callId);
+            const bodyKey =
+              name === 'submit_overview' && current.contract?.version >= 7
+                ? sha(canonical([args.opening, args.sections]))
+                : null;
+            if (bodyKey && bodyKey === rejectedBody?.key)
+              throw new AppError('正文未变，已拦截重复提交。' + rejectedBody.message);
+            let out;
+            try {
+              out = await this.invoke(run.id, name, args, callId);
+            } catch (error) {
+              if (bodyKey && error instanceof AppError && error.status !== 409)
+                rejectedBody = { key: bodyKey, message: error.message };
+              throw error;
+            }
+            if (
+              bodyKey ||
+              name === 'save_overview_topics' ||
+              name === 'revise_candidate' ||
+              (name === 'read_overview_knowledge' && out?.items?.some(item => item.text))
+            )
+              rejectedBody = null;
             if (name === 'read_source' && out?.items?.length && beforeFragments) {
               const newFrags = out.items
                 .map(i => i.fragmentId)
@@ -2726,7 +2798,24 @@ export class KnowledgeAgent extends AgentRuntime {
     );
   }
 
-  overviewKnowledgePage(run, args, groups, corpus) {
+  overviewPlan(run, groups, corpus) {
+    const base = run.baseRecords?.find(r => r.id === run.ontologyId);
+    const seen = new Set(this.repo.readIds(run.id, 'overview', corpus.version, 'claim'));
+    const incremental =
+      run.overviewSince && reviewedOverviewBaseline(this.store.db, base, run.contract.version);
+    // A task's baseline is immutable. Rebuild the required set when the live edition changes.
+    const key = [run.id, run.overviewSince, run.publishedGeneration, corpus.version].join('/');
+    if (incremental && this.lastOverviewPlan?.key !== key)
+      this.lastOverviewPlan = { key, required: new Set(this.changedOverviewMembers(run)) };
+    return overviewGaps(
+      corpus.items,
+      groups,
+      seen,
+      incremental ? this.lastOverviewPlan.required : null
+    );
+  }
+
+  overviewKnowledgePage(run, args, groups, corpus, plan) {
     const topicMode = run.contract.version >= 7;
     const byId = new Map();
     for (const g of groups)
@@ -2740,6 +2829,15 @@ export class KnowledgeAgent extends AgentRuntime {
       ...(topicMode ? { topicCount: groups.length } : { questionCount: groups.length }),
       unassigned: corpus.items.filter(r => !byId.has(r.id)).length,
     };
+    if (plan) Object.assign(context, plan.info);
+    if (args.view === 'sections' && topicMode)
+      return boundedPage(sectionIndex(corpus.items, groups), {
+        offset: args.offset,
+        maxItems: 100,
+        maxBytes: 22000,
+        wrapper: context,
+      });
+    const pending = args.view === 'pending' ? new Set(plan?.pending || []) : null;
     if (args.view === 'topics' && topicMode)
       return boundedPage(
         groups.map(g => ({
@@ -2783,6 +2881,7 @@ export class KnowledgeAgent extends AgentRuntime {
       const n = index + 1,
         questions = byId.get(c.id) || [];
       if (
+        (pending && !pending.has(n)) ||
         (corrections && !corrections.has(n)) ||
         (numbers && !numbers.has(n)) ||
         (args.unassigned && questions.length) ||
@@ -2818,7 +2917,7 @@ export class KnowledgeAgent extends AgentRuntime {
       );
     }
     return boundedPage(items, {
-      offset: args.offset,
+      offset: pending ? 0 : args.offset,
       maxItems: titles ? 240 : 80,
       maxBytes: 30000,
       wrapper: context,
@@ -2843,24 +2942,38 @@ export class KnowledgeAgent extends AgentRuntime {
       ].includes(name)
     ) {
       const topicMode = run.contract?.version >= 7;
-      const corpus = this.overviewCorpus(run),
-        groups = this.overviewWork(run, corpus.items);
+      const corpus = this.overviewCorpus(run);
+      if (run.overviewInventoryVersion !== corpus.version) run = this.repo.getRun(runId);
+      const work = this.overviewWork(run, corpus.items);
+      const groups = topicMode ? carryOverview(this.repo, run, corpus, work) : work;
       if (name === 'read_overview_knowledge') {
-        const page = this.overviewKnowledgePage(run, args, groups, corpus);
+        const plan = topicMode ? this.overviewPlan(run, groups, corpus) : null;
+        const page = this.overviewKnowledgePage(run, args, groups, corpus, plan);
         const read = page.items.filter(r => r.text).map(r => r.id);
         if (read.length) this.repo.read(run.id, 'overview', corpus.version, 'claim', read);
+        if (plan && read.length) Object.assign(page, this.overviewPlan(run, groups, corpus).info);
+        if (args.view === 'pending') page.nextOffset = null;
         return page;
       }
       if (name === 'save_overview_topics' || name === 'save_overview_questions') {
         if ((name === 'save_overview_topics') !== topicMode)
           throw new AppError('当前任务使用不同版本的综述归属规则');
         const seen = new Set(this.repo.readIds(run.id, 'overview', corpus.version, 'claim'));
-        for (const g of args.groups || [])
-          for (const n of [...(g.numbers || []), ...(g.removeNumbers || [])])
-            if (!seen.has(corpus.items[n - 1]?.id))
-              throw new AppError(
-                '先用 read_overview_knowledge 的 full 阅读正文与范围，再归属知识序号 ' + n
-              );
+        const missing = [
+          ...new Set(
+            (args.groups || [])
+              .flatMap(g => [...(g.numbers || []), ...(g.removeNumbers || [])])
+              .filter(n => !seen.has(corpus.items[n - 1]?.id))
+          ),
+        ];
+        if (missing.length)
+          throw new AppError(
+            '先用 read_overview_knowledge 的 full 阅读正文与范围，再归属知识序号 ' +
+              missing.slice(0, 40).join(',') +
+              '。共 ' +
+              missing.length +
+              ' 条未读，可用 numbers 指定。'
+          );
         const updated = topicMode
           ? saveTopics(groups, args.groups, corpus.items)
           : writeQuestionGroups(groups, args.groups, corpus.items);
@@ -2873,7 +2986,22 @@ export class KnowledgeAgent extends AgentRuntime {
           ...(topicMode ? { topics: updated.length } : { questions: updated.length }),
           covered: covered.size,
           remaining: corpus.items.length - covered.size,
+          ...(topicMode ? this.overviewPlan(run, updated, corpus).info : {}),
         };
+      }
+      if (topicMode) {
+        const { info } = this.overviewPlan(run, groups, corpus);
+        if (!info.readyForBody)
+          throw new AppError(
+            '尚有 ' +
+              info.unassigned +
+              ' 条可用知识未归入业务事项。请先阅读全文并核对事项归属，必读还剩 ' +
+              info.requiredUnread +
+              ' 条。' +
+              info.next +
+              ' 下一批序号 ' +
+              info.nextNumbers.join(',')
+          );
       }
       const overview = topicMode
         ? composeTopicOverview(args.opening, args.sections, corpus.items)
@@ -3773,7 +3901,12 @@ export class KnowledgeAgent extends AgentRuntime {
           !run.overviewSince ||
           this.changedOverviewMembers(run).length
         )
-          throw new AppError('本次需要保存含完整知识归属的候选，并交给独立审查');
+          throw new AppError(
+            '本次需要保存含完整知识归属的候选，并交给独立审查。' +
+              (run.contract.version >= 7
+                ? '先用 read_overview_knowledge(view=pending) 处理剩余内容，再提交 submit_overview，成功后才能 finish。'
+                : '')
+          );
       }
       const outside = run.trigger === scopeTrigger && run.businessMatch?.ids.length === 0;
       const gaps = outside ? [] : this.coverage(run),

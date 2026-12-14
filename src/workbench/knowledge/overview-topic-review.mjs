@@ -19,6 +19,20 @@ export function topicReviewQueue({ db, repo, run, items, objects, prior = [], ch
   index(prior, priorAssignments);
   const saved = new Map(),
     receipts = new Set();
+  if (run.overviewCarry?.checked && run.overviewCarry.inventory === run.overviewInventoryVersion) {
+    const inherited = db
+      .prepare(
+        "SELECT payload FROM agent_run_events WHERE run_id=? AND type='overview-inherited' ORDER BY id DESC LIMIT 1"
+      )
+      .get(run.id);
+    const proof = inherited && JSON.parse(inherited.payload);
+    if (
+      proof &&
+      proof.inventory === run.overviewInventoryVersion &&
+      proof.source === run.overviewCarry.source
+    )
+      for (const r of proof.records) saved.set(r.signature, '');
+  }
   for (const row of db
     .prepare(
       "SELECT payload FROM agent_run_events WHERE run_id=? AND type='overview-topic-check' ORDER BY id"

@@ -256,7 +256,7 @@ export function createHome({ app, shell, navigate, isActive }) {
         : '<span class="home-kpi-tag is-ok">已清空</span>';
 
     const syncBreakdown = `文档 ${t.syncDoc} · 群聊 ${t.syncChat} · 会议 ${t.syncMeet}`;
-    const todoBreakdown = `业务裁决 ${todos.counts.decision} · 待发布 ${todos.counts.publish} · 异常任务 ${todos.counts.system} · 名册 ${todos.counts.roster}`;
+    const todoBreakdown = `业务裁决 ${todos.counts.decision} · 待发布 ${todos.counts.publish} · 异常与待修订 ${todos.counts.system} · 名册 ${todos.counts.roster}`;
 
     const kpiHtml = `<section class="home-kpi-grid" aria-label="核心指标">
       <a class="home-kpi-card" href="#module=materials&view=collections">

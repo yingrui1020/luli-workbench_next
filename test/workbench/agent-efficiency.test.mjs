@@ -1,0 +1,171 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { sha, canonical } from '../../src/shared/storage-utils.mjs';
+import { carryOverview, overviewGaps } from '../../src/workbench/knowledge/overview-progress.mjs';
+import { topicReviewQueue } from '../../src/workbench/knowledge/overview-topic-review.mjs';
+import { reviewSlices } from '../../src/workbench/agents/agent-reviewer.mjs';
+import { reviewOutcome } from '../../src/workbench/agents/agent-review-flow.mjs';
+import {
+  checkTopicCoverage,
+  composeTopicOverview,
+} from '../../src/workbench/knowledge/overview-topics.mjs';
+
+test('自动综述只沿用未变、已读且逐条无异议的归属，正文与已改归属仍要审查', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE agent_runs(id TEXT,ontology TEXT,status TEXT,created_at TEXT,payload TEXT);
+    CREATE TABLE audit(record_id TEXT,generation INTEGER);
+    CREATE TABLE agent_run_events(id INTEGER PRIMARY KEY,run_id TEXT,type TEXT,payload TEXT);
+    INSERT INTO agent_runs VALUES('prior','ops','partial','1','{"taskType":"overview","trigger":"publication","overviewSince":1}');
+    INSERT INTO audit VALUES('related',5)`);
+  const ids = ['ok', 'revised', 'disputed', 'edge', 'noRead', 'noProof', 'edited'];
+  const items = ids.map(id => ({
+    id,
+    version: id === 'revised' ? 2 : 1,
+    ...(id === 'edge' ? { fromId: 'related' } : {}),
+  }));
+  const group = { section: '业务', topic: '日期', claimIds: ids };
+  const base = {
+    ontologyId: 'ops',
+    epoch: 1,
+    trigger: 'publication',
+    contract: { version: 7 },
+    overviewSince: 1,
+    baseRecords: [{ id: 'ops', overview: '初稿' }],
+  };
+  const prior = {
+    ...base,
+    id: 'prior',
+    publishedGeneration: 4,
+    overviewTopicWork: [group],
+    overviewInventoryVersion: 'old',
+    qualityReview: { verdict: 'changes_requested' },
+  };
+  const run = {
+    ...base,
+    id: 'new',
+    createdAt: '2',
+    publishedGeneration: 5,
+    overviewInventoryVersion: 'new',
+  };
+  const reads = new Set();
+  const repo = {
+    db,
+    getRun: () => prior,
+    readIds: id => (id === 'prior' ? ids.filter(i => i !== 'noRead') : [...reads]),
+    read: (id, src, version, kind, list) => list.forEach(i => reads.add(i)),
+    updateRun: (id, patch) => Object.assign(run, patch),
+    log: (id, type, text, payload) =>
+      db
+        .prepare('insert into agent_run_events(run_id,type,payload) values(?,?,?)')
+        .run(id, type, JSON.stringify(payload)),
+  };
+  repo.log('prior', 'overview-topic-check', '', {
+    records: ids
+      .filter(id => id !== 'noProof')
+      .map(id => ({
+        id,
+        signature: sha(canonical([id, 1, ['业务 · 日期']])),
+        issue: id === 'disputed' ? '归属有误' : '',
+      })),
+  });
+  const corpus = { items, version: 'new' };
+  const current = [{ ...group, topic: '改后', claimIds: ['edited'] }];
+  assert.deepEqual(carryOverview(repo, { ...run, previewOnly: true }, corpus, current), current);
+  const groups = carryOverview(repo, run, corpus, current);
+  assert.deepEqual(
+    groups.map(g => g.claimIds),
+    [['edited'], ['ok']]
+  );
+  assert.deepEqual([...reads], ['ok']);
+  assert.equal(run.overviewCarry.checked, 1);
+  assert.equal(run.qualityReview, undefined);
+  assert.equal(overviewGaps(items, groups, reads, null).info.requiredUnread, 6);
+  const audit = () => topicReviewQueue({ db, repo, items, run, objects: new Map() }).status();
+  assert.equal(audit().verified, 1);
+  carryOverview(repo, run, corpus, groups);
+  assert.equal(
+    db.prepare("SELECT count(*) n FROM agent_run_events WHERE type='overview-inherited'").get().n,
+    1
+  );
+  run.overviewTopicWork[1].topic = '另一个事项';
+  assert.equal(audit().verified, 0);
+  const changed = { ...run, epoch: 2, overviewCarry: null, overviewTopicWork: null };
+  assert.deepEqual(carryOverview(repo, changed, corpus, []), []);
+});
+
+test('综述一次提示所有错配标题和引用，按原序号找缺口', () => {
+  const items = [
+    { id: 'a', name: '甲' },
+    { id: 'b', name: '乙' },
+  ];
+  const groups = items.map(c => ({ section: c.name, topic: '范围', claimIds: [c.id] }));
+  const check = sections =>
+    checkTopicCoverage(composeTopicOverview('总览', sections, items), groups, new Set(['a', 'b']));
+  assert.throws(
+    () => check([{ section: '丙', introduction: '[[1]]' }]),
+    /缺少 甲、乙。多出或重复 丙/
+  );
+  assert.throws(
+    () =>
+      check([
+        { section: '甲', introduction: '[[2]]' },
+        { section: '乙', introduction: '[[1]]' },
+      ]),
+    /「甲」「乙」/
+  );
+  assert.deepEqual(overviewGaps(items, groups, new Set(), new Set(['b'])).pending, [2]);
+});
+
+test('按章节组织大批审查，跨章节材料和无引用候选不丢失、不拆分', () => {
+  const index = new Map([
+    ['a:s:i', '一'],
+    ['a:s:j', '二'],
+  ]);
+  const rows = ['i', 'j', 'i', 'j', 'i', 'j', null].map((id, i) => ({
+    id: i,
+    records: [{ evidence: id ? [{ sourceId: 'a', snapshotId: 's', blockId: id }] : [] }],
+  }));
+  const parts = reviewSlices(rows, 3, index);
+  assert.deepEqual(
+    parts.map(p => p.map(r => r.id)),
+    [[0, 2, 4], [1, 3, 5], [6]]
+  );
+  assert.equal(new Set(parts.flat()).size, rows.length);
+});
+
+test('无证据变化且所有阻断意见原样重复时停止空转，改动和新问题继续审查', () => {
+  const prev = {
+    threadId: 'a',
+    fingerprint: 'one',
+    routingVersion: 1,
+    coverageHash: 'c',
+    decisionCount: 0,
+    proposalHashes: { x: 'stable', y: 'changed' },
+  };
+  const run = { attempt: 1, repairRound: 1, qualityReview: prev };
+  const go = (extra = {}, other = []) =>
+    reviewOutcome(run, {
+      ...prev,
+      threadId: 'b',
+      fingerprint: 'two',
+      verdict: 'changes_requested',
+      proposalHashes: { x: 'stable', y: 'new' },
+      findings: [
+        {
+          severity: 'blocking',
+          issueMatch: 'reviewer_link',
+          attemptedFixes: 1,
+          proposalIds: ['x'],
+        },
+        ...other,
+      ],
+      ...extra,
+    });
+  assert.equal(go().reviewCheckpoint.unchangedBlockers, 1);
+  assert.equal(go({ coverageHash: 'fresh' }).status, 'queued');
+  assert.equal(go({ decisionCount: 1 }).status, 'queued');
+  assert.equal(go({ proposalHashes: { x: 'new' } }).status, 'queued');
+  assert.equal(go({}, [{ severity: 'blocking', proposalIds: ['y'] }]).status, 'queued');
+});

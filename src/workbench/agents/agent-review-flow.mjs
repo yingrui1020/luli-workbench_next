@@ -107,9 +107,30 @@ export function reviewOutcome(run, review) {
     q => q?.routingVersion && q.fingerprint && q.threadId !== review.threadId
   );
   const unchangedCandidates = previous ? review.fingerprint === previous.fingerprint : null;
+  const blockers = (review.findings || []).filter(f => f.severity === 'blocking');
+  const repeated =
+    previous &&
+    !run.publishedGeneration &&
+    previous.coverageHash &&
+    previous.coverageHash === review.coverageHash &&
+    previous.decisionCount === review.decisionCount
+      ? blockers.filter(
+          f =>
+            ['reviewer_link', 'same_finding'].includes(f.issueMatch) &&
+            f.attemptedFixes > 0 &&
+            f.proposalIds?.length &&
+            f.proposalIds.every(
+              id =>
+                previous.proposalHashes?.[id] &&
+                previous.proposalHashes[id] === review.proposalHashes?.[id]
+            )
+        )
+      : [];
+  for (const f of repeated) f.unchangedBlocker = true;
+  const stalled = blockers.length > 0 && repeated.length === blockers.length;
   const systemBlocked = Boolean(run.repairErrors?.length);
   const circuitBroken = Boolean(
-    repairable && current >= 1 && (systemBlocked || unchangedCandidates === true)
+    repairable && current >= 1 && (systemBlocked || stalled || unchangedCandidates === true)
   );
   const numbered = (review.findings || []).filter(
     f => f.severity === 'blocking' && Number.isInteger(f.attemptedFixes)
@@ -145,6 +166,7 @@ export function reviewOutcome(run, review) {
           .length,
         sameTarget: blocked.filter(f => f.issueMatch === 'same_target').length,
         newTargets: blocked.filter(f => f.issueMatch === 'new_target').length,
+        unchangedBlockers: repeated.length,
         unchangedCandidates,
         unchangedCoverage: previous?.coverageHash
           ? review.coverageHash === previous.coverageHash
@@ -176,10 +198,20 @@ export function repairInstructions(run) {
       '\n本次修订已发布知识的综述。用 read_candidates 找原综述，用 read_published_brief 按编号核对相关知识的正文、时间和适用范围。事实已经过原文核验，本次复查的是综述与这些知识是否一致。只修正受影响的段落和引用，用 revise_candidate 保存，再 finish。上轮意见：' +
       JSON.stringify(review?.findings || [])
     );
+  const retained = review?.findings?.filter(f => f.unchangedBlocker) || [];
+  const focus =
+    retained.length && !run.reviewDecisions?.length && !run.reviewCheckpoint
+      ? review.findings.filter(f => !f.unchangedBlocker)
+      : review?.findings;
   return (
+    (focus !== review?.findings
+      ? '另有 ' +
+        retained.length +
+        ' 条审查问题没有新证据或改动，保留待核实。先处理下列可推进的问题，不重复改写未变内容。'
+      : '') +
     '\n返工沿用本任务、原资料版本和候选。优先修复能由原文核实的具体意见，保留业务分歧。同一问题已尝试两轮且没有新证据时，说明所缺证据或检验失败的具体原因，继续处理其他未解决的问题。用 read_candidates 按 proposalId 核对当前建议，按组用 revise_candidate 局部修改或有依据地撤回。expectedHash 填 "read"，不抄写版本号。引用未改就省略 evidence，新增引用先读原文，唯一匹配时 snapshotId 填 "read"。版本变化后重新读取核对，禁止重复发送失败请求。先核实具体分歧，原文无法支持的宽口径可以收窄为已证实观察，缺少外部材料在 gaps 说明。只把必须选择业务口径的问题留给用户。同一来源的多个群聊窗口按来源汇总 sourceCoverage。新增知识使用 submit_changes。' +
     '\n上次独立审查：' +
-    JSON.stringify({ summary: review?.summary, findings: review?.findings }) +
+    JSON.stringify({ summary: review?.summary, findings: focus }) +
     '\n用户已经裁决的问题：' +
     JSON.stringify(run.reviewDecisions || [])
   );

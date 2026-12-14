@@ -8,7 +8,7 @@ import { priorTopics } from './overview-topics.mjs';
 import { assessedClaims } from './ontology-governance.mjs';
 
 const overviewInstruction =
-  '先总览后分项，客观说明已收录的业务事项、适用范围及查证去向。分页 read_overview_knowledge(view=full)，用 save_overview_topics 分批登记每条知识所属事项。用 submit_overview 提交精简正文和少量知识引用。';
+  '先总览后分项，客观说明已收录的业务事项、适用范围及查证去向。用 read_overview_knowledge(view=pending,offset=0) 逐批读剩余知识，用 save_overview_topics 分批登记每条知识所属事项。用 submit_overview 提交精简正文和少量知识引用。';
 
 export function changedOverviewIds(store, ontologyId, since, through, overview) {
   const records = new Map(store.snapshot.records.map(r => [r.id, r]));

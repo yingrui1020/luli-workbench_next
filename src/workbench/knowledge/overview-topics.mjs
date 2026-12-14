@@ -101,21 +101,31 @@ export function checkTopicCoverage(body, groups, usable) {
     throw new AppError('正文须按业务事项客观描述');
   const parts = overviewSections(body),
     headings = [...String(body).matchAll(/^## (.+)$/gm)].map(m => m[1]);
+  const missing = [...bySection.keys()].filter(h => !headings.includes(h));
+  const extra = headings.filter((h, i) => !bySection.has(h) || headings.indexOf(h) !== i);
   if (
+    missing.length ||
+    extra.length ||
     !parts.length ||
     /^\s*#/.test(body) ||
     parts.length !== headings.length + 1 ||
     new Set(headings).size !== headings.length ||
     headings.length !== bySection.size
   )
-    throw new AppError('正文需要一个开篇总览和每个业务分项各一段');
+    throw new AppError(
+      '正文需要一个开篇总览和每个业务分项各一段。缺少 ' +
+        (missing.slice(0, 20).join('、') || '无') +
+        '。多出或重复 ' +
+        (extra.slice(0, 20).join('、') || '无') +
+        '。用 view=sections 核对。'
+    );
   const links = guideReferenceIds(body);
   if (links.some(id => !usable.has(id))) throw new AppError('正文引用需要当前可用知识');
+  const invalid = [];
   for (const part of parts.slice(1)) {
     const ids = bySection.get(part.name),
       cites = guideReferenceIds(part.body);
-    if (!ids || !cites.length || cites.some(id => !ids.has(id)))
-      throw new AppError('请在「' + part.name + '」就近引用归入该分项、能支持正文的知识');
+    if (!ids || !cites.length || cites.some(id => !ids.has(id))) invalid.push(part.name);
     if (hasTrailingReferenceList(part.body))
       throw new AppError(
         '「' +
@@ -123,6 +133,12 @@ export function checkTopicCoverage(body, groups, usable) {
           '」段末连续罗列了知识标题。请把代表性引用放在对应陈述旁，其他明细用业务名称指引'
       );
   }
+  if (invalid.length)
+    throw new AppError(
+      '请在「' +
+        invalid.slice(0, 20).join('」「') +
+        '」就近引用归入该分项、能支持正文的知识。用 view=sections 查询对应序号。'
+    );
   return { sections: bySection.size, topics: groups.length, claims: covered.size };
 }
 

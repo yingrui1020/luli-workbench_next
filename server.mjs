@@ -420,6 +420,7 @@ function runSummary(run, includeReports = false) {
       run.reviewCheckpoint && run.reviewerConfig?.rules.maxReworkRounds !== 2
         ? run.phase
         : displayRunPhase(run, changes),
+    reviewWait: agent.reviewWait(run),
     reviewProgress: reviewProgress(run),
     tokenUsage: agent.repo.tokens.summary(run, { includeReports }),
     qualityReview,
@@ -454,6 +455,7 @@ function runListItem(run) {
       run,
       qualityReview?.verdict === 'passed' ? publishedRunChanges(store.db, run) : null
     ),
+    reviewWait: agent.reviewWait(run),
     reviewProgress: reviewProgress(run),
     trigger,
     summary,
@@ -772,7 +774,24 @@ function actionableIssues(ontologyId, { allowStaleOnAgentTick = false } = {}) {
       seenSystem.add(runId);
       const cp = run.reviewCheckpoint || {};
       const lastErr = cp.lastSaveError || run.repairErrors?.at(-1)?.message || run.error || '';
+      const historical =
+        run.taskType !== 'overview' &&
+        run.sourceIds?.length &&
+        run.sourceIds.every(id => (latestCompletedBySource.get(id) || '') > runStamp);
+      const needsEvidence =
+        run.qualityReview?.findings?.some(f => f.severity === 'needs_evidence') ||
+        run.gaps?.some(g => g.kind === 'evidence');
+      const issueLabel = historical
+        ? '历史待复核'
+        : cp.systemBlocked || run.repairErrors?.length || run.status === 'failed'
+          ? '当前异常'
+          : needsEvidence
+            ? '待补证'
+            : cp.openIssues
+              ? '待修订'
+              : '待处理';
       systems.push({
+        issueLabel,
         id: 'sys:' + runId,
         type: 'system',
         runId,
@@ -867,6 +886,10 @@ function batchHistory(batch) {
     (!batch.wrapRunId || view.steps.wrap.status === 'stopped')
   )
     view.steps.wrap.status = batch.wrapStatus;
+  for (const row of view.steps.step2Runs || []) {
+    const run = histories.get(row.runId)?.run;
+    if (run) row.reviewWait = agent.reviewWait(run);
+  }
   view.decisions = batch.prepSummary?.decisions || [];
   const lanes = batch.lanes || [];
   view.totalCount = lanes.length;
@@ -2357,6 +2380,7 @@ const server = http.createServer(async (req, res) => {
           error: run.error,
           maintenanceState: run.maintenanceState || null,
           knowledgeTargets: run.knowledgeTargets?.map(({ id, name }) => ({ id, name })),
+          reviewWait: agent.reviewWait(run),
           reviewProgress: reviewProgress(run),
           gaps: run.gaps,
           unarchivedNotes: (run.gaps || [])

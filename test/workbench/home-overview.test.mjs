@@ -367,6 +367,25 @@ test('homeOverview combines metrics, token splits, agent ranking, todos, and rep
 
 test('homeOverview degrades gracefully when data-service is unavailable', async () => {
   const agDb = createAgentFixtureDb();
+  // A stale run updated today, an empty usage receipt and a long queued job
+  // must not replay past usage or raise the peak of actual model calls.
+  for (const id of ['past', 'empty', 'queued']) {
+    agDb
+      .prepare('INSERT INTO agent_runs VALUES (?,?,?,?,?,?)')
+      .run(
+        id,
+        'ops',
+        id === 'queued' ? 'queued' : 'completed',
+        '2026-04-08T01:00:00.000Z',
+        '2026-04-10T09:00:00.000Z',
+        JSON.stringify(id === 'queued' ? {} : { usage: { total: { totalTokens: 999 } } })
+      );
+  }
+  agDb
+    .prepare(
+      "INSERT INTO agent_usage_turns VALUES ('past','execute','2026-04-08T01:00:00Z','2026-04-08T01:01:00Z',NULL,'{}'),('empty','review','2026-04-10T10:00:00Z','2026-04-10T10:01:00Z',NULL,'{}')"
+    )
+    .run();
   const data = await homeOverview(
     { mode: 'day', date: '2026-04-10' },
     {
@@ -387,6 +406,7 @@ test('homeOverview degrades gracefully when data-service is unavailable', async 
     new Date('2026-04-10T12:00:00.000Z')
   );
   assert.equal(data.dataUnavailable, true);
+  assert.equal(data.totals.peakConcurrency, 1);
   assert.equal(data.buckets.length, 24);
   assert.equal(data.totals.totalTokens, 150000);
 });

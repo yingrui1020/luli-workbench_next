@@ -194,7 +194,7 @@ const statuses = [
   ['all', '全部'],
   ['decision', '需我确认'],
   ['publish', '待发布'],
-  ['system', '系统异常'],
+  ['system', '异常与待修订'],
   ['running', '进行中'],
   ['completed', '已完成'],
   ['stopped', '已停止'],
@@ -552,7 +552,11 @@ function formatSystemIssueForAi(issue) {
 function renderIssueLine(issue) {
   const isSys = issue.type === 'system';
   const isPub = issue.type === 'publish';
-  const label = isSys ? '系统异常' : isPub ? '待发布 · 审查已通过' : '需业务确认';
+  const label = isSys
+    ? issue.issueLabel || '系统异常'
+    : isPub
+      ? '待发布 · 审查已通过'
+      : '需业务确认';
   const rawText = isSys
     ? issue.summary || issue.title
     : isPub
@@ -591,7 +595,7 @@ function issueStrip(issues = []) {
   const foldedSys = sys.slice(2);
   return `<div class="rh-issue-strip">${nonSys.map(renderIssueLine).join('')}${visibleSys.map(renderIssueLine).join('')}${
     foldedSys.length
-      ? `<details class="rh-issue-more"><summary>展开其余 ${foldedSys.length} 条系统异常（共 ${sys.length} 条）</summary><div class="rh-issue-more-list">${foldedSys.map(renderIssueLine).join('')}</div></details>`
+      ? `<details class="rh-issue-more"><summary>展开其余 ${foldedSys.length} 条待处理记录（共 ${sys.length} 条）</summary><div class="rh-issue-more-list">${foldedSys.map(renderIssueLine).join('')}</div></details>`
       : ''
   }</div>`;
 }
@@ -658,7 +662,11 @@ function taskActions(raw, ontology) {
   if (!r || raw.replay || r.status === '已发布') return '';
   const id = dat('id', r.id);
   if (isRunningTask(raw.status))
-    return b('补充要求', 'agent-instruct', id) + b('停止', 'agent-stop', id);
+    return (
+      reviewWaitView(r.id, raw.reviewWait) +
+      b('补充要求', 'agent-instruct', id) +
+      b('停止', 'agent-stop', id)
+    );
   const hasIssues = Boolean(raw.issues?.length);
   const questions =
     raw.hasOpenQuestions && !hasIssues
@@ -861,6 +869,19 @@ function partialOutcome(batch) {
   return `<section class="rh-outcome"><h3>部分完成原因</h3>${tasks.join('') || '<p>' + fallback + '</p>'}</section>`;
 }
 
+export function reviewWaitView(id, wait) {
+  if (!wait) return '';
+  const button = wait.target
+    ? b(
+        '仅本次换模型',
+        'history-review-switch',
+        dat('run-id', id) + ' ' + dat('thread-id', wait.threadId) + ' ' + dat('model', wait.target),
+        'inline-action'
+      )
+    : '';
+  return `<span class="small" role="status">审查已 ${e(wait.minutes)} 分钟无进展${wait.minutes < 15 ? '，仍在等待响应' : ''}</span>${button}`;
+}
+
 function batchDetail(state, batch) {
   const options = panel(batch.id);
   const runs = batchRows(batch);
@@ -910,7 +931,7 @@ function batchDetail(state, batch) {
       <span class="badge ${run.kind === 'review' ? 'is-success' : run.kind === 'execute' ? 'is-primary' : ''}">${e(run.badge || '执行')}</span>
       ${title}</div></td>
       <td>${agentIdentity(batchAgent(state, batch, run), { usage: model, configure: !sub && !!agentDirectory(state.data).find(agent => agent.id === run.agentId) })}</td>
-      <td>${canonicalStatusBadge(run.kind === 'review' && run.status === 'running' ? 'reviewing' : run.status)}</td><td>${clip(asText(run.summary))}</td>
+      <td>${canonicalStatusBadge(run.kind === 'review' && run.status === 'running' ? 'reviewing' : run.status)}</td><td>${reviewWaitView(run.runId, run.reviewWait) || clip(asText(run.summary))}</td>
       <td class="rh-number">${duration(run.durationMs)}</td><td class="rh-number">${wan(run.tokens)}</td>
       <td class="rh-actions">${canOpen ? b('详情', 'history-batch-call', data + ' data-tab="info"', 'inline-action') : ''}
         ${run.call ? b('会话记录', 'history-batch-call', data + ' data-tab="codex"', 'inline-action') : ''}
@@ -1465,7 +1486,7 @@ export function issueDrawerView(issue, queue = [], policy = null, uiState = {}) 
       )}</div></footer>`;
   }
   if (isSys) {
-    return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">${e(issue.title || '系统异常')}</h2><p class="small muted">系统异常无需手动重试，复制下方任务 ID 发给 AI 排查即可</p></div>${drawerCloseButton('关闭系统异常详情')}</div>
+    return `<div class="rh-drawer-head"><div><h2 id="rh-drawer-title">${e(issue.title || '系统异常')}</h2><p class="small muted">${e(issue.issueLabel || '系统异常')} · ${issue.issueLabel === '历史待复核' ? '同一来源已有更新任务完成，请核对旧问题是否仍需处理。' : issue.issueLabel === '待补证' ? '请先补充缺失的依据，再继续审查。' : issue.issueLabel === '待修订' ? '请查看审查意见，按条目修订。' : '可复制下方记录交给 AI 排查。'}</p></div>${drawerCloseButton('关闭系统异常详情')}</div>
       <div class="rh-issue-drawer-body">
         <dl class="rh-fields">
           <div><dt>任务 ID</dt><dd><code class="rh-issue-id">${e(issue.runId || '—')}</code></dd></div>
@@ -1957,6 +1978,30 @@ export function createHistoryController({ state, go, render, reload, control, ro
         });
       } finally {
         node.disabled = false;
+      }
+      return true;
+    }
+    if (action === 'history-review-switch' && api) {
+      if (
+        !window.confirm(
+          '仅本次改用 ' +
+            d.model +
+            '，新建独立会话接着审查？这会额外使用额度，且执行与审查将使用同一模型。后续任务仍按原配置运行。'
+        )
+      )
+        return true;
+      node.disabled = true;
+      try {
+        await api('/api/agent/control', {
+          id: d.runId,
+          action: 'switch-stalled-review',
+          expectedThreadId: d.threadId,
+          expectedModel: d.model,
+        });
+        toast?.('已请求切换本次审查');
+        await reload();
+      } finally {
+        if (node.isConnected) node.disabled = false;
       }
       return true;
     }

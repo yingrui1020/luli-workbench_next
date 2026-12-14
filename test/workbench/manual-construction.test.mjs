@@ -739,6 +739,16 @@ test('仅在原审查超时重连且无进展时，允许指定当前会话改�
   await agent.execute(run);
   const retry = agent.execute(agent.repo.getRun(run.id));
   await started.promise;
+  const active = agent.controls.get(run.id);
+  const live = agent.repo.getRun(run.id);
+  active.reviewClock = { threadId: 'silent', at: Date.now() - 4 * 60000 };
+  assert.equal(agent.reviewWait(live), null);
+  active.reviewClock.at -= 60000;
+  assert.equal(agent.reviewWait(live).minutes, 5);
+  assert.equal(agent.reviewWait(live).target, undefined);
+  active.reviewClock.at -= 10 * 60000;
+  assert.equal(agent.reviewWait(live).target, 'writer');
+  active.reviewClock = null;
   await assert.rejects(agent.control(run.id, { ...request, expectedThreadId: 'old' }), /超时重连/);
   await assert.rejects(
     agent.control(run.id, { ...request, expectedModel: 'external' }),
@@ -1843,8 +1853,18 @@ test('综述按业务事项覆盖全部可用知识，仅补日常明细时保�
     store.readContext('ops', { section: 'claims', topicSection: section, topic: matter, ...args });
   const first = start('matter-baseline');
   await assert.rejects(assign(first, [1]), /先用/);
-  await agent.invoke(first.id, 'read_overview_knowledge', { view: 'full' });
-  await assign(first, [1]);
+  const pendingPage = await agent.invoke(first.id, 'read_overview_knowledge', {
+    view: 'pending',
+    offset: 12,
+  });
+  assert.equal(pendingPage.items.length, 2);
+  assert.equal(pendingPage.requiredUnread, 0);
+  assert.equal(pendingPage.nextOffset, null);
+  const savedPage = await assign(first, [1]);
+  assert.equal(savedPage.readyForBody, false);
+  assert.deepEqual(savedPage.nextNumbers, [2]);
+  const sections = await agent.invoke(first.id, 'read_overview_knowledge', { view: 'sections' });
+  assert.deepEqual(sections.items, [{ section, count: 1, examples: [1] }]);
   await assert.rejects(submit(first), /尚有 1 条/);
   await assign(first, [2]);
   const firstDraft = await submit(first);

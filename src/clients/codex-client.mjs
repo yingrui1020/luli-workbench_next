@@ -435,7 +435,15 @@ export async function openCodexThread(
 
 export function executeCodexTurn(
   rpc,
-  { threadId, prompt, effort, onEvent = () => {}, onStarted = () => {}, idleMs = 0 }
+  {
+    threadId,
+    prompt,
+    effort,
+    onEvent = () => {},
+    onStarted = () => {},
+    onProgress = () => {},
+    idleMs = 0,
+  }
 ) {
   let turnId = null,
     final = '',
@@ -453,6 +461,7 @@ export function executeCodexTurn(
         (p.turnId && p.turnId !== turnId)
       )
         return;
+      onProgress();
       clearTimeout(timer);
       timer = setTimeout(() => {
         finish(

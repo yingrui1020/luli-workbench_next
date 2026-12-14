@@ -120,6 +120,47 @@ export async function verifyAgentRunHistory(browser, base, runId) {
       () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
     );
     assert.ok(await row.isVisible(), '离开详情后，迟到的答复不能重新打开它');
+    // Exercise both waiting states on a real detail page. No model is contacted.
+    let minutes = 5;
+    let switchRequests = 0;
+    await page.route('**/api/agent/control', async route => {
+      switchRequests++;
+      await route.fulfill({ json: {} });
+    });
+    await page.route('**/api/agent/run?*', async route => {
+      const response = await route.fetch();
+      const data = await response.json();
+      await route.fulfill({
+        response,
+        json: {
+          ...data,
+          replay: false,
+          status: 'running',
+          history: { ...data.history, replay: false, status: '审查中' },
+          reviewWait: {
+            minutes,
+            threadId: 'test-review',
+            ...(minutes >= 15 ? { target: 'test-model' } : {}),
+          },
+        },
+      });
+    });
+    await row.click();
+    await page.getByText(/审查已 5 分钟无进展/).waitFor({ timeout: 5000 });
+    const once = page.getByRole('button', { name: '仅本次换模型' });
+    assert.equal(await once.count(), 0);
+    await back.click();
+    minutes = 15;
+    await row.click();
+    await once.waitFor({ timeout: 5000 });
+    page.once('dialog', async prompt => {
+      assert.match(prompt.message(), /额外使用额度/);
+      await prompt.dismiss();
+    });
+    await once.click();
+    assert.equal(switchRequests, 0);
+    await back.click();
+    await row.waitFor();
     requests.length = 0;
     await page.getByRole('tab', { name: 'Agent 清单' }).click();
     const manager = page.getByRole('row').filter({

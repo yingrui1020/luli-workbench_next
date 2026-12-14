@@ -56,7 +56,7 @@ function reviewerSkillEnabled(reviewerConfig, skillId) {
   return true;
 }
 
-export function computeSectionCoverage(agent, run, candidates = []) {
+export function computeSectionCoverage(agent, run, candidates = [], sectionByBlock) {
   const versions = run.sourceVersions || [];
   const sources = versions.map(v => ({
     sourceId: v.id,
@@ -175,6 +175,7 @@ export function computeSectionCoverage(agent, run, candidates = []) {
         entry.substantiveBlocks++;
       }
       const blockKey = `${version.id}:${version.snapshotId}:${block.id}`;
+      sectionByBlock?.set(blockKey, mapKey);
       if (citedKeys.has(blockKey)) entry.citationCount++;
       if (skippedKeys.has(blockKey)) entry.skippedCount++;
     }
@@ -445,6 +446,41 @@ function mergeChunkReviews(run, allCandidates, chunks, startedAt) {
   });
 }
 
+// Keep proposals intact. Pack short adjacent sections together, and checkpoint large
+// sections in bounded batches. Missing or mixed evidence still goes to review.
+export function reviewSlices(candidates, limit, sectionByBlock = new Map()) {
+  const groups = new Map();
+  for (const proposal of candidates) {
+    let key;
+    for (const record of proposal.records || []) {
+      for (const ev of record.evidence || []) {
+        key = sectionByBlock.get([ev.sourceId, ev.snapshotId, ev.blockId].join(':'));
+        if (key) break;
+      }
+      if (key) break;
+    }
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(proposal);
+  }
+  const slices = [];
+  let slice = [];
+  for (const group of groups.values()) {
+    if (slice.length >= limit / 2 && slice.length + group.length > limit) {
+      slices.push(slice);
+      slice = [];
+    }
+    for (const proposal of group) {
+      slice.push(proposal);
+      if (slice.length >= limit) {
+        slices.push(slice);
+        slice = [];
+      }
+    }
+  }
+  if (slice.length) slices.push(slice);
+  return slices;
+}
+
 export async function reviewCandidates(
   agent,
   run,
@@ -460,6 +496,10 @@ export async function reviewCandidates(
       startedAt,
       completedAt: startedAt,
     };
+  const long =
+    !run.publishedGeneration &&
+    (run.sourceVersions || []).some(v => (v.blockIds?.length ?? v.blocks ?? 0) >= 1000);
+  if (long) chunkSize = Math.min(32, chunkSize);
   if (run.publishedGeneration || allCandidates.length <= chunkSize) {
     return reviewCandidateSubset(agent, run, control, allCandidates, { rpcFactory });
   }
@@ -477,9 +517,9 @@ export async function reviewCandidates(
     }
   }
   const remaining = allCandidates.filter(p => !coveredIds.has(p.id));
-  const pendingSlices = [];
-  for (let i = 0; i < remaining.length; i += chunkSize)
-    pendingSlices.push(remaining.slice(i, i + chunkSize));
+  const sectionByBlock = new Map();
+  if (long) computeSectionCoverage(agent, run, remaining, sectionByBlock);
+  const pendingSlices = reviewSlices(remaining, chunkSize, sectionByBlock);
   const totalChunks = completedChunks.length + pendingSlices.length;
   for (const slice of pendingSlices) {
     if (control.stopped || agent.closed) throw new AppError('审查已停止', 409);
@@ -1469,7 +1509,12 @@ async function reviewCandidateSubset(
                   JSON.stringify(scope);
       rotatedThread = false;
       if (control.stopped || agent.closed) throw new AppError('审查已停止', 409);
+      control.reviewClock = { threadId: connection.threadId, at: Date.now() };
+      const clock = control.reviewClock;
       const session = agent.recordedTurn(run, 'review', rpc, {
+        onProgress: () => {
+          clock.at = Date.now();
+        },
         ...connection,
         prompt,
         idleMs: 45 * 60_000,
@@ -1487,6 +1532,8 @@ async function reviewCandidateSubset(
       } catch (error) {
         // A validated submit_review can precede a stalled end-of-turn notification.
         if (!result || error.code !== 'TURN_IDLE') throw error;
+      } finally {
+        control.reviewClock = null;
       }
       threadTurns++;
       if (topicQueue)

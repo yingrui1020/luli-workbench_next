@@ -256,14 +256,15 @@ export async function homeOverview(
   // Covering-index friendly scalar query: avoids reading multi-MB payload blobs from agent_runs
   const runRows = db
     .prepare(
-      "SELECT id, status, created_at, updated_at, json_extract(payload, '$.taskType') AS task_type FROM agent_runs WHERE updated_at >= ? AND created_at < ?"
+      "SELECT id, status, created_at, updated_at, json_extract(payload, '$.taskType') AS task_type FROM agent_runs WHERE (updated_at >= ? OR status IN ('running','reading')) AND created_at < ?"
     )
     .all(fromUtc, toUtc);
   const runTaskType = new Map();
   for (const r of runRows) {
     runTaskType.set(r.id, r.task_type || 'extract');
   }
-  const runIdsWithTurns = new Set();
+  const ledger = tableExists(db, 'agent_usage_turns');
+  const lastTurn = new Map();
   const runAgentRoles = new Map();
   const reviewRunIds = new Set();
   const coordRunIds = new Set();
@@ -271,12 +272,17 @@ export async function homeOverview(
   const nowMs = now.getTime();
 
   // First aggregate exact turn-level usage from agent_usage_turns (real timestamps + exact stage!)
-  if (tableExists(db, 'agent_usage_turns')) {
+  if (ledger) {
     const turnRows = db
       .prepare(
-        'SELECT run_id, stage, started_at, ended_at, baseline, reported FROM agent_usage_turns WHERE started_at < ? AND COALESCE(ended_at, started_at) >= ?'
+        `SELECT run_id, stage, started_at, ended_at, baseline, reported FROM agent_usage_turns
+        WHERE started_at < ? AND (ended_at >= ? OR (ended_at IS NULL AND (started_at >= ? OR EXISTS
+          (SELECT 1 FROM agent_runs r WHERE r.id=run_id AND r.status IN ('running','reading')))))`
       )
-      .all(toUtc, fromUtc);
+      .all(toUtc, fromUtc, fromUtc);
+    const live = new Set(
+      runRows.filter(r => ['running', 'reading'].includes(r.status)).map(r => r.id)
+    );
 
     for (const tr of turnRows) {
       const agentId = stageToAgentId(tr.stage, runTaskType.get(tr.run_id));
@@ -289,11 +295,16 @@ export async function homeOverview(
 
       // Record execution interval for exact sweep-line peak concurrency
       const startMs = Date.parse(tr.started_at);
-      const rawEndMs = tr.ended_at ? Date.parse(tr.ended_at) : Math.min(nowMs, startMs + 600000);
-      if (Number.isFinite(startMs) && Number.isFinite(rawEndMs) && rawEndMs >= startMs) {
-        concurrencyIntervals.push([startMs, Math.max(startMs + 1000, rawEndMs)]);
+      const rawEndMs = tr.ended_at ? Date.parse(tr.ended_at) : live.has(tr.run_id) ? nowMs : NaN;
+      if (Number.isFinite(startMs) && Number.isFinite(rawEndMs) && rawEndMs > startMs) {
+        concurrencyIntervals.push([startMs, rawEndMs]);
       }
 
+      if (tr.started_at >= fromUtc || rawEndMs > Date.parse(fromUtc)) {
+        const stamp = tr.started_at < fromUtc ? fromUtc : tr.started_at;
+        if (!lastTurn.has(tr.run_id) || stamp > lastTurn.get(tr.run_id))
+          lastTurn.set(tr.run_id, stamp);
+      }
       if (tr.started_at >= fromUtc && tr.started_at < toUtc) {
         if (tr.stage === 'review') reviewRunIds.add(tr.run_id);
         else if (tr.stage === 'prep' || tr.stage === 'wrap') coordRunIds.add(tr.run_id);
@@ -308,7 +319,6 @@ export async function homeOverview(
       const bucket = bucketMap.get(key);
       if (!bucket) continue;
 
-      runIdsWithTurns.add(tr.run_id);
       bucket.activeAgentIds.add(agentId);
       bucket.totalTokens += delta.totalTokens;
       bucket.inputTokens += delta.inputTokens;
@@ -331,7 +341,11 @@ export async function homeOverview(
   const runStatusCounts = { completed: 0, running: 0, queued: 0, partial: 0, failed: 0, other: 0 };
   const legacyRunEntries = [];
   for (const r of runRows) {
-    const stamp = r.updated_at || r.created_at;
+    const stamp =
+      r.updated_at >= fromUtc && r.updated_at < toUtc
+        ? r.updated_at
+        : lastTurn.get(r.id) || r.created_at;
+    if (stamp < fromUtc || stamp >= toUtc) continue;
     const bj = toBeijingDayAndHour(stamp);
     if (!bj) continue;
     const key = range.mode === 'day' ? String(bj.hour).padStart(2, '0') : bj.day;
@@ -360,12 +374,7 @@ export async function homeOverview(
     else if (r.status === 'failed' || r.status === 'interrupted') runStatusCounts.failed += 1;
     else runStatusCounts.other += 1;
 
-    if (!runIdsWithTurns.has(r.id)) {
-      const sMs = Date.parse(r.created_at);
-      const eMs = Date.parse(r.updated_at || r.created_at);
-      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs >= sMs) {
-        concurrencyIntervals.push([sMs, Math.max(sMs + 1000, eMs)]);
-      }
+    if (r.updated_at >= fromUtc && r.updated_at < toUtc && !lastTurn.has(r.id)) {
       legacyRunEntries.push({ id: r.id, bucket, primaryAgentId, ag });
     }
   }
@@ -375,7 +384,8 @@ export async function homeOverview(
     const placeholders = legacyRunEntries.map(() => '?').join(',');
     const usageRows = db
       .prepare(
-        `SELECT id, json_extract(payload, '$.usage.total') AS usage_total FROM agent_runs WHERE id IN (${placeholders})`
+        `SELECT id, json_extract(payload, '$.usage.total') AS usage_total FROM agent_runs WHERE id IN (${placeholders})
+         ${ledger ? 'AND NOT EXISTS (SELECT 1 FROM agent_usage_turns t WHERE t.run_id=agent_runs.id)' : ''}`
       )
       .all(...legacyRunEntries.map(item => item.id));
     const usageById = new Map(usageRows.map(row => [row.id, safeJson(row.usage_total)]));
@@ -424,11 +434,6 @@ export async function homeOverview(
       bucket.runs += 1;
       bucket.agentInstances += 1;
       bucket.activeAgentIds.add('project-agent');
-      const sMs = Date.parse(parsed?.createdAt || stamp);
-      const eMs = Date.parse(parsed?.updatedAt || stamp);
-      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs >= sMs) {
-        concurrencyIntervals.push([sMs, Math.max(sMs + 1000, eMs)]);
-      }
       if (projAg) {
         projAg.runs += 1;
         projAg.active = true;
@@ -633,7 +638,7 @@ export async function homeOverview(
     todoItems.push({
       id: `sys-${s.runId || s.id || todoItems.length}`,
       type: 'system',
-      tag: '异常任务',
+      tag: s.issueLabel || '异常任务',
       target: ontNameById.get(s.ontologyId) || s.ontologyId || '',
       title: s.title || s.phase || '待处理异常任务',
       route: `#module=agents&view=agents&agentTab=runs&ontology=${encodeURIComponent(s.ontologyId || 'ops')}&status=system${targetParams}`,
