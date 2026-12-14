@@ -237,6 +237,25 @@ try {
   await verifySearchInput(browser, base);
   const knowledgePage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   try {
+    knowledgePage.on('pageerror', error => errors.push(error.message));
+    await knowledgePage.goto(base + '/#module=home&view=home');
+    const dashboard = knowledgePage.getByRole('region', { name: '本体知识', exact: true });
+    await dashboard.locator('.kb-bar').first().waitFor();
+    assert.equal(await dashboard.locator('.kb-numbers strong').first().innerText(), '5');
+    assert.equal(await dashboard.locator('.kb-bar').count(), 7);
+    const published = dashboard.locator('.kb-column:not(.kb-zero)').first();
+    assert.ok(
+      (await published.boundingBox()).height > 10,
+      '正式页面的安全策略下，实际柱高应反映新增量'
+    );
+    await dashboard.getByRole('button', { name: '累计入库', exact: true }).click();
+    assert.equal(await dashboard.locator('.kb-point').count(), 7);
+    await dashboard.getByRole('button', { name: /每日明细/ }).click();
+    const details = knowledgePage.getByRole('table', { name: '本体知识每日明细' });
+    assert.equal(await details.locator('tbody tr').count(), 7);
+    assert.equal(await details.locator('tfoot td').last().innerText(), '5');
+    await knowledgePage.getByRole('tab', { name: '工作日报' }).click();
+    assert.match(await knowledgePage.locator('.home-report-card').innerText(), /本体知识/);
     await knowledgePage.goto(
       base + '/#module=ontology&view=library&subview=list&claimStatus=all&confirmation=confirmed'
     );

@@ -309,6 +309,9 @@ test('homeOverview combines metrics, token splits, agent ranking, todos, and rep
   );
 
   assert.equal(data.dataUnavailable, false);
+  assert.equal(data.knowledge.rows.length, 7);
+  assert.equal(data.knowledge.rows[0].date, '2026-04-04');
+  assert.match(data.report.markdown, /本体知识 \| 新增 0 条/);
   assert.equal(data.totals.syncTotal, 2);
   assert.equal(data.totals.runs, 2);
   assert.equal(data.totals.agentInstances, 3);
@@ -359,6 +362,7 @@ test('homeOverview combines metrics, token splits, agent ranking, todos, and rep
     new Date('2026-04-10T12:00:00.000Z')
   );
   assert.equal(summary30.buckets.length, 30);
+  assert.equal(summary30.knowledge.rows.length, 30);
   const apr9 = summary30.buckets.find(b => b.key === '2026-04-09');
   assert.equal(apr9.runs, 1);
   assert.equal(apr9.totalTokens, 20000);

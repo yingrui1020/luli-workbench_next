@@ -1523,6 +1523,7 @@ const server = http.createServer(async (req, res) => {
       }
       const overview = await homeOverview(params, {
         client: dataClient,
+        knowledgeRevision: () => workspaceRevision('proposals'),
         store,
         agent,
         projects,
@@ -1530,7 +1531,7 @@ const server = http.createServer(async (req, res) => {
         actionableIssues: oid => actionableIssues(oid, { allowStaleOnAgentTick: true }),
       });
       const payload = { ...overview, session: nonce };
-      if (!overview.dataUnavailable) {
+      if (!overview.dataUnavailable && !overview.knowledge?.unavailable) {
         if (homeOverviewCache.size >= 24 && !homeOverviewCache.has(cacheKey)) {
           homeOverviewCache.delete(homeOverviewCache.keys().next().value);
         }

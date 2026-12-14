@@ -42,6 +42,7 @@ const WORKBENCH_ONLY_JS = [
   'core/search.mjs',
   'core/workspace-state.mjs',
   'home/home-workspace.mjs',
+  'home/home-knowledge.mjs',
   'home/home-charts.mjs',
   'ontology/workbench.mjs',
   'ontology/workbench-editor.mjs',

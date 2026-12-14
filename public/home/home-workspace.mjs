@@ -3,6 +3,7 @@ import { escape as e, icon, showToast, trapDialogFocus } from '../core/ui.mjs';
 import { routeHash } from '../core/workbench-route.mjs';
 import { renderReadingMarkdown } from '../core/reading-markdown.mjs';
 import { getMemoryCache, setMemoryCache } from '../core/workspace-cache.mjs';
+import { renderKnowledge, bindKnowledge, exportKnowledge } from './home-knowledge.mjs';
 import {
   formatTokensCompact,
   renderUpdatesChart,
@@ -43,6 +44,8 @@ export function createHome({ app, shell, navigate, isActive }) {
     start: addDaysStr(today0, -6),
     end: today0,
     tab: 'overview',
+    knowledgeSeries: 'added',
+    knowledgeDate: null,
     selectedIndex: -1,
     editingReport: false,
     reportDraft: '',
@@ -110,6 +113,7 @@ export function createHome({ app, shell, navigate, isActive }) {
   }
 
   async function loadOverview({ signal, refresh = false } = {}) {
+    if (!refresh) state.knowledgeDate = null;
     if (inFlight) {
       inFlight.abort();
       inFlight = null;
@@ -225,6 +229,7 @@ export function createHome({ app, shell, navigate, isActive }) {
         </div>
         <div class="home-tabs" role="tablist" aria-label="工作主页视图">
           <button type="button" class="home-tab" role="tab" data-home-act="tab" data-tab="overview" aria-selected="${state.tab === 'overview'}">${tab1Label}</button>
+          <button type="button" class="home-tab" role="tab" data-home-act="tab" data-tab="knowledge" aria-selected="${state.tab === 'knowledge'}">知识明细</button>
           <button type="button" class="home-tab" role="tab" data-home-act="tab" data-tab="report" aria-selected="${state.tab === 'report'}">${tab2Label}</button>
         </div>
       </div>
@@ -435,7 +440,7 @@ export function createHome({ app, shell, navigate, isActive }) {
       ? '<div class="home-banner" role="alert"><span>资料服务暂时不可连接，当前仅展示 Agent 与知识库侧统计。</span><button type="button" class="secondary" data-home-act="refresh">重试</button></div>'
       : '';
 
-    return `${unavailableBanner}${kpiHtml}${configBarHtml}${focusBarHtml}${chartsHtml}${todoHtml}`;
+    return `${unavailableBanner}${kpiHtml}${renderKnowledge(overview)}${configBarHtml}${focusBarHtml}${chartsHtml}${todoHtml}`;
   }
 
   function renderReportTab() {
@@ -476,7 +481,12 @@ export function createHome({ app, shell, navigate, isActive }) {
       mainHtml =
         '<div class="workspace-body" role="status" aria-busy="true">正在汇总工作台运营数据…</div>';
     } else {
-      mainHtml = state.tab === 'overview' ? renderOverviewTab() : renderReportTab();
+      mainHtml =
+        state.tab === 'overview'
+          ? renderOverviewTab()
+          : state.tab === 'knowledge'
+            ? renderKnowledge(overview, true)
+            : renderReportTab();
     }
 
     let pageHost = app.querySelector('[data-home-page]');
@@ -490,6 +500,7 @@ export function createHome({ app, shell, navigate, isActive }) {
     shell.update({ module: 'home', section: 'home' }, '<span>工作主页</span>');
 
     if (overview && state.tab === 'overview') {
+      bindKnowledge(pageHost, overview.knowledge, state);
       unbindCharts = bindHomeChartInteractions(pageHost, tooltipEl, overview, {
         getSelected: () => state.selectedIndex,
         onSelect: idx => {
@@ -627,12 +638,17 @@ export function createHome({ app, shell, navigate, isActive }) {
       state.start = addDaysStr(today, -(days - 1));
       loadOverview();
     } else if (act === 'tab') {
-      const nextTab = btn.dataset.tab === 'report' ? 'report' : 'overview';
+      const nextTab = ['report', 'knowledge'].includes(btn.dataset.tab)
+        ? btn.dataset.tab
+        : 'overview';
       if (nextTab !== state.tab) {
         state.tab = nextTab;
         state.editingReport = false;
         render();
+        app.querySelector('.home-tab[aria-selected="true"]')?.focus();
       }
+    } else if (act === 'export-knowledge' && overview?.knowledge?.rows?.length) {
+      exportKnowledge(overview.knowledge);
     } else if (act === 'clear-focus') {
       state.selectedIndex = -1;
       render();

@@ -1,4 +1,5 @@
 // Cross-module aggregation for the workbench home dashboard (by-hour day view & by-day summary view).
+import { homeKnowledge } from './home-knowledge.mjs';
 
 const BJ_OFFSET_MS = 8 * 60 * 60 * 1000;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -146,6 +147,12 @@ export function buildDefaultReportMarkdown(overview) {
   lines.push(
     `| 任务与并发 | ${totals.runs} 次（出动 ${totals.agentInstances} 个 Agent 实例） | 峰值并发 ${totals.peakConcurrency}/${totals.concurrencyLimit}（${totals.peakConcurrencyPct}%）· ${totals.activeAgents}/${totals.totalAgents} 类角色活跃 |`
   );
+  if (overview.knowledge?.totals) {
+    const k = overview.knowledge.totals;
+    lines.push(
+      `| 本体知识 | 新增 ${k.added} 条 | 截至 ${range.end} 累计入库 ${k.total} 条，其中现可直接使用 ${k.usable} 条，待核实 ${k.pending} 条 |`
+    );
+  }
   lines.push(
     `| Token 消耗 | ${formatTokensCompact(totals.totalTokens)} | 缓存命中 ${totals.cachePct}% · 非缓存输入与输出 ${formatTokensCompact(totals.freshTokens)} |`
   );
@@ -180,7 +187,7 @@ export function buildDefaultReportMarkdown(overview) {
 
 export async function homeOverview(
   params,
-  { client, store, agent, projects, currentReview, actionableIssues },
+  { client, store, agent, projects, currentReview, actionableIssues, knowledgeRevision },
   now = new Date()
 ) {
   const range = normalizeRange(params, now);
@@ -677,8 +684,17 @@ export async function homeOverview(
     kinds: [],
   };
 
+  let knowledge;
+  try {
+    const dates = range.mode === 'day' ? enumerateDays(addDays(range.end, -6), range.end) : keys;
+    knowledge = homeKnowledge(store, primaryOntology, dates, range, now, knowledgeRevision?.());
+  } catch {
+    // Other metrics and saved reports remain available if the knowledge query fails.
+    knowledge = { unavailable: true };
+  }
   const overview = {
     range,
+    knowledge,
     dataUnavailable,
     totals: {
       syncTotal: totalSync,
