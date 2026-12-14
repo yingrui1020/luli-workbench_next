@@ -8,7 +8,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { EventEmitter } from 'node:events';
 
 import { KnowledgeStore } from '../../src/workbench/knowledge/knowledge-store.mjs';
-import { ReviewedPublication } from '../../src/workbench/knowledge/reviewed-publication.mjs';
+import {
+  ReviewedPublication,
+  changedOverviewIds,
+} from '../../src/workbench/knowledge/reviewed-publication.mjs';
+import { KnowledgeAgent } from '../../src/workbench/agents/knowledge-agent.mjs';
 import {
   businessContext,
   scheduleBusinessUpdates,
@@ -23,7 +27,10 @@ import {
   approvedRecords,
 } from '../../src/workbench/agents/agent-review-flow.mjs';
 import { directoryPolicyVersion } from '../../src/people/organization-scope.mjs';
-import { overviewInventory } from '../../src/workbench/knowledge/overview-questions.mjs';
+import {
+  overviewInventory,
+  overviewEdition,
+} from '../../src/workbench/knowledge/overview-questions.mjs';
 import { topicAuditHash } from '../../src/workbench/knowledge/overview-topics.mjs';
 import { assessedClaims } from '../../src/workbench/knowledge/ontology-governance.mjs';
 import { organizeWithCodex } from '../../src/materials/organization/material-organizer-agent.mjs';
@@ -429,7 +436,41 @@ test('1.3 & 1.4: 部分发布保留残余记录过审凭证（含后续局部返
   assert.equal(dismissedPayload.dismissedReason, '人工清理未完结草稿');
 });
 
-test('2.1: 自动发布瞬态异常不锁死签名、拓扑排序保障二分降级重试、在途提炼防综述风暴与综述新增知识容忍', t => {
+test('综述续审仅容许纯新增，原条目修订、停用、缺失或预览不得借用历史审查', () => {
+  const claim = id => ({ id, version: 1, usable: true, answerPolicy: 'usable' });
+  const original = [claim('b'), claim('c')];
+  const edition = {
+    inventory: overviewInventory(original).version,
+    groups: [{ claimIds: ['b', 'c'] }],
+    publishedGeneration: 1,
+  };
+  const extra = [claim('a'), claim('d')];
+  const all = overviewInventory([...original, ...extra]);
+  assert.deepEqual(overviewEdition(all, edition), overviewInventory(original));
+  for (const patch of [{ version: 2 }, { usable: false }, { answerPolicy: 'qualified' }])
+    assert.equal(
+      overviewEdition(
+        overviewInventory([{ ...original[0], ...patch }, original[1], ...extra]),
+        edition
+      ),
+      null
+    );
+  assert.equal(overviewEdition(overviewInventory([original[0], ...extra]), edition), null);
+  for (const patch of [
+    { previewOnly: true },
+    { publishedGeneration: null },
+    { groups: [{ claimIds: ['c'] }] },
+    { groups: [{ claimIds: ['b', 'c', 'missing'] }] },
+  ])
+    assert.equal(overviewEdition(all, { ...edition, ...patch }), null);
+});
+
+test('2.1: 自动发布瞬态异常不锁死签名、拓扑排序保障二分降级重试、在途提炼防综述风暴与综述新增知识容忍', t =>
+  verifyOverviewCatchup(t, false));
+test('待定修订撤销后原知识恢复可用，续审保持原编号，发布后增量补审', t =>
+  verifyOverviewCatchup(t, true));
+
+function verifyOverviewCatchup(t, restore) {
   const { store, repo, mutate, source, evidence } = createLocalFixture(t);
   store.setPublicationPolicy('ops', true, true);
   const agentStub = { repo, create: (i, o) => repo.createRun(i, o), pump() {} };
@@ -626,10 +667,28 @@ test('2.1: 自动发布瞬态异常不锁死签名、拓扑排序保障二分降
   assert.ok(overviewRunId);
   const overviewRun = repo.getRun(overviewRunId);
   const startGen = overviewRun.publishedGeneration;
+  let pendingId;
+  if (restore) {
+    const current = store.snapshot.records.find(r => r.id === 'claim-east-hours');
+    pendingId = mutate(
+      {
+        action: 'batch',
+        ontologyId: 'ops',
+        records: [{ ...current, text: '每日十点开放，时间待核实。' }],
+        forceReview: true,
+        reason: '核对开放时间',
+      },
+      { actor: 'agent', runId: runObj.id }
+    ).proposalIds[0];
+  }
 
   // 2) Lock overview inventory at startGen, then publish a NEW claim in the background while overview runs!
   const lockedCorpus = overviewInventory(
     assessedClaims(store, { ontologyId: 'ops', projectId: 'all', includeAll: true })
+  );
+  assert.equal(
+    lockedCorpus.items.some(c => c.id === 'claim-east-hours'),
+    !restore
   );
   const groups = [
     {
@@ -676,31 +735,52 @@ test('2.1: 自动发布瞬态异常不锁死签名、拓扑排序保障二分降
     },
   });
 
-  // Publish a brand-new background claim BEFORE overview proposal is published!
-  mutate({
-    action: 'upsert',
-    record: {
-      id: 'claim-late-arrival',
-      kind: 'claim',
-      ontologyId: 'ops',
-      name: '西入口服务台',
-      objectId: 'obj-west',
-      text: '纸灯展西入口设临时服务台。',
-      evidence: objB.evidence,
-    },
-  });
+  if (restore) {
+    store.db.prepare("UPDATE proposals SET state='dismissed' WHERE id=?").run(pendingId);
+  } else
+    mutate({
+      action: 'upsert',
+      record: {
+        id: 'claim-late-arrival',
+        kind: 'claim',
+        ontologyId: 'ops',
+        name: '西入口服务台',
+        objectId: 'obj-west',
+        text: '纸灯展西入口设临时服务台。',
+        evidence: objB.evidence,
+      },
+    });
   const dirtyGen = store.publicationPolicy('ops').dirty;
-  assert.ok(dirtyGen > startGen);
+  assert.ok(restore ? dirtyGen === startGen : dirtyGen > startGen);
+  const pending = {
+    ...repo.getRun(overviewRunId),
+    changes: [{ id: overviewDraftId, state: 'pending' }],
+  };
+  const resume = patch =>
+    KnowledgeAgent.prototype.overviewCorpus.call({ store, repo }, { ...pending, ...patch });
+  assert.deepEqual(resume({}), lockedCorpus);
+  assert.throws(() => resume({ previewOnly: true }), /范围或版本发生变化/);
+  assert.throws(() => resume({ contract: { version: 6 } }), /范围或版本发生变化/);
 
   // Overview MUST still publish without throwing 409, advancing covered to startGen and scheduling incremental catch-up for dirtyGen!
   pub.tick();
   assert.match(store.overviewDocument('ops')?.body || '', /东入口标牌/);
   const policyAfter = store.publicationPolicy('ops');
   assert.equal(policyAfter.covered, startGen);
-  assert.equal(policyAfter.scheduled, dirtyGen);
+  assert.equal(policyAfter.scheduled, restore ? store.publication().generation : dirtyGen);
+  const nextIds = changedOverviewIds(
+    store,
+    'ops',
+    policyAfter.covered,
+    policyAfter.scheduled,
+    store.snapshot.records.find(r => r.id === 'ops')
+  );
+  assert.deepEqual(nextIds, [restore ? 'claim-east-hours' : 'claim-late-arrival']);
   assert.notEqual(policyAfter.overview_run, overviewRunId);
+  pub.tick();
+  assert.equal(store.publicationPolicy('ops').overview_run, policyAfter.overview_run);
   assert.equal(badPropId.length > 0, true);
-});
+}
 
 test('2.2 & 2.3: businessContext 补充正文范围、多资料变更走 orchestrator.followUp、listMaterials 返回完整提炼状态字段', async t => {
   const root = mkdtempSync(join(tmpdir(), 'luli-remote-extract-'));

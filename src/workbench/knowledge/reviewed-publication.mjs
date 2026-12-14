@@ -5,20 +5,19 @@ import { reviewedOverviewBaseline } from '../agents/agent-review-flow.mjs';
 
 import { overviewRunId } from './published-topic-catalog.mjs';
 import { priorTopics } from './overview-topics.mjs';
+import { assessedClaims } from './ontology-governance.mjs';
 
 const overviewInstruction =
   '先总览后分项，客观说明已收录的业务事项、适用范围及查证去向。分页 read_overview_knowledge(view=full)，用 save_overview_topics 分批登记每条知识所属事项。用 submit_overview 提交精简正文和少量知识引用。';
 
 export function changedOverviewIds(store, ontologyId, since, through, overview) {
   const records = new Map(store.snapshot.records.map(r => [r.id, r]));
+  const topics = priorTopics(store.db, overviewRunId(overview));
   const cited = new Set([
     ...Object.keys(overview?.overviewMeta?.basis?.records || {}),
-    ...[
-      ...(overview?.overviewQuestions || []),
-      ...priorTopics(store.db, overviewRunId(overview)),
-    ].flatMap(g => g.claimIds),
+    ...[...(overview?.overviewQuestions || []), ...topics].flatMap(g => g.claimIds),
   ]);
-  return store.db
+  const changes = store.db
     .prepare(
       'SELECT DISTINCT record_id AS id FROM audit WHERE generation>? AND generation<=? ORDER BY record_id'
     )
@@ -29,6 +28,13 @@ export function changedOverviewIds(store, ontologyId, since, through, overview) 
         cited.has(id) ||
         (records.get(id)?.kind === 'claim' && records.get(id).ontologyId === ontologyId)
     );
+  if (!overview?.overviewMeta?.topicIndex || !topics.length) return changes;
+  // Include claims that became usable again without a change to their published version.
+  const assigned = new Set(topics.flatMap(g => g.claimIds));
+  const result = new Set(changes);
+  for (const c of assessedClaims(store, { ontologyId, projectId: 'all', includeAll: true }))
+    if (c.usable && c.answerPolicy === 'usable' && !assigned.has(c.id)) result.add(c.id);
+  return [...result].sort();
 }
 
 const PERMANENT_PUBLISH_ERROR =

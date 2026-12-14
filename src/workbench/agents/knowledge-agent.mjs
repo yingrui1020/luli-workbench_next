@@ -31,6 +31,7 @@ import {
 } from '../knowledge/overview-topics.mjs';
 import {
   overviewInventory,
+  overviewEdition,
   priorQuestionGroups,
   writeQuestionGroups,
   composeQuestionOverview,
@@ -2545,7 +2546,17 @@ export class KnowledgeAgent extends AgentRuntime {
       assessedClaims(this.store, { ontologyId: run.ontologyId, projectId: 'all', includeAll: true })
     );
     if (run.overviewInventoryVersion && run.overviewInventoryVersion !== corpus.version) {
-      if (!(run.changes || []).some(c => c.state === 'pending')) {
+      const pending = run.changes?.some(c => c.state === 'pending');
+      if (pending && run.contract?.version >= 7) {
+        const locked = overviewEdition(corpus, {
+          inventory: run.overviewInventoryVersion,
+          groups: run.overviewTopicWork,
+          previewOnly: run.previewOnly,
+          publishedGeneration: run.publishedGeneration,
+        });
+        if (locked) return locked;
+      }
+      if (!pending) {
         this.repo.updateRun(run.id, {
           overviewInventoryVersion: corpus.version,
           overviewTopicWork: null,
@@ -4131,15 +4142,16 @@ export class KnowledgeAgent extends AgentRuntime {
             throw new AppError('业务事项归属只保存到综述审查记录');
           const corpus = this.overviewCorpus(run),
             groups = this.overviewWork(run, corpus.items);
-          checkTopicCoverage(value.overview, groups, usable);
+          const editionIds = new Set(corpus.items.map(c => c.id));
+          checkTopicCoverage(value.overview, groups, editionIds);
           const seen = new Set(this.repo.readIds(run.id, 'overview', corpus.version, 'claim'));
           const base = run.baseRecords?.find(r => r.id === run.ontologyId);
           const required =
             run.overviewSince && reviewedOverviewBaseline(this.store.db, base, run.contract.version)
               ? this.changedOverviewMembers(run)
-              : usable;
+              : editionIds;
           for (const id of required)
-            if (usable.has(id) && !seen.has(id))
+            if (editionIds.has(id) && !seen.has(id))
               throw new AppError('请先阅读全文并核对事项归属：' + id);
         } else if (run.contract?.version === 6)
           checkQuestionCoverage(value.overview, value.overviewQuestions, usable);

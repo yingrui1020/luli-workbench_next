@@ -2,11 +2,26 @@ import { AppError, canonical, sha } from '../../shared/storage-utils.mjs';
 import { guideReferenceIds, formatGuideReference } from './guide-markdown.mjs';
 
 // Numbers are local to one inventory. Published links and saved assignments always use stable IDs.
+const inventoryVersion = items => sha(canonical(items.map(c => [c.id, c.version])));
+
 export function overviewInventory(claims) {
   const items = claims
     .filter(c => c.usable && c.answerPolicy === 'usable')
     .sort((a, b) => a.id.localeCompare(b.id));
-  return { items, version: sha(canonical(items.map(c => [c.id, c.version]))) };
+  return { items, version: inventoryVersion(items) };
+}
+
+// A submitted edition keeps its numbering through review and publication. Rebuild it only
+// from still-usable claims and require the entire original ID/version list to match.
+export function overviewEdition(corpus, { inventory, groups, previewOnly, publishedGeneration }) {
+  if (inventory === corpus.version) return corpus;
+  if (previewOnly || !Number.isSafeInteger(publishedGeneration) || !Array.isArray(groups))
+    return null;
+  const ids = new Set(groups.flatMap(g => g?.claimIds || []));
+  if (!ids.size || ids.size >= corpus.items.length) return null;
+  const items = corpus.items.filter(c => ids.has(c.id));
+  if (items.length !== ids.size || inventoryVersion(items) !== inventory) return null;
+  return { items, version: inventory };
 }
 
 export function questionPassages(body) {

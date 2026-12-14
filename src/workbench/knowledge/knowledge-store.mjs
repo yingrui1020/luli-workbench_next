@@ -66,6 +66,7 @@ import { publishedTopicCatalog, recordTopicIndex } from './published-topic-catal
 import { findTopics, matchingTopicIds } from './overview-catalog.mjs';
 import {
   overviewInventory,
+  overviewEdition,
   questionPassages,
   checkQuestionCoverage,
   changedOverview,
@@ -2257,6 +2258,7 @@ export class KnowledgeStore extends Store {
       }
     const owningProposal = new Map(proposals.map(p => [p.id, p]));
     const topicIndexes = new Map();
+    const deferredAdditions = new Set();
     const records = [...changes.values()].map(r => {
       const p = owningProposal.get(owners.get(r.id));
       const edition =
@@ -2278,31 +2280,14 @@ export class KnowledgeStore extends Store {
         const usable = new Set(corpus.items.map(c => c.id));
         if (topicEdition) {
           const groups = JSON.parse(edition.groups || 'null');
-          let indexedItems = corpus.items;
-          let expectedUsable = usable;
-          if (
-            edition.inventory !== corpus.version ||
-            edition.audit !== topicAuditHash(corpus.version, groups)
-          ) {
-            const editionClaimIds = new Set(
-              Array.isArray(groups) ? groups.flatMap(g => g?.claimIds || []) : []
-            );
-            const lockedItems = corpus.items.filter(c => editionClaimIds.has(c.id));
-            const lockedVersion = sha(canonical(lockedItems.map(c => [c.id, c.version])));
-            const tolerateAdditions =
-              !edition.previewOnly &&
-              Number.isSafeInteger(edition.publishedGeneration) &&
-              edition.inventory === lockedVersion &&
-              edition.audit === topicAuditHash(edition.inventory, groups);
-            if (!tolerateAdditions)
-              fail('当前知识范围或业务归属与审查版本不同，请重新核对综述', 409);
-            indexedItems = lockedItems;
-            expectedUsable = new Set(lockedItems.map(c => c.id));
-          }
-          checkTopicCoverage(r.overview, groups, expectedUsable);
+          const locked = overviewEdition(corpus, { ...edition, groups });
+          if (!locked || edition.audit !== topicAuditHash(locked.version, groups))
+            fail('当前知识范围或业务归属与审查版本不同，请重新核对综述', 409);
+          if (locked.version !== corpus.version) deferredAdditions.add(r.id);
+          checkTopicCoverage(r.overview, groups, new Set(locked.items.map(c => c.id)));
           topicIndexes.set(r.id, {
             groups,
-            versions: indexedItems.map(c => [c.id, c.version]),
+            versions: locked.items.map(c => [c.id, c.version]),
           });
         } else {
           let expectedUsable = usable;
@@ -2353,9 +2338,18 @@ export class KnowledgeStore extends Store {
       changedIds: ids,
       op,
       resultData: { adoptedIds: ids, proposalIds: proposals.map(p => p.id) },
-      effects: () => {
+      effects: result => {
         for (const r of records)
-          if (topicIndexes.has(r.id)) recordTopicIndex(this.db, r, topicIndexes.get(r.id));
+          if (topicIndexes.has(r.id)) {
+            recordTopicIndex(this.db, r, topicIndexes.get(r.id));
+            // Resolving a pending revision can restore usability without a new claim commit.
+            if (deferredAdditions.has(r.id))
+              this.db
+                .prepare(
+                  'UPDATE reviewed_publication SET dirty=? WHERE ontology=? AND epoch=? AND overview_run=? AND dirty=scheduled AND coalesce(overview_enabled,enabled)=1'
+                )
+                .run(result.generation, r.id, r.epoch || 0, r.overviewMeta.reviewRunId);
+          }
         const save = this.db.prepare(
           "UPDATE proposals SET payload=?,state='accepted',updated_at=? WHERE id=?"
         );
