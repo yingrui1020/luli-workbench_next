@@ -10,6 +10,17 @@ import { KnowledgeStore } from '../../src/workbench/knowledge/knowledge-store.mj
 import { OntologySources } from '../../src/workbench/knowledge/ontology-sources.mjs';
 import { KnowledgeAgent } from '../../src/workbench/agents/knowledge-agent.mjs';
 import { createBackup, restoreBackup } from '../../src/runtime/backup.mjs';
+import { transientConnection } from '../../src/clients/codex-client.mjs';
+
+test('an incomplete roster is a retryable service error, never an empty directory', async () => {
+  const sources = new OntologySources({ snapshot: { records: [] } }, { request: async () => ({}) });
+  sources.synchronize = async () => ({ id: 'frozen', versions: [], sources: [] });
+  await assert.rejects(
+    sources.freeze({ id: 'run' }, []),
+    error =>
+      error.status === 502 && transientConnection(error) && error.message.includes('人员列表')
+  );
+});
 
 test('ontology reads every accepted chat window over HTTP and rebuilding never recollects or resets shared progress', async () => {
   const root = mkdtempSync(join(tmpdir(), 'luli-ontology-http-')),

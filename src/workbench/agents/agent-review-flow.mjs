@@ -177,7 +177,7 @@ export function repairInstructions(run) {
       JSON.stringify(review?.findings || [])
     );
   return (
-    '\n返工沿用本任务、原资料版本和候选。优先修复能由原文核实的具体意见，保留业务分歧。同一问题已尝试两轮且没有新证据时，说明所缺证据或检验失败的具体原因，继续处理其他未解决的问题。用 read_candidates 按关键词找到旧记录及 hash，优先用 revise_candidate 局部修改或有依据地撤回。先核实具体分歧，原文无法支持的宽口径可以收窄为已证实观察，缺少外部材料在 gaps 说明。只把必须选择业务口径的问题留给用户。同一来源的多个群聊窗口按来源汇总 sourceCoverage。新增知识使用 submit_changes。' +
+    '\n返工沿用本任务、原资料版本和候选。优先修复能由原文核实的具体意见，保留业务分歧。同一问题已尝试两轮且没有新证据时，说明所缺证据或检验失败的具体原因，继续处理其他未解决的问题。用 read_candidates 按 proposalId 核对当前建议，按组用 revise_candidate 局部修改或有依据地撤回。expectedHash 填 "read"，不抄写版本号。引用未改就省略 evidence，新增引用先读原文，唯一匹配时 snapshotId 填 "read"。版本变化后重新读取核对，禁止重复发送失败请求。先核实具体分歧，原文无法支持的宽口径可以收窄为已证实观察，缺少外部材料在 gaps 说明。只把必须选择业务口径的问题留给用户。同一来源的多个群聊窗口按来源汇总 sourceCoverage。新增知识使用 submit_changes。' +
     '\n上次独立审查：' +
     JSON.stringify({ summary: review?.summary, findings: review?.findings }) +
     '\n用户已经裁决的问题：' +

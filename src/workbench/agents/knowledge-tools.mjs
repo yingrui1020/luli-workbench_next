@@ -18,7 +18,7 @@ export const KNOWLEDGE_TOOLS = [
   ...packetTools,
   tool(
     'revise_candidate',
-    '在提炼阶段或返工阶段修订本任务的候选。patches 传记录 id 和改动字段，withdrawIds 撤回无依据的记录，renameIds 可将本批尚未发布的业务草稿对象按 {旧编号: 新编号} 改名并自动同步同批所有关联引用。若已引用的对象更新，用 get_record 分页读完，确认仍支持本条后以 referenceHashes 提交对象 id 和当前 hash，再送独立审查。',
+    '先用 read_candidates 读取本任务的候选，expectedHash 填 "read" 即绑定该建议的已读版本，无需抄写长编号。每次只改同一 proposalId 下的记录，每个 id 只出现一次。patches 只传记录 id 和改动字段。引用未变就省略 evidence，新增引用的 snapshotId 可填 "read"，仅当本次任务中已读来源与段落或图片唯一匹配时生效。保存后或遇到冲突须重新读取再改。withdrawIds 撤回无依据的记录，renameIds 可将本批尚未发布的业务草稿对象按 {旧编号: 新编号} 改名并自动同步同批所有关联引用。若已引用的对象更新，用 get_record 分页读完，确认仍支持本条后以 referenceHashes 提交对象 id 和当前 hash，再送独立审查。',
     {
       proposalId: string,
       expectedHash: string,

@@ -451,6 +451,107 @@ test('a local repair retains its prior version and only independently approved r
   assert.deepEqual(store.bootstrap('ops').reviewWork.readyIds, []);
 });
 
+test('repair binds the read version, refreshes conflicts and resolves only unique evidence', async t => {
+  const { store, source, evidence, topic, command } = setup(t);
+  const sources = new SourceService(store, { codeRoot });
+  const agent = new KnowledgeAgent(store, sources, { codeRoot, automatic: false });
+  t.after(async () => {
+    await agent.close();
+    await sources.close();
+  });
+  command({ action: 'upsert', record: topic });
+  const run = agent.repo.createRun({ ontologyId: 'ops', sourceIds: ['doc'] });
+  const { snapshotId } = source;
+  agent.repo.read(run.id, 'doc', snapshotId, 'block', ['b']);
+  const create = id =>
+    command(
+      {
+        action: 'upsert',
+        record: {
+          id,
+          kind: 'claim',
+          ontologyId: 'ops',
+          objectId: topic.id,
+          name: id,
+          text: '十一月活动',
+          evidence,
+        },
+      },
+      { actor: 'agent', runId: run.id }
+    ).proposalIds[0];
+  const proposalId = create('claim-a'),
+    other = create('claim-b');
+  agent.repo.updateRun(run.id, {
+    status: 'running',
+    repairRound: 1,
+    sourceVersions: [{ id: 'doc', snapshotId }],
+  });
+  const read = () => agent.invoke(run.id, 'read_candidates', { proposalId });
+  const change = {
+    proposalId,
+    expectedHash: 'read',
+    reason: '按原文限定范围',
+    patches: [
+      {
+        id: 'claim-a',
+        text: '十一月活动适用于美国。',
+        evidence: [{ ...evidence[0], snapshotId: 'read' }],
+      },
+    ],
+  };
+  const revise = (patch = {}, callId) =>
+    agent.invoke(run.id, 'revise_candidate', { ...change, ...patch }, callId);
+  await assert.rejects(revise(), /重新 read_candidates/);
+  const first = (await read()).items[0];
+  await assert.rejects(
+    revise({ proposalId: other, patches: [{ id: 'claim-b', text: '另一项' }] }),
+    /重新 read_candidates/
+  );
+  const external = store.repairCandidate(
+    agent.repo.getRun(run.id),
+    {
+      ...change,
+      expectedHash: first.hash,
+      patches: [{ id: 'claim-a', text: '活动在十一月。' }],
+    },
+    'external-revision'
+  );
+  await assert.rejects(revise(), /版本已变化/);
+  const fresh = (await read()).items[0];
+  assert.equal(fresh.hash, external.hash);
+  assert.notEqual(fresh.hash, first.hash);
+  await assert.rejects(revise({ expectedHash: first.hash }), /版本已变化/);
+  await read();
+  await assert.rejects(
+    revise({ patches: [{ id: 'claim-b', text: '不能跨建议修改' }] }),
+    /只提交该建议/
+  );
+  await read();
+  await assert.rejects(
+    revise({ patches: [{ id: 'claim-a', evidence: [{ ...evidence[0], snapshotId: 'wrong' }] }] }),
+    /超出冻结材料/
+  );
+  await read();
+  const saved = await revise({}, 'repair-by-read');
+  assert.equal(saved.amended, 1);
+  assert.deepEqual(await revise({}, 'repair-by-read'), saved);
+  assert.deepEqual((await read()).items[0].record.evidence, evidence);
+  assert.deepEqual(
+    agent.repo.getRun(run.id).repairErrors.map(x => x.proposalId),
+    [other]
+  );
+  const second = 'a'.repeat(64);
+  agent.repo.read(run.id, 'doc', second, 'block', ['b']);
+  agent.repo.updateRun(run.id, {
+    sourceVersions: [
+      { id: 'doc', snapshotId },
+      { id: 'doc', snapshotId: second },
+    ],
+  });
+  await assert.rejects(revise(), /无法唯一确定/);
+  assert.equal((await read()).items[0].hash, saved.hash);
+});
+
 test('repairing a changed dependency requires its entire current version and a new review', async t => {
   const { store, source, evidence, topic, command } = setup(t);
   const sources = new SourceService(store, { codeRoot });

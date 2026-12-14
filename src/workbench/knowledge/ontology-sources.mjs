@@ -246,6 +246,8 @@ export class OntologySources {
       readOnly: manual,
       records: usable.map(({ sourceId, snapshotId }) => ({ sourceId, snapshotId })),
     });
+    if (!Array.isArray(roster?.people))
+      throw new AppError('资料服务未返回有效人员列表，已保留任务进度', 502);
     const people = [
       ...new Map(
         [...(manifest.people || []), ...roster.people].map(person => [person.id, person])

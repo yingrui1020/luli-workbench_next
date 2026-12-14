@@ -1607,7 +1607,28 @@ export class KnowledgeStore extends Store {
     return changes;
   }
 
-  repairCandidate(run, args, op) {
+  repairEvidence(run, evidence) {
+    if (evidence.snapshotId !== 'read') return evidence;
+    const { sourceId, appearanceId, imageId, blockId } = evidence;
+    const kind = appearanceId ? 'roster' : imageId ? 'image' : 'block';
+    const item = appearanceId || imageId || blockId;
+    const scope = new Set(
+      (run.sourceVersions || []).filter(s => s.id === sourceId).map(s => s.snapshotId)
+    );
+    const matches =
+      item &&
+      this.db
+        .prepare(
+          'SELECT DISTINCT snapshot_id FROM agent_read_ledger WHERE run_id=? AND source_id=? AND kind=? AND item_id=?'
+        )
+        .all(run.id, sourceId, kind, item)
+        .filter(row => scope.has(row.snapshot_id));
+    if (matches?.length !== 1)
+      fail('无法唯一确定已读的原文版本，请重新读取对应段落或图片，明确填写 snapshotId');
+    return { ...evidence, snapshotId: matches[0].snapshot_id };
+  }
+
+  repairCandidate(run, args, op, readHash) {
     const archiveId = 'history-' + op;
     op = this.receipt({ operationId: op, ...args }, { actor: 'agent', runId: run.id });
     if (op.prior) return op.prior;
@@ -1615,14 +1636,15 @@ export class KnowledgeStore extends Store {
       .prepare("SELECT payload FROM proposals WHERE id=? AND state='pending' AND ontology=?")
       .get(args.proposalId, run.ontologyId);
     const p = row && JSON.parse(row.payload);
-    if (
-      !p ||
-      p.runId !== run.id ||
-      p.type !== 'change' ||
-      p.amendments?.length ||
-      proposalHash(p) !== args.expectedHash
-    )
-      fail('候选版本已变化或含人工修订，请重新核对', 409);
+    if (!p || p.runId !== run.id || p.type !== 'change')
+      fail('当前任务没有这条待处理建议，请用 read_candidates 重新定位，不要重复提交', 409);
+    if (p.amendments?.length) fail('候选含人工修订，不能覆盖，请保留并说明分歧', 409);
+    const expected = args.expectedHash === 'read' ? readHash : args.expectedHash;
+    if (!expected || proposalHash(p) !== expected)
+      fail(
+        '候选版本已变化或版本号不匹配，请按 proposalId 重新 read_candidates 核对，再用 expectedHash="read" 提交',
+        409
+      );
     if (!plain(args.reason)) fail('请说明局部返工依据');
     const patches = args.patches || [],
       withdraw = args.withdrawIds || [];
@@ -1691,7 +1713,9 @@ export class KnowledgeStore extends Store {
       new Set(affected).size !== affected.length ||
       affected.some(id => !renamedBaseRecords.some(r => r.id === id))
     )
-      fail('请指定当前建议中的不同记录或已核对的关联对象');
+      fail(
+        '请按 proposalId 重新读取候选，只提交该建议里的记录。每个 id 只能修改或撤回一次，也可提交已核对的关联对象'
+      );
     const readonly = new Set([
       'kind',
       'ontologyId',
@@ -1716,6 +1740,8 @@ export class KnowledgeStore extends Store {
         if (Object.keys(patch).some(k => readonly.has(k)))
           fail('不支持修改候选的范围、身份或系统字段');
         const next = { ...r, ...patch };
+        if (Array.isArray(patch.evidence))
+          next.evidence = patch.evidence.map(e => this.repairEvidence(run, e));
         if (r.kind === 'claim' && patch.text !== undefined) next.body = patch.text;
         if (r.kind === 'ontology' && (run.taskType !== 'overview' || next.body !== r.body))
           fail('返工不能改写人工指南或超出本次任务范围');
@@ -1724,7 +1750,9 @@ export class KnowledgeStore extends Store {
             !run.sourceVersions.some(s => s.id === e.sourceId && s.snapshotId === e.snapshotId) &&
             !(r.evidence || []).some(old => canonical(old) === canonical(e))
           )
-            fail('修订依据超出冻结材料');
+            fail(
+              '修订依据超出冻结材料，请核对来源和段落。已读且只有一个版本时可填 snapshotId="read"，不改变引用时省略 evidence'
+            );
         this.verifyEvidence(next, { actor: 'agent', runId: run.id });
         return next;
       });

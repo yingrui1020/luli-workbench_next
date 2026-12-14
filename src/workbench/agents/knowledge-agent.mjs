@@ -334,6 +334,7 @@ export class KnowledgeAgent extends AgentRuntime {
     super(store, sources, options);
     this.reviewer = options.reviewer || reviewCandidates;
     this.repairPackets = new Map();
+    this.repairReads = new Map();
     this.reviewReadTools = [...KNOWLEDGE_TOOLS, diffTool].filter(t =>
       [
         'read_context',
@@ -1640,6 +1641,7 @@ export class KnowledgeAgent extends AgentRuntime {
       }
     } finally {
       this.repairPackets.delete(run.id);
+      this.repairReads.delete(run.id);
       await control.rpc?.close();
       if (this.controls.get(run.id) === control) this.controls.delete(run.id);
     }
@@ -1677,13 +1679,25 @@ export class KnowledgeAgent extends AgentRuntime {
       };
     }
     if (control.stopped || this.closed) return;
+    const reviewed = this.repo.getRun(run.id);
+    // Keep the failed tool calls in history. Only an unresolved failure can hold up this review.
+    const blockers = (qualityReview.findings || []).filter(f => f.severity === 'blocking');
+    const repairErrors = (reviewed.repairErrors || []).filter(err => {
+      if (qualityReview.verdict === 'passed') return false;
+      return (
+        !err.proposalId ||
+        !blockers.length ||
+        blockers.some(f => !f.proposalIds?.length || f.proposalIds.includes(err.proposalId))
+      );
+    });
     const outcome = repairOutcome(
-      this.repo.getRun(run.id),
+      { ...reviewed, repairErrors },
       qualityReview,
       reviewer.rules.maxReworkRounds ?? 2
     );
     update({
       qualityReview,
+      repairErrors,
       reviewReady: qualityReview.verdict === 'error',
       ...(qualityReview.verdict !== 'error' ? { reviewChunkProgress: null } : {}),
       connectionRetries: 0,
@@ -2777,24 +2791,41 @@ export class KnowledgeAgent extends AgentRuntime {
           })
         );
       const packet = this.repairPackets.get(runId);
-      return name === 'read_candidates' ? packet.read(args) : packet.readBlock(args);
+      if (name === 'read_cited_block') return packet.readBlock(args);
+      const page = packet.read(args);
+      // Bind only versions delivered to this execution. Never substitute the latest DB value.
+      const versions = this.repairReads.get(runId) || new Map();
+      for (const item of page.items) versions.set(item.proposalId, item.hash);
+      this.repairReads.set(runId, versions);
+      return page;
     }
     if (name === 'revise_candidate') {
       const op = 'repair-' + sha(run.id + callId).slice(0, 48);
-      if (this.store.data.remote) await this.sources.synchronize();
+      const versions = this.repairReads.get(runId);
+      const readHash = versions?.get(args.proposalId);
+      if (this.store.data.remote) {
+        await this.sources.synchronize();
+        run = this.repo.getRun(runId);
+        if (run.status !== 'running' || run.revokedMaterial || run.archivedAt)
+          throw new AppError('本次持续更新已停止', 409);
+      }
       let result;
       try {
-        result = this.store.repairCandidate(run, args, op);
+        result = this.store.repairCandidate(run, args, op, readHash);
       } catch (error) {
+        // Force a fresh packet on the next read after a conflicting edit.
+        this.repairPackets.delete(runId);
+        versions?.delete(args.proposalId);
         if (run.repairRound) {
           const priorErrors = Array.isArray(run.repairErrors) ? run.repairErrors : [];
           this.repo.updateRun(run.id, {
             repairErrors: [
-              ...priorErrors.slice(-4),
+              ...priorErrors.filter(err => err.proposalId !== args.proposalId).slice(-4),
               {
                 at: new Date().toISOString(),
                 round: run.repairRound,
                 tool: 'revise_candidate',
+                proposalId: args.proposalId,
                 message: String(error.message || '返工保存失败').slice(0, 500),
               },
             ],
@@ -2803,10 +2834,13 @@ export class KnowledgeAgent extends AgentRuntime {
         throw error;
       }
       this.repairPackets.delete(runId);
+      versions?.delete(args.proposalId);
       const renamed = result.renamed && Object.keys(result.renamed).length ? result.renamed : null;
-      const withdrawn = new Set(Array.isArray(result.withdrawn) ? result.withdrawn : []);
+      const withdrawn = new Set((args.withdrawIds || []).map(id => renamed?.[id] || id));
       const runPatch = {
-        repairErrors: [],
+        repairErrors: (run.repairErrors || []).filter(
+          err => err.proposalId && err.proposalId !== args.proposalId
+        ),
         reviseCount: (run.reviseCount || 0) + 1,
       };
       if ((renamed || withdrawn.size) && Array.isArray(run.changes)) {
