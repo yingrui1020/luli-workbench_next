@@ -6,6 +6,7 @@ import { carryOverview, overviewGaps } from '../../src/workbench/knowledge/overv
 import { topicReviewQueue } from '../../src/workbench/knowledge/overview-topic-review.mjs';
 import { reviewSlices } from '../../src/workbench/agents/agent-reviewer.mjs';
 import { reviewOutcome } from '../../src/workbench/agents/agent-review-flow.mjs';
+import { KnowledgeAgent } from '../../src/workbench/agents/knowledge-agent.mjs';
 import {
   checkTopicCoverage,
   composeTopicOverview,
@@ -80,6 +81,19 @@ test('自动综述只沿用未变、已读且逐条无异议的归属，正文�
   );
   assert.deepEqual([...reads], ['ok']);
   assert.equal(run.overviewCarry.checked, 1);
+  assert.equal(run.overviewCarry.corrections, 1);
+  const page = KnowledgeAgent.prototype.overviewKnowledgePage.call(
+    { repo, store: { snapshot: { records: [] } } },
+    run,
+    { view: 'pending' },
+    groups,
+    corpus,
+    overviewGaps(items, groups, reads, null)
+  );
+  assert.deepEqual(
+    page.items.filter(r => r.previousReviewIssue).map(r => [r.id, r.previousReviewIssue]),
+    [['disputed', '归属有误']]
+  );
   assert.equal(run.qualityReview, undefined);
   assert.equal(overviewGaps(items, groups, reads, null).info.requiredUnread, 6);
   const audit = () => topicReviewQueue({ db, repo, items, run, objects: new Map() }).status();
@@ -106,6 +120,115 @@ test('自动综述只沿用未变、已读且逐条无异议的归属，正文�
     ['edited', 'ok']
   );
   assert.equal(resumed.qualityReview, undefined);
+
+  // Repeated interruptions must refer back to the original evidence, even when
+  // an intermediate attempt didn't need a new reviewer decision for this item.
+  prior.createdAt = '1';
+  const middle = {
+    ...run,
+    taskType: 'overview',
+    id: 'new',
+    status: 'interrupted',
+    reviewReady: true,
+    qualityReview: { verdict: 'running' },
+  };
+  db.prepare("INSERT INTO agent_runs VALUES('new','ops','interrupted','2',?)").run(
+    JSON.stringify(middle)
+  );
+  repo.getRun = id => (id === 'prior' ? prior : middle);
+  const follow = {
+    ...base,
+    id: 'follow',
+    createdAt: '3',
+    publishedGeneration: 6,
+    overviewInventoryVersion: 'follow',
+  };
+  repo.updateRun = (id, patch) => Object.assign(follow, patch);
+  const transfer = () => {
+    follow.overviewCarry = null;
+    follow.overviewTopicWork = null;
+    return carryOverview(repo, follow, corpus, []).flatMap(g => g.claimIds);
+  };
+  assert.deepEqual(transfer(), ['ok']);
+  const proof = JSON.parse(
+    db
+      .prepare(
+        "SELECT payload FROM agent_run_events WHERE run_id='follow' AND type='overview-inherited'"
+      )
+      .get().payload
+  );
+  assert.equal(proof.records[0].origin, prior.id);
+  prior.revokedMaterial = true;
+  assert.deepEqual(transfer(), []);
+  prior.revokedMaterial = false;
+  db.exec("INSERT INTO audit VALUES('ok',5)");
+  assert.deepEqual(transfer(), []);
+  db.exec("UPDATE audit SET generation=4 WHERE record_id='ok'");
+  repo.log(middle.id, 'overview-topic-check', '', {
+    records: [{ ...proof.records[0], issue: '需要重新核对' }],
+  });
+  assert.deepEqual(transfer(), []);
+});
+
+test('大批归属问题只回显少量样例，逐条修订意见仍完整保留', () => {
+  const items = Array.from({ length: 18 }, (_, i) => ({ id: String(i), version: 1, text: '样例' }));
+  const queue = topicReviewQueue({
+    db: { prepare: () => ({ all: () => [] }) },
+    repo: { log() {} },
+    run: {
+      id: 'demo',
+      overviewTopicWork: [{ section: '活动', topic: '时间', claimIds: items.map(r => r.id) }],
+    },
+    items,
+    objects: new Map(),
+  });
+  const batch = queue.next(null, 'reviewer');
+  const last = queue.next(
+    {
+      batchId: batch.batchId,
+      checkedEach: true,
+      note: '逐条核对',
+      issues: batch.items.map(({ n }) => ({ n, reason: '需要调整归属' })),
+    },
+    'reviewer'
+  );
+  assert.equal(last.remaining, 0);
+  assert.equal(last.issues, 18);
+  assert.equal(last.findings.length, 8);
+  assert.equal(queue.status().issues.length, 18);
+});
+
+test('旧稿依赖变更后结束本次审查，保留检查记录，不按连接错误循环重试', async () => {
+  const run = {
+    id: 'old',
+    ontologyId: 'ops',
+    trigger: 'publication',
+    contract: { version: 7 },
+    sourceIds: [],
+    reviewerConfig: { enabled: true, scope: { sourceIds: [] } },
+  };
+  const state = { status: 'running', qualityReview: { verdict: 'running' } };
+  await KnowledgeAgent.prototype.finishReview.call(
+    {
+      store: {
+        publicationPolicy: () => ({
+          overviewEnabled: true,
+          overview_run: run.id,
+          scheduled: 4,
+          dirty: 5,
+        }),
+      },
+      reviewCurrentCandidates: async () => {
+        throw Object.assign(new Error('知识范围发生变化'), { code: 'OVERVIEW_CHANGED' });
+      },
+    },
+    run,
+    {},
+    patch => Object.assign(state, patch)
+  );
+  assert.equal(state.status, 'interrupted');
+  assert.equal(state.qualityReview.verdict, 'running');
+  assert.match(state.phase, /已保留核验进度/);
 });
 
 test('综述一次提示所有错配标题和引用，按原序号找缺口', () => {

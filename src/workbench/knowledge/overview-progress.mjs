@@ -39,6 +39,78 @@ export function sectionIndex(items, groups) {
   }));
 }
 
+function compatibleSource(old, run) {
+  const base = r => r.baseRecords?.find(b => b.id === r.ontologyId);
+  const context = r =>
+    canonical([r.contract, r.guideSnapshot, r.sourceIds, base(r).overview, base(r).overviewMeta]);
+  return (
+    old &&
+    !old.legacy &&
+    !old.archivedAt &&
+    !old.revokedMaterial &&
+    !old.previewOnly &&
+    old.ontologyId === run.ontologyId &&
+    old.epoch === run.epoch &&
+    old.trigger === 'publication' &&
+    old.overviewSince === run.overviewSince &&
+    (old.qualityReview?.verdict === 'changes_requested' ||
+      (old.status === 'interrupted' &&
+        old.reviewReady &&
+        old.qualityReview?.verdict === 'running')) &&
+    old.overviewInventoryVersion &&
+    old.overviewTopicWork?.length &&
+    old.publishedGeneration &&
+    old.publishedGeneration <= run.publishedGeneration &&
+    base(old) &&
+    base(run) &&
+    context(old) === context(run)
+  );
+}
+
+function index(groups) {
+  const map = new Map();
+  for (const g of groups)
+    for (const id of g.claimIds) {
+      if (!map.has(id)) map.set(id, []);
+      map.get(id).push(topicKey(g));
+    }
+  return map;
+}
+
+// Inherited events only point to evidence. Reopen the original check, not a chain of approvals.
+function checkedSource(repo, old) {
+  const touched = new Set(
+    repo.db
+      .prepare('SELECT DISTINCT record_id FROM audit WHERE generation>?')
+      .all(old.publishedGeneration)
+      .map(r => r.record_id)
+  );
+  const read = new Set(repo.readIds(old.id, 'overview', old.overviewInventoryVersion, 'claim'));
+  const proofs = new Map();
+  for (const { payload } of repo.db
+    .prepare(
+      "SELECT payload FROM agent_run_events WHERE run_id=? AND type='overview-topic-check' ORDER BY id"
+    )
+    .iterate(old.id)) {
+    for (const proof of JSON.parse(payload).records || []) proofs.set(proof.id, proof);
+  }
+  return { touched, read, proofs, groups: index(old.overviewTopicWork) };
+}
+
+function priorLinks(repo, old) {
+  const marker = old.overviewCarry;
+  if (!marker?.checked || marker.inventory !== old.overviewInventoryVersion) return new Map();
+  const row = repo.db
+    .prepare(
+      "SELECT payload FROM agent_run_events WHERE run_id=? AND type='overview-inherited' ORDER BY id DESC LIMIT 1"
+    )
+    .get(old.id);
+  const saved = row && JSON.parse(row.payload);
+  if (!saved || saved.inventory !== marker.inventory || saved.source !== marker.source)
+    return new Map();
+  return new Map(saved.records.map(r => [r.id, { ...r, origin: r.origin || saved.source }]));
+}
+
 // Transfer individual independent checks only. Never inherit a verdict or a proposal.
 export function carryOverview(repo, run, corpus, current) {
   if (
@@ -63,86 +135,54 @@ export function carryOverview(repo, run, corpus, current) {
     )
     .get(run.ontologyId, run.createdAt, run.overviewSince);
   const old = row && repo.getRun(row.id);
-  const base = r => r.baseRecords?.find(b => b.id === r.ontologyId);
-  if (
-    !old ||
-    old.legacy ||
-    old.archivedAt ||
-    old.revokedMaterial ||
-    old.previewOnly ||
-    old.epoch !== run.epoch ||
-    !(
-      old.qualityReview?.verdict === 'changes_requested' ||
-      (old.status === 'interrupted' && old.reviewReady && old.qualityReview?.verdict === 'running')
-    ) ||
-    !old.overviewInventoryVersion ||
-    !old.overviewTopicWork?.length ||
-    !old.publishedGeneration ||
-    old.publishedGeneration > run.publishedGeneration ||
-    !base(old) ||
-    !base(run) ||
-    canonical([
-      old.contract,
-      old.guideSnapshot,
-      old.sourceIds,
-      base(old).overview,
-      base(old).overviewMeta,
-    ]) !==
-      canonical([
-        run.contract,
-        run.guideSnapshot,
-        run.sourceIds,
-        base(run).overview,
-        base(run).overviewMeta,
-      ])
-  ) {
+  if (!compatibleSource(old, run)) {
     repo.updateRun(run.id, { overviewCarry: marker });
     return current;
   }
-  const touched = new Set(
-    repo.db
-      .prepare('SELECT DISTINCT record_id FROM audit WHERE generation>?')
-      .all(old.publishedGeneration)
-      .map(r => r.record_id)
-  );
-  const read = new Set(repo.readIds(old.id, 'overview', old.overviewInventoryVersion, 'claim'));
+  const previous = checkedSource(repo, old);
+  const links = priorLinks(repo, old);
+  const originals = new Map();
+  function original(id) {
+    if (!originals.has(id)) {
+      const row = repo.db
+        .prepare(
+          "SELECT id FROM agent_runs WHERE id=? AND status IN ('partial','interrupted') AND created_at<?"
+        )
+        .get(id, old.createdAt);
+      const source = row && repo.getRun(row.id);
+      originals.set(id, compatibleSource(source, old) ? checkedSource(repo, source) : null);
+    }
+    return originals.get(id);
+  }
   const seen = new Set(repo.readIds(run.id, 'overview', corpus.version, 'claim'));
-  const proofs = new Map();
-  for (const { payload } of repo.db
-    .prepare(
-      "SELECT payload FROM agent_run_events WHERE run_id=? AND type='overview-topic-check' ORDER BY id"
-    )
-    .all(old.id)) {
-    for (const proof of JSON.parse(payload).records || []) proofs.set(proof.id, proof);
-  }
-  function index(groups) {
-    const map = new Map();
-    for (const g of groups)
-      for (const id of g.claimIds) {
-        if (!map.has(id)) map.set(id, []);
-        map.get(id).push(topicKey(g));
-      }
-    return map;
-  }
-  const before = index(old.overviewTopicWork),
-    now = index(current);
+  const now = index(current);
   const merged = new Map(current.map(g => [topicKey(g), { ...g, claimIds: [...g.claimIds] }]));
   const oldGroups = new Map(old.overviewTopicWork.map(g => [topicKey(g), g]));
   const ids = [],
-    checks = [];
+    checks = [],
+    corrections = [];
   for (const claim of corpus.items) {
-    const id = claim.id,
-      proof = proofs.get(id),
-      topics = before.get(id)?.sort();
+    const id = claim.id;
+    const topics = previous.groups.get(id)?.sort();
+    if (!topics?.length || !previous.read.has(id)) continue;
+    const signature = sha(canonical([id, claim.version, topics]));
+    // A fresh objection always wins, even if an older reviewer accepted the assignment.
+    const link = previous.proofs.has(id) ? null : links.get(id);
+    if (link && (link.issue || link.signature !== signature)) continue;
+    const source = link ? original(link.origin) : previous;
+    const proof = source?.proofs.get(id);
     if (
       !proof ||
-      proof.issue ||
-      !topics?.length ||
-      !read.has(id) ||
-      [id, claim.objectId, claim.fromId, claim.toId].some(dep => dep && touched.has(dep)) ||
-      proof.signature !== sha(canonical([id, claim.version, topics]))
+      proof.signature !== signature ||
+      !source.read.has(id) ||
+      (link && canonical(source.groups.get(id)?.sort() || []) !== canonical(topics)) ||
+      [id, claim.objectId, claim.fromId, claim.toId].some(dep => dep && source.touched.has(dep))
     )
       continue;
+    if (proof.issue) {
+      if (!link) corrections.push([id, proof.issue]);
+      continue;
+    }
     if (now.has(id) && canonical(now.get(id).sort()) !== canonical(topics)) continue;
     // Never undo removals or introduce whole new sections halfway through a draft.
     if (!now.has(id)) {
@@ -154,14 +194,24 @@ export function carryOverview(repo, run, corpus, current) {
       marker.assigned++;
     }
     if (!seen.has(id)) ids.push(id);
-    checks.push({ id, signature: proof.signature });
+    checks.push({ id, signature, ...(link && { origin: link.origin }) });
   }
-  Object.assign(marker, { source: old.id, read: ids.length, checked: checks.length });
+  Object.assign(marker, {
+    source: old.id,
+    read: ids.length,
+    checked: checks.length,
+    corrections: corrections.length,
+  });
   const groups = [...merged.values()];
   repo.db.exec('SAVEPOINT overview_resume');
   try {
     if (ids.length) repo.read(run.id, 'overview', corpus.version, 'claim', ids);
-    // Separate event type preserves provenance and prevents transitive handoffs.
+    if (corrections.length)
+      repo.log(run.id, 'overview-corrections', '上轮归属意见随待核对条目逐页提供', {
+        inventory: corpus.version,
+        corrections,
+      });
+    // Only reviewer events can serve as original proof.
     if (checks.length)
       repo.log(
         run.id,
@@ -178,5 +228,6 @@ export function carryOverview(repo, run, corpus, current) {
     repo.db.exec('ROLLBACK TO overview_resume; RELEASE overview_resume');
     throw error;
   }
+  run.overviewCarry = marker;
   return groups;
 }

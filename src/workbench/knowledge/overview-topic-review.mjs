@@ -123,7 +123,15 @@ export function topicReviewQueue({ db, repo, run, items, objects, prior = [], ch
       issues: progress.issues.length,
       batchId: offered?.id || null,
       items: batch.items,
-      ...(!offered && progress.issues.length ? { findings: progress.issues } : {}),
+      ...(!offered && progress.issues.length
+        ? {
+            findings: progress.issues.slice(0, 8),
+            ...(progress.issues.length > 8 && {
+              notice:
+                '这里只列前 8 条。全部意见均已保存，请概述问题并交回修订。撰写员可用 read_overview_knowledge(view=corrections) 分页核对。',
+            }),
+          }
+        : {}),
     };
   }
   return { next, status };

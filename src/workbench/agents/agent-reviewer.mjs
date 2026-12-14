@@ -1536,6 +1536,16 @@ async function reviewCandidateSubset(
         control.reviewClock = null;
       }
       threadTurns++;
+      // Avoid another paid turn or session rotation on an edition that can no
+      // longer be published. Pure additions still resolve to the locked edition.
+      if (
+        !result &&
+        topicQueue &&
+        run.trigger === 'publication' &&
+        !run.previewOnly &&
+        agent.store.publicationPolicy(run.ontologyId)?.dirty > run.publishedGeneration
+      )
+        agent.overviewCorpus(run);
       if (topicQueue)
         turnsWithoutProgress =
           topicQueue.status().remaining < before ? 0 : turnsWithoutProgress + 1;

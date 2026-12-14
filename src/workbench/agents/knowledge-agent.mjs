@@ -1,4 +1,5 @@
 import { carryOverview, overviewGaps, sectionIndex } from '../knowledge/overview-progress.mjs';
+import { draftInventory } from '../knowledge/overview-draft.mjs';
 import { sameContent, recordSnapshot } from './agent-run-history.mjs';
 import { overviewRunId } from '../knowledge/published-topic-catalog.mjs';
 import {
@@ -1878,6 +1879,26 @@ export class KnowledgeAgent extends AgentRuntime {
             };
     } catch (error) {
       if (control.stopped || this.closed) return;
+      if (
+        error.code === 'OVERVIEW_CHANGED' &&
+        run.trigger === 'publication' &&
+        !run.previewOnly &&
+        run.contract?.version >= 7
+      ) {
+        const policy = this.store.publicationPolicy(run.ontologyId);
+        if (
+          policy?.overviewEnabled &&
+          policy.overview_run === run.id &&
+          policy.dirty > policy.scheduled
+        ) {
+          update({
+            status: 'interrupted',
+            phase: '已保留核验进度，等待按新版知识更新综述',
+            summary: error.message,
+          });
+          return;
+        }
+      }
       if (error.code === 'TURN_IDLE') throw error;
       if (transientConnection(error) || /审查期间候选发生变化/.test(error.message))
         throw Object.assign(new Error('连接已断开或候选已更新，重新独立审查'), { cause: error });
@@ -2741,8 +2762,17 @@ export class KnowledgeAgent extends AgentRuntime {
     const corpus = overviewInventory(
       assessedClaims(this.store, { ontologyId: run.ontologyId, projectId: 'all', includeAll: true })
     );
+    const pending = run.changes?.some(c => c.state === 'pending');
+    if (
+      !pending &&
+      run.trigger === 'publication' &&
+      !run.previewOnly &&
+      run.contract.version >= 7 &&
+      run.overviewInventoryVersion !== corpus.version
+    ) {
+      return draftInventory(this.repo, run, corpus, this.store.publication().generation);
+    }
     if (run.overviewInventoryVersion && run.overviewInventoryVersion !== corpus.version) {
-      const pending = run.changes?.some(c => c.state === 'pending');
       if (pending && run.contract?.version >= 7) {
         const locked = overviewEdition(corpus, {
           inventory: run.overviewInventoryVersion,
@@ -2761,7 +2791,9 @@ export class KnowledgeAgent extends AgentRuntime {
         this.repo.log(run.id, 'system', '已发布知识版本已更新，已自动切换至最新版本继续整理综述');
         return corpus;
       }
-      throw new AppError('已读知识的范围或版本发生变化，请重新核对当前版本', 409);
+      throw Object.assign(new AppError('已读知识的范围或版本发生变化，请重新核对当前版本', 409), {
+        code: 'OVERVIEW_CHANGED',
+      });
     }
     if (!run.overviewInventoryVersion)
       this.repo.updateRun(run.id, { overviewInventoryVersion: corpus.version });
@@ -2793,7 +2825,7 @@ export class KnowledgeAgent extends AgentRuntime {
       this.store,
       run.ontologyId,
       run.overviewSince || 0,
-      run.publishedGeneration,
+      run.overviewInputGeneration ?? run.publishedGeneration,
       run.baseRecords?.find(r => r.id === run.ontologyId)
     );
   }
@@ -2838,6 +2870,27 @@ export class KnowledgeAgent extends AgentRuntime {
         wrapper: context,
       });
     const pending = args.view === 'pending' ? new Set(plan?.pending || []) : null;
+    let previousIssues;
+    if (
+      pending &&
+      run.overviewCarry?.corrections &&
+      run.overviewCarry.inventory === corpus.version
+    ) {
+      const key = run.id + '/' + corpus.version;
+      if (this.lastOverviewIssues?.key !== key) {
+        const row = this.repo.db
+          .prepare(
+            "SELECT payload FROM agent_run_events WHERE run_id=? AND type='overview-corrections' ORDER BY id DESC LIMIT 1"
+          )
+          .get(run.id);
+        const saved = row && JSON.parse(row.payload);
+        this.lastOverviewIssues = {
+          key,
+          issues: new Map(saved?.inventory === corpus.version ? saved.corrections : []),
+        };
+      }
+      previousIssues = this.lastOverviewIssues.issues;
+    }
     if (args.view === 'topics' && topicMode)
       return boundedPage(
         groups.map(g => ({
@@ -2897,6 +2950,9 @@ export class KnowledgeAgent extends AgentRuntime {
               id: c.id,
               name: c.name,
               text: c.text,
+              ...(previousIssues?.has(c.id)
+                ? { previousReviewIssue: previousIssues.get(c.id) }
+                : {}),
               ...(corrections ? { reviewIssue: corrections.get(n) } : {}),
               scope: c.scope?.label || c.scope,
               time: c.timeText,
@@ -2943,7 +2999,19 @@ export class KnowledgeAgent extends AgentRuntime {
     ) {
       const topicMode = run.contract?.version >= 7;
       const corpus = this.overviewCorpus(run);
-      if (run.overviewInventoryVersion !== corpus.version) run = this.repo.getRun(runId);
+      if (run.overviewInventoryVersion !== corpus.version) {
+        const renumbered =
+          run.overviewInventoryVersion &&
+          run.trigger === 'publication' &&
+          run.contract?.version >= 7 &&
+          !run.previewOnly;
+        run = this.repo.getRun(runId);
+        if (renumbered && (name !== 'read_overview_knowledge' || args.numbers?.length))
+          throw new AppError(
+            '知识序号已更新。请先用 read_overview_knowledge(view=pending) 补读变化，再按最新序号提交。',
+            409
+          );
+      }
       const work = this.overviewWork(run, corpus.items);
       const groups = topicMode ? carryOverview(this.repo, run, corpus, work) : work;
       if (name === 'read_overview_knowledge') {

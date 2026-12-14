@@ -41,14 +41,20 @@ const PERMANENT_PUBLISH_ERROR =
   /读完引用时的板块正文|核对要引用的分工|按所问日期核对分工|不在当前授权|无法发布|不在本次资料版本内|分工在所问日期没有生效|团队与分工版本不一致|引用本轮冻结|无法核对|字段.*无效/;
 
 export class ReviewedPublication {
-  constructor(store, agent, { overviewCooldownMs = 0 } = {}) {
+  constructor(
+    store,
+    agent,
+    { overviewCooldownMs = 0, overviewMaxWaitMs = 60 * 60_000, clock = Date.now } = {}
+  ) {
     this.store = store;
     this.agent = agent;
     this.last = new Map();
     this.quarantined = new Map();
     this.failureCounts = new Map();
     this.overviewCooldownMs = Math.max(0, Number(overviewCooldownMs) || 0);
-    this.lastActivityAt = new Map();
+    this.clock = clock;
+    this.overviewMaxWaitMs = overviewMaxWaitMs;
+    this.pendingWindows = new Map();
   }
   quarantineMap(ontologyId) {
     let map = this.quarantined.get(ontologyId);
@@ -65,10 +71,26 @@ export class ReviewedPublication {
     const prior = this.store.snapshot.records.find(r => r.id === ontologyId);
     if (!prior?.overview || !policy.covered) return overviewInstruction;
     const changed = changedOverviewIds(this.store, ontologyId, policy.covered, policy.dirty, prior);
+    const available = new Set(
+      assessedClaims(this.store, { ontologyId, projectId: 'all', includeAll: true })
+        .filter(c => c.usable && c.answerPolicy === 'usable')
+        .map(c => c.id)
+    );
+    const removed = changed.filter(id => !available.has(id));
     const read =
-      changed.length && changed.length <= 32
-        ? '用 read_published_brief 的 claimIds 分批查看这些变化 ' + JSON.stringify(changed)
-        : '用 read_published_brief(changesOnly=true) 按 nextOffset 读完本轮变更；不可用条目只返回编号';
+      (changed.length > 32
+        ? '本轮有 ' +
+          changed.length +
+          ' 项变化，需要查完整变化清单时可用 read_published_brief(changesOnly=true) 按 nextOffset 分页。'
+        : changed.length
+          ? '本轮变化编号' + JSON.stringify(changed) + '。'
+          : '') +
+      '用 read_overview_knowledge(view=pending,offset=0) 处理未读和未归类的知识，按 previousReviewIssue 核对上次指出的问题。已核验且未变化的归属无需整批重读，查证正文时按需取原条目' +
+      (removed.length > 32
+        ? '。本轮有 ' + removed.length + ' 项已不可用，请从变化清单分页核对受影响的引用'
+        : removed.length
+          ? '。核对撤回或失效的编号' + JSON.stringify(removed)
+          : '');
     if (
       overviewRunId(prior) &&
       !prior.overviewMeta?.humanModified &&
@@ -83,7 +105,7 @@ export class ReviewedPublication {
     return (
       '根据知识变化更新现有综述。先读完整原综述。' +
       read +
-      '。只调整受影响的业务范围、关键差异和知识引用。用 read_overview_knowledge(view=full,changesOnly=true) 核对新增和变化的知识，并用 save_overview_topics 登记事项。仅新增已有事项的日常明细时，沿用原正文并提交同文候选供独立核对。撤回或失效时复核相关叙述和引用。'
+      '。只调整受影响的业务范围、关键差异和知识引用。用 save_overview_topics 登记事项。仅新增已有事项的日常明细时，沿用原正文并提交同文候选供独立核对。撤回或失效时复核相关叙述和引用。'
     );
   }
   canResumeOverview(run, policy) {
@@ -97,6 +119,19 @@ export class ReviewedPublication {
     )
       return false;
     if (policy.dirty === policy.scheduled) return true;
+    // An unfinished draft has no approved result. Rebuild its saved inventory
+    // against current claims before accepting any further numbered edits.
+    if (
+      run.overviewInputGeneration &&
+      run.overviewInventoryVersion &&
+      run.contract?.version >= 7 &&
+      run.publishedGeneration === policy.scheduled &&
+      run.overviewSince === policy.covered &&
+      !run.reviewReady &&
+      !run.repairRound &&
+      !run.changes?.length
+    )
+      return true;
     // New publications may only have added items. Finish the submitted edition
     // if every original item is still usable at the exact same version.
     if (
@@ -118,6 +153,68 @@ export class ReviewedPublication {
       this.staleEdition = key;
       return false;
     }
+  }
+  // The first unbatched publication sets the deadline. Reconstruct it after a restart
+  // from this ontology's audit records, never from unrelated jobs or the latest tick.
+  overviewDue(ontologyId, policy) {
+    const { store } = this;
+    const { epoch, scheduled, dirty } = policy;
+    const now = this.clock();
+    let window = this.pendingWindows.get(ontologyId);
+    if (!window || window.epoch !== epoch || window.scheduled !== scheduled) {
+      const ids = new Set(
+        store.snapshot.records
+          .filter(r => r.kind === 'claim' && r.ontologyId === ontologyId)
+          .map(r => r.id)
+      );
+      const records = store.db
+        .prepare(
+          `SELECT record_id,generation,created_at FROM audit
+        WHERE generation>? AND generation<=? ORDER BY generation, id`
+        )
+        .iterate(scheduled, dirty);
+      let since = now;
+      for (const row of records) {
+        if (row.generation !== dirty && !ids.has(row.record_id)) continue;
+        const at = Date.parse(row.created_at);
+        if (Number.isFinite(at)) since = Math.min(now, at);
+        break;
+      }
+      window = { epoch, scheduled, since };
+      this.pendingWindows.set(ontologyId, window);
+    }
+    if (now - window.since >= this.overviewMaxWaitMs) return true;
+    if (window.dirty !== dirty) {
+      window.dirty = dirty;
+      const last = store.db
+        .prepare('SELECT created_at FROM audit WHERE generation=? LIMIT 1')
+        .get(dirty);
+      const at = Date.parse(last?.created_at);
+      window.last = Number.isFinite(at) ? Math.min(now, at) : now;
+    }
+    if (now - window.last < this.overviewCooldownMs) return false;
+    const extracting = store.db
+      .prepare(
+        `SELECT 1 FROM agent_runs
+      WHERE ontology=? AND status IN ('queued','reading','running')
+      AND COALESCE(json_extract(payload,'$.taskType'),'extract') <> 'overview'
+      AND COALESCE(json_extract(payload,'$.legacy'),0)=0
+      AND json_extract(payload,'$.archivedAt') IS NULL
+      AND COALESCE(json_extract(payload,'$.epoch'),0)=? LIMIT 1`
+      )
+      .get(ontologyId, epoch || 0);
+    if (extracting) return false;
+    if (!store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='agent_batches'").get())
+      return true;
+    return !store.db
+      .prepare(
+        `SELECT 1 FROM agent_batches
+      WHERE ontology=? AND status IN ('queued','running')
+      AND COALESCE(json_extract(payload,'$.managed'),0)=1
+      AND json_extract(payload,'$.deletedAt') IS NULL
+      AND COALESCE(json_extract(payload,'$.epoch'),0)=? LIMIT 1`
+      )
+      .get(ontologyId, epoch || 0);
   }
   sync(ontologyId) {
     const { store, agent } = this;
@@ -153,7 +250,6 @@ export class ReviewedPublication {
     }
     let error = policy.error;
     let evaluated = false;
-    let publishedAny = false;
     if (this.last.get(ontologyId) !== signature) {
       evaluated = true;
       error = null;
@@ -162,7 +258,6 @@ export class ReviewedPublication {
         if (!choices.length) return;
         try {
           store.autoPublishReviewed(ontologyId, choices);
-          publishedAny = true;
         } catch (e) {
           if (choices.length === 1) {
             const bad = choices[0];
@@ -204,7 +299,6 @@ export class ReviewedPublication {
         ? store.orderPublicationChoices(ontologyId, actionablePlan)
         : actionablePlan;
       for (let i = 0; i < plan.length; i += 500) publish(plan.slice(i, i + 500));
-      if (publishedAny) this.lastActivityAt.set(ontologyId, Date.now());
       if (quarantine.size) {
         const first = quarantine.values().next().value;
         error =
@@ -283,62 +377,15 @@ export class ReviewedPublication {
         }
       }
     }
-    if (next.dirty > next.scheduled && agent.repo.definition().enabled) {
-      if (this.overviewCooldownMs > 0) {
-        const lastActive = this.lastActivityAt.get(ontologyId) || 0;
-        if (lastActive > 0 && Date.now() - lastActive < this.overviewCooldownMs) return;
-      }
-      // Wait for all in-flight extraction/maintenance tasks (including single business_update runs
-      // and orchestrated batches) to settle so we coalesce into a single incremental overview.
-      const activeExtraction = store.db
-        .prepare(
-          `SELECT 1 FROM agent_runs
-           WHERE ontology=?
-             AND status IN ('queued','reading','running')
-             AND COALESCE(json_extract(payload,'$.taskType'),'extract') <> 'overview'
-             AND COALESCE(json_extract(payload,'$.legacy'),0)=0
-             AND json_extract(payload,'$.archivedAt') IS NULL
-             AND COALESCE(json_extract(payload,'$.epoch'),0)=?
-           LIMIT 1`
-        )
-        .get(ontologyId, next.epoch || 0);
-      if (activeExtraction) return;
-      if (store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='agent_batches'").get()) {
-        const activeBatch = store.db
-          .prepare(
-            `SELECT 1 FROM agent_batches
-             WHERE ontology=?
-               AND status IN ('queued','running')
-               AND COALESCE(json_extract(payload,'$.managed'),0)=1
-               AND json_extract(payload,'$.deletedAt') IS NULL
-               AND COALESCE(json_extract(payload,'$.epoch'),0)=?
-             LIMIT 1`
-          )
-          .get(ontologyId, next.epoch || 0);
-        if (activeBatch) return;
-      }
-      const previous = next.overview_run && agent.repo.getRun(next.overview_run);
-      if (!previous || !['queued', 'reading', 'running'].includes(previous.status)) {
-        const run = agent.create(
-          {
-            ontologyId,
-            taskType: 'overview',
-            sourceIds: [],
-            refresh: false,
-            instruction: this.overviewInstruction(ontologyId, next),
-          },
-          {
-            trigger: 'publication',
-            requestKey: 'published-overview-' + ontologyId + '-' + next.epoch + '-' + next.dirty,
-            publishedGeneration: next.dirty,
-            overviewSince: next.covered,
-          }
-        );
-        store.db
-          .prepare('UPDATE reviewed_publication SET scheduled=?,overview_run=? WHERE ontology=?')
-          .run(next.dirty, run.id, ontologyId);
-      }
-    }
+    if (next.dirty <= next.scheduled || !agent.repo.definition().enabled) return;
+    if (
+      next.overview_run &&
+      store.db
+        .prepare("SELECT 1 FROM agent_runs WHERE id=? AND status IN ('queued','reading','running')")
+        .get(next.overview_run)
+    )
+      return;
+    if (this.overviewDue(ontologyId, next)) this.triggerOverview(ontologyId);
   }
   triggerOverview(ontologyId, { batchId = null } = {}) {
     const { store, agent } = this;
@@ -348,6 +395,7 @@ export class ReviewedPublication {
     if (next.dirty <= next.covered) return null;
     const previous = next.overview_run && agent.repo.getRun(next.overview_run);
     if (previous && ['queued', 'reading', 'running'].includes(previous.status)) return previous.id;
+    if (next.overviewEnabled && next.dirty <= next.scheduled) return null;
     const run = agent.create(
       {
         ontologyId,
@@ -374,7 +422,8 @@ export class ReviewedPublication {
     store.db
       .prepare('UPDATE reviewed_publication SET scheduled=?,overview_run=? WHERE ontology=?')
       .run(next.dirty, run.id, ontologyId);
-    queueMicrotask(() => agent.pump());
+    this.pendingWindows.delete(ontologyId);
+    queueMicrotask(() => agent.pump?.());
     return run.id;
   }
   tick() {

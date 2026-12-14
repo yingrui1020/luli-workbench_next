@@ -470,6 +470,140 @@ test('2.1: 自动发布瞬态异常不锁死签名、拓扑排序保障二分降
 test('待定修订撤销后原知识恢复可用，续审保持原编号，发布后增量补审', t =>
   verifyOverviewCatchup(t, true));
 
+test('持续提炼时首条未处理的发布最多等待一小时，重启和后续变化不会重新计时', t => {
+  const { store, repo, mutate, evidence } = createLocalFixture(t);
+  store.setPublicationPolicy('ops', true, true);
+  const agent = { repo, create: (i, o) => repo.createRun(i, o), pump() {} };
+  const start = Date.parse('2026-02-08T12:00:00Z');
+  let now = start;
+  const schedule = () =>
+    new ReviewedPublication(store, agent, { clock: () => now, overviewCooldownMs: 180000 });
+  const job = repo.createRun({ ontologyId: 'ops', sourceIds: ['doc-lantern'] });
+  mutate({
+    action: 'upsert',
+    record: { id: 'entrance', kind: 'concept', ontologyId: 'ops', name: '东入口' },
+  });
+  const publish = id => {
+    mutate({
+      action: 'upsert',
+      record: {
+        id,
+        kind: 'claim',
+        ontologyId: 'ops',
+        objectId: 'entrance',
+        name: id,
+        text: '东入口使用圆形标牌。',
+        evidence,
+      },
+    });
+    store.db
+      .prepare('UPDATE audit SET created_at=? WHERE generation=?')
+      .run(new Date(now).toISOString(), store.publication().generation);
+  };
+  const policy = () => store.publicationPolicy('ops');
+  publish('one');
+  const first = schedule();
+  first.sync('ops');
+  now += 59 * 60000;
+  first.sync('ops');
+  assert.equal(policy().overview_run, null);
+  publish('two');
+  const second = schedule();
+  second.sync('ops');
+  assert.equal(policy().overview_run, null);
+  now += 60000;
+  second.sync('ops');
+  const overview = policy().overview_run;
+  assert.ok(overview);
+  assert.equal(policy().scheduled, policy().dirty);
+  assert.equal(repo.nextRun().id, overview);
+  assert.equal(repo.nextRun([overview]).id, job.id);
+  publish('three');
+  now += 65 * 60000;
+  second.sync('ops');
+  assert.equal(policy().overview_run, overview);
+  assert.ok(policy().scheduled < policy().dirty);
+  assert.equal(second.triggerOverview('ops', { batchId: 'overlap' }), overview);
+  repo.updateRun(overview, { status: 'running' });
+  repo.updateRun(overview, { status: 'completed' });
+  second.sync('ops');
+  const next = policy().overview_run;
+  assert.notEqual(next, overview);
+  assert.equal(policy().scheduled, policy().dirty);
+  repo.updateRun(next, { status: 'running' });
+  repo.updateRun(next, { status: 'completed' });
+  assert.equal(second.triggerOverview('ops', { batchId: 'finished' }), null);
+  assert.equal(policy().overview_run, next);
+  repo.updateRun(job.id, { status: 'stopped' });
+  publish('four');
+  second.sync('ops');
+  assert.equal(policy().overview_run, next);
+  now += 180000;
+  second.sync('ops');
+  assert.notEqual(policy().overview_run, next);
+});
+
+test('综述撰写期间单纯新增不换序号，已有知识改版只补读受影响条目', t => {
+  const { store, repo, mutate, evidence } = createLocalFixture(t);
+  store.setPublicationPolicy('ops', true, true);
+  mutate({
+    action: 'upsert',
+    record: { id: 'east', kind: 'concept', ontologyId: 'ops', name: '东入口' },
+  });
+  const publish = id =>
+    mutate({
+      action: 'upsert',
+      record: {
+        id,
+        kind: 'claim',
+        ontologyId: 'ops',
+        objectId: 'east',
+        name: id,
+        text: '东入口使用圆形标牌。',
+        evidence,
+      },
+    });
+  publish('b');
+  publish('c');
+  const pub = new ReviewedPublication(store, {
+    repo,
+    create: (i, o) => repo.createRun(i, o),
+    pump() {},
+  });
+  pub.sync('ops');
+  const id = store.publicationPolicy('ops').overview_run;
+  repo.updateRun(id, { status: 'running' });
+  const inventory = () =>
+    KnowledgeAgent.prototype.overviewCorpus.call({ store, repo }, repo.getRun(id));
+  const original = inventory();
+  assert.deepEqual(
+    original.items.map(c => c.id),
+    ['b', 'c']
+  );
+  repo.read(id, 'overview', original.version, 'claim', ['b', 'c']);
+  repo.updateRun(id, {
+    overviewTopicWork: [{ section: '场馆', topic: '标牌', claimIds: ['b', 'c'] }],
+  });
+  publish('a');
+  repo.updateRun(id, { status: 'interrupted' });
+  pub.sync('ops');
+  assert.equal(store.publicationPolicy('ops').overview_run, id);
+  assert.equal(repo.getRun(id).status, 'queued');
+  repo.updateRun(id, { status: 'running' });
+  assert.equal(inventory().version, original.version);
+  mutate({ action: 'upsert', record: { id: 'c', name: '东入口圆形标牌' } });
+  const refreshed = inventory();
+  assert.notEqual(refreshed.version, original.version);
+  assert.deepEqual(
+    refreshed.items.map(c => c.id),
+    ['a', 'b', 'c']
+  );
+  assert.deepEqual(repo.readIds(id, 'overview', refreshed.version, 'claim'), ['b']);
+  assert.deepEqual(repo.getRun(id).overviewTopicWork[0].claimIds, ['b']);
+  assert.equal(repo.getRun(id).overviewInputGeneration, store.publication().generation);
+  assert.ok(store.publicationPolicy('ops').scheduled < store.publicationPolicy('ops').dirty);
+});
+
 function verifyOverviewCatchup(t, restore) {
   const { store, repo, mutate, source, evidence } = createLocalFixture(t);
   store.setPublicationPolicy('ops', true, true);
