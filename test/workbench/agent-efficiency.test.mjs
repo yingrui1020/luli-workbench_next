@@ -180,6 +180,11 @@ test('自动综述只沿用未变、已读且逐条无异议的归属，正文�
     return carryOverview(repo, follow, corpus, []).flatMap(g => g.claimIds);
   };
   assert.deepEqual(transfer(), ['ok']);
+  middle.qualityReview = { verdict: 'changes_requested' };
+  middle.repairRound = 1;
+  db.prepare("UPDATE agent_runs SET payload=? WHERE id='new'").run(JSON.stringify(middle));
+  assert.deepEqual(transfer(), ['ok']);
+  assert.equal(follow.overviewCarry.source, middle.id);
   const proof = JSON.parse(
     db
       .prepare(

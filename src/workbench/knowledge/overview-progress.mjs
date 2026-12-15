@@ -173,11 +173,14 @@ export function carryOverview(repo, run, corpus, current) {
   )
     return current;
   const marker = { inventory: corpus.version, evaluated: true, read: 0, assigned: 0, checked: 0 };
+  // A repaired draft can be interrupted before the next reviewer starts. Its
+  // last verdict is then changes_requested, but the item receipts are newer
+  // than the preceding draft's and still require the same per-item checks.
   const row = repo.db
     .prepare(
       `SELECT id FROM agent_runs WHERE ontology=? AND (status='partial' OR
         (status='interrupted' AND json_extract(payload,'$.reviewReady')=1
-          AND json_extract(payload,'$.qualityReview.verdict')='running'))
+          AND json_extract(payload,'$.qualityReview.verdict') IN ('running','changes_requested')))
     AND created_at<? AND json_extract(payload,'$.taskType')='overview'
     AND json_extract(payload,'$.trigger')='publication'
     AND json_extract(payload,'$.overviewSince')=? ORDER BY created_at DESC LIMIT 1`
