@@ -44,6 +44,14 @@ export function teamSettings(local, env = process.env) {
     '团队设置不完整，请检查站点、应用、企业、负责人和服务器密钥',
     500
   );
+  requireValue(
+    (c.guestAccess === undefined || typeof c.guestAccess === 'boolean') &&
+      (c.memberOpenIds === undefined ||
+        (Array.isArray(c.memberOpenIds) &&
+          c.memberOpenIds.every(id => typeof id === 'string' && /^ou_[\w-]+$/.test(id)))),
+    '请检查访客开关和团队成员的飞书账号列表',
+    500
+  );
   return config;
 }
 export function createFeishu(config, request = fetch) {
@@ -120,13 +128,13 @@ export function createFeishu(config, request = fetch) {
     );
   }
   return {
-    authorize(state, verifier) {
+    authorize(state, verifier, guest = false) {
       const url = new URL('/open-apis/authen/v1/authorize', account);
       url.search = new URLSearchParams({
         client_id: config.appId,
         response_type: 'code',
         redirect_uri: redirect,
-        scope: scopes.join(' '),
+        ...(guest ? {} : { scope: scopes.join(' ') }),
         state,
         code_challenge: digest(verifier),
         code_challenge_method: 'S256',

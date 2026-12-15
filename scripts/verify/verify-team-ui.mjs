@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { fixtureConfig } from '../../test/support/team-feishu.mjs';
+import { verifyGuest } from './lib/verify-guest.mjs';
 import { KnowledgeStore } from '../../src/workbench/knowledge/knowledge-store.mjs';
 import { pageList, today } from '../../src/shared/page-list.mjs';
 import { workbenchModules } from '../../public/core/workbench-route.mjs';
@@ -24,6 +25,8 @@ async function freePort() {
 const port = await freePort();
 const origin = 'http://127.0.0.1:' + port;
 const split = process.env.LULI_VERIFY_SEPARATE === '1';
+const visitors = process.env.LULI_VERIFY_GUEST === '1';
+const loginLabel = visitors ? '飞书访客登录' : '飞书登录';
 const dataPort = split ? await freePort() : null;
 const dataService = split
   ? {
@@ -43,7 +46,14 @@ writeFileSync(
     dataRoot,
     dataService,
     larkTenant: 'example',
-    team: { ...fixture, enabled: true, origin },
+    team: {
+      ...fixture,
+      enabled: true,
+      origin,
+      ...(visitors
+        ? { guestAccess: true, memberOpenIds: ['ou_reader', 'ou_other', 'ou_later'] }
+        : {}),
+    },
   })
 );
 const store = new KnowledgeStore(dataRoot);
@@ -51,7 +61,13 @@ store.mutate(
   {
     action: 'batch',
     records: [
-      { id: 'ops', kind: 'ontology', name: '隔离测试本体', body: '# 不向成员提供整份内部指南' },
+      {
+        id: 'ops',
+        kind: 'ontology',
+        name: '纸灯展运营',
+        body: '# 不向成员提供整份内部指南',
+        overview: '## 入场安排\n\n东门检票，西门出场。\n\n## 志愿者排班\n\n各组提前半小时到岗。',
+      },
     ],
     operationId: randomUUID(),
     expectedGeneration: store.publication().generation,
@@ -124,16 +140,19 @@ async function ready(child, url) {
 }
 let browser, active, server, library, personal;
 const errors = [];
-async function login(context, who) {
-  const start = await context.request.get(origin + '/team/login', { maxRedirects: 0 });
+async function login(context, who, asGuest = false, expected = '/') {
+  const start = await context.request.get(origin + '/team/login' + (asGuest ? '?as=guest' : ''), {
+    maxRedirects: 0,
+  });
   assert.equal(start.status(), 302);
   const u = new URL(start.headers().location);
+  if (asGuest) assert.equal(u.searchParams.has('scope'), false);
   assert.equal(u.searchParams.get('redirect_uri'), origin + '/team/callback');
   const result = await context.request.get(origin + '/team/callback', {
     params: { state: u.searchParams.get('state'), code: who },
     maxRedirects: 0,
   });
-  assert.equal(result.headers().location, '/');
+  assert.equal(result.headers().location, expected);
 }
 async function slowConnection(page) {
   const cdp = await page.context().newCDPSession(page);
@@ -172,13 +191,16 @@ try {
   browser = await chromium.launch({ headless: true, channel: process.env.LULI_BROWSER_CHANNEL });
   const guest = await browser.newContext();
   const screen = await open(guest);
-  await screen.getByText('飞书登录', { exact: true }).waitFor();
+  await screen.getByText(loginLabel, { exact: true }).waitFor();
+  if (!visitors)
+    assert.equal((await guest.request.get(origin + '/team/login?as=guest')).status(), 403);
   assert.equal((await guest.request.get(origin + '/api/session')).status(), 401);
   await guest.close();
   const member = await browser.newContext(),
     owner = await browser.newContext();
   await login(member, 'reader');
   await login(owner, 'owner');
+  if (visitors) await verifyGuest({ browser, origin, owner, login, open, screenshot });
   const api = (ctx, path) => ctx.request.get(origin + path);
   const p = await open(member);
   await p.locator(selectionButton).waitFor();
@@ -200,7 +222,7 @@ try {
   await p.locator('[data-team=confirm]').click();
   await p.getByText('已共享 3 项资料', { exact: true }).waitFor();
   await p.getByText('阅读团队本体', { exact: true }).click();
-  await p.getByText('隔离测试本体', { exact: true }).waitFor();
+  await p.getByText('纸灯展运营', { exact: true }).waitFor();
   await p.locator('#sync-summary').click();
   await p.locator('[data-cache-row=reading] .ready').waitFor();
   await p.locator('[data-cache-row=permissions] .ready').waitFor();
@@ -223,7 +245,7 @@ try {
   assert.equal((await api(member, '/team/reading')).status(), 403);
   await a.locator('[data-team=resume]').click();
   await a.locator('[data-team=accept]').click();
-  await p.getByText('隔离测试本体', { exact: true }).waitFor();
+  await p.getByText('纸灯展运营', { exact: true }).waitFor();
   await p.locator('#perm-nav').click();
   await p.getByText('我的共享', { exact: true }).click();
   for (let i = 3; i > 0; i--) {
@@ -245,7 +267,7 @@ try {
   assert.equal(await p.locator('[data-doc]:checked').count(), 0);
   await p.locator('footer [data-team=close]').click();
   await p.locator('#wb-signout').click();
-  await p.getByText('飞书登录', { exact: true }).waitFor();
+  await p.getByText(loginLabel, { exact: true }).waitFor();
   await login(member, 'other');
   await p.reload();
   await p.locator(selectionButton).waitFor();

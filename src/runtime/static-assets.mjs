@@ -33,6 +33,7 @@ const SHARED_MATERIALS_CSS = ['styles/tokens.css', 'styles/controls.css', 'style
 
 const WORKBENCH_ONLY_JS = [
   'access/start.mjs',
+  'access/guest.mjs',
   'access/local-pages.mjs',
   'access/sync-status.mjs',
   'access/permissions.mjs',

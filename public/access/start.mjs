@@ -50,14 +50,23 @@ function leave() {
   location.reload();
 }
 if (broadcast) broadcast.onmessage = () => leave();
-function login() {
+function login(guestAccess) {
   clearPages();
   resetTab();
   bar.hidden = true;
+  const retry = new URLSearchParams(location.search).get('login') === 'retry';
+  const message = guestAccess
+    ? '用公司账号查看本体、Agent 和项目分工，无需共享资料。'
+    : '用企业飞书账号登录，选择你愿意持续共享的资料。授权后可以阅读团队本体。';
   document.querySelector('#app').innerHTML =
     `<main class="team-login"><section class="perm-panel"><h1>陆离工作台</h1>
- <p>${location.search.includes('login=retry') ? '登录未完成，请核对飞书账号、应用权限和回调地址后重试。' : '用企业飞书账号登录，选择你愿意持续共享的资料。授权后可以阅读团队本体。'}</p>
- <a class="primary-link primary" href="/team/login">飞书登录</a></section></main>`;
+ <p>${message}</p>
+ ${retry ? '<p role="alert">登录未完成，请核对公司账号和访问身份后重试。</p>' : ''}
+ ${
+   guestAccess
+     ? '<div class="team-line"><a class="primary-link primary" href="/team/login?as=guest">飞书访客登录</a><a class="inline-action" href="/team/login">负责人和成员登录</a></div>'
+     : '<a class="primary-link primary" href="/team/login">飞书登录</a>'
+ }</section></main>`;
 }
 export const context = () => current;
 export async function action(command, input = {}) {
@@ -132,7 +141,7 @@ async function check() {
     if (reloadBuild(next.build)) return false;
     if (next.login) {
       if (current) leave();
-      else login();
+      else login(next.guestAccess);
       return false;
     }
     if (current && next.instance !== current.instance) {
@@ -149,6 +158,12 @@ async function check() {
     }
     const previous = current;
     current = next;
+    if (next.view.guest) {
+      if (!previous) clearPages();
+      finishProgress();
+      bar.hidden = true;
+      return true;
+    }
     const changes = Object.keys(next.tickets).filter(
       k => next.tickets[k][0] !== previous?.tickets[k]?.[0]
     );
@@ -240,8 +255,8 @@ function watchRequests() {
 }
 export function attachAccount(shell, refresh) {
   refreshView = refresh;
-  document.querySelector('.topbar').append(bar);
   const u = current.view;
+  if (!u.guest) document.querySelector('.topbar').append(bar);
   const bottom = document.querySelector('.sidebar-bottom');
   const nav = `<a id="perm-nav" class="nav-item" href="${base}overview" data-shell-menu="close">${icon('shield')}<span>授权管理</span></a>`;
   if (!current.team) {
@@ -249,7 +264,7 @@ export function attachAccount(shell, refresh) {
     return;
   }
   bottom.innerHTML =
-    nav +
+    (u.guest ? '' : nav) +
     `<div class="team-profile"><span class="avatar">${e(u.name.slice(0, 1))}</span><span>${e(u.name)}<small>${u.role}</small></span><button class="inline-action" type="button" id="wb-signout">退出</button></div>`;
   bottom.querySelector('#wb-signout').onclick = () =>
     action('logout').catch(err => showToast(err.message));
@@ -295,6 +310,15 @@ export async function start() {
   window.addEventListener('pageshow', ev => {
     if (ev.persisted) leave();
   });
+  if (current.view.guest) {
+    const { openGuest } = await import('./guest.mjs');
+    openGuest(attachAccount);
+    setTimeout(leave, current.validFor);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) void inspect();
+    });
+    return null;
+  }
   window.addEventListener('online', () => void inspect());
   window.addEventListener('offline', () => {
     setOnline(false);

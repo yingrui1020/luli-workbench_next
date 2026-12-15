@@ -72,6 +72,16 @@ cp local.config.example.json local.config.json
 - **`larkTenant`**（或环境变量 `LULI_LARK_TENANT`，默认为 `"default"`）：当链接里带租户子域名（如 `https://acme.feishu.cn/docx/...`）时系统会自动识别；当来源本身不含子域名（如 `oc_` 群 ID、会议、通讯录、头像、`applink` 链接）时，统一使用此处配置的默认租户标识。
 - **`larkDomains`**（或环境变量 `LULI_LARK_DOMAINS`，逗号分隔）：可选，用于私有化部署场景扩展自定义飞书／Lark 域名；官方公共域名（`feishu.cn`、`larkoffice.com`、`larksuite.com`）默认始终保留。
 
+#### 企业访客访问（可选）
+
+个人工作台默认不开启访客访问。启用前先核对[访客可见范围](docs/product/workbench-product-rules.md#访客可以查看什么)。不要把个人工作台或资料服务直接暴露给其他人。
+
+团队部署的工作台和资料服务使用一致的私有配置。在 `team` 中设置 `enabled: true`、站点地址 `origin`、飞书应用 `appId`、企业 `tenantKey`、负责人 `ownerOpenId` 和开放的本体 `ontology`。两项服务使用相同的 `LULI_FEISHU_APP_SECRET` 和 `LULI_TEAM_KEY`（64 位十六进制字符串），只通过私有环境注入。企业站点使用 HTTPS，飞书应用的网页登录回调地址为站点地址加 `/team/callback`。
+
+- 设置 `team.guestAccess: true` 显示「飞书访客登录」。飞书应用的可用范围应覆盖计划开放的同事。
+- 负责人和已有成员继续从成员入口登录。用 `team.memberOpenIds` 数组指定允许新增的成员，空数组表示不新增。已有账号通过「工作台账号」暂停访问。关闭访客时显式设为 `false`，仍保留新增成员限制。两个字段都省略时沿用旧团队模式，同企业账号可自助加入。
+- 本地可运行 `LULI_VERIFY_GUEST=1 LULI_VERIFY_SEPARATE=1 npm run check:team-ui`。验收使用临时数据和模拟飞书身份，不连接正式资料库。
+
 #### 升级已有资料库
 
 保留原来的 `local.config.json` 和两个数据目录。升级前，核对旧资料来源保存的 `tenant` 值，将原租户填入 `larkTenant`。如果设置了环境变量 `LULI_LARK_TENANT`，以环境变量为准。示例中的 `default` 适用于新建资料库。

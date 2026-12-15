@@ -124,7 +124,10 @@ let dataBusyAtStartup = false;
 if (external) {
   const health = await dataClient.request('/health').catch(() => null);
   dataBusyAtStartup = Boolean(health?.busy);
-  if ((teamConfig && !health?.teamEnabled) || (!teamConfig && health?.teamEnabled))
+  if (
+    Boolean(teamConfig) !== Boolean(health?.teamEnabled) ||
+    (teamConfig?.guestAccess === true) !== (health?.guestAccess === true)
+  )
     throw Error('工作台与资料服务的团队设置不一致');
 }
 if (teamConfig && !existsSync(teamMarker)) {
@@ -1172,6 +1175,7 @@ let settingsRevision = 0;
 const access = workbenchAccess({
   config: teamConfig,
   client: dataClient,
+  repo: agent.repo,
   store,
   assets: bootVersion,
   internalKey: teamConfig

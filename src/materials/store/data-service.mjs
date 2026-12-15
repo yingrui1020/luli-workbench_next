@@ -392,6 +392,7 @@ export async function startDataService({
           service: 'luli-data',
           schemaVersion: 2,
           teamEnabled: Boolean(sharing),
+          guestAccess: teamConfig?.guestAccess === true,
           automationEnabled: automatic,
           restoreReviewRequired,
           release: process.env.LULI_RELEASE_SHA || null,

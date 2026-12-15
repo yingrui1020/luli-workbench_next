@@ -3,6 +3,8 @@ import { AppError, sha } from '../shared/storage-utils.mjs';
 import { readJsonBody, sendJson } from './http-router.mjs';
 import { pageList, today } from '../shared/page-list.mjs';
 import { requireValue } from '../materials/sharing/feishu.mjs';
+import { guestAgents, guestDuties } from '../workbench/queries/guest-view.mjs';
+import { guestReading } from '../workbench/queries/guest-reading.mjs';
 
 function cookies(req) {
   return Object.fromEntries((req.headers.cookie || '').split(/;\s*/).map(part => part.split('=')));
@@ -45,7 +47,8 @@ export function publishedReading(store, ontologyId, offset) {
   };
 }
 
-export function workbenchAccess({ config, client, store, revision, assets, internalKey }) {
+export function workbenchAccess({ config, client, store, repo, revision, assets, internalKey }) {
+  const guestAccess = config?.guestAccess === true;
   const salt = randomBytes(32);
   const hmac = value => createHmac('sha256', salt).update(value).digest('base64');
   const streams = new Set();
@@ -102,8 +105,17 @@ export function workbenchAccess({ config, client, store, revision, assets, inter
   const eventStamp = (owner, v, change) =>
     sha(JSON.stringify([owner ? v : v.knowledge, change, day]));
   function boot(session, user) {
-    const v = versions();
     const instance = sha(hmac([user.id, session || 'local', assets].join('/')));
+    const identity = {
+      view: user,
+      instance,
+      team: !!config,
+      csrf: hmac('action/' + instance),
+      build: assets,
+    };
+    if (user.guest)
+      return { ...identity, tickets: {}, validFor: Math.max(0, user.expiresAt - Date.now()) };
+    const v = versions();
     const items = router.catalog.filter(({ id }) =>
       id === 'permissions'
         ? true
@@ -113,15 +125,11 @@ export function workbenchAccess({ config, client, store, revision, assets, inter
     );
     const tickets = Object.fromEntries(items.map(({ id }) => [id, ticket(id, instance, user, v)]));
     return {
-      view: user,
+      ...identity,
       day,
-      instance,
       ontology,
       watch: eventStamp(user.owner, v, user.revision),
-      team: !!config,
-      csrf: hmac('action/' + instance),
       tickets,
-      build: assets,
     };
   }
   async function update() {
@@ -164,7 +172,9 @@ export function workbenchAccess({ config, client, store, revision, assets, inter
       session = values[name] || '';
     if (path === '/api/health' && get && config) return send(res, { ok: true, team: true });
     if (config && get && path === '/team/login') {
-      const start = await call('begin');
+      const guest = url.searchParams.get('as') === 'guest';
+      requireValue(!guest || guestAccess, '访客访问未开启');
+      const start = await call('begin', null, { guest });
       return redirect(res, start.url, name + '_login=' + start.proof + flags + '; Max-Age=300');
     }
     if (config && get && path === '/team/callback') {
@@ -177,7 +187,7 @@ export function workbenchAccess({ config, client, store, revision, assets, inter
         });
         if (session) await call('logout', session).catch(() => {});
         return redirect(res, '/', [
-          name + '=' + state.session + flags + '; Max-Age=604800',
+          name + '=' + state.session + flags + '; Max-Age=' + (state.guest ? state.maxAge : 604800),
           name + '_login=' + flags + '; Max-Age=0',
         ]);
       } catch {
@@ -210,9 +220,10 @@ export function workbenchAccess({ config, client, store, revision, assets, inter
       user = config ? await call('state', session) : solo;
     } catch (e) {
       if (e.status === 401 && get && path === '/team/start')
-        return send(res, { team: true, build: assets, login: true });
+        return send(res, { team: true, build: assets, login: true, guestAccess });
       throw e;
     }
+    if (user.guest) requireValue(guestAccess && user.access && !user.paused && !user.owner);
     if (!route) requireValue(user.owner && user.access);
     const manifest = boot(session, user);
     if (req.headers['x-workbench-instance'])
@@ -224,6 +235,18 @@ export function workbenchAccess({ config, client, store, revision, assets, inter
     }
     if (!route) return false;
     if (get && path === '/team/start') return send(res, manifest);
+    // A guest may only fetch these projections and sign out, even via a direct request.
+    if (user.guest) {
+      if (get && path === '/team/guest/ontology')
+        return send(res, guestReading(store, ontology, url.searchParams));
+      if (get && path === '/team/guest/agents') return send(res, guestAgents(repo));
+      if (get && path === '/team/guest/duties')
+        return send(
+          res,
+          await guestDuties(store, client, ontology, url.searchParams.get('bookId') || '')
+        );
+      requireValue(req.method === 'POST' && path === '/team/logout', '访客只能查看已开放的内容');
+    }
     if (get && path === '/team/events') {
       requireValue(url.searchParams.get('instance') === manifest.instance, '账号已变化', 401);
       res.writeHead(200, {

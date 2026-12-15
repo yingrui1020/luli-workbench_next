@@ -16,6 +16,7 @@ export class Accounts {
     db.exec(
       'CREATE TABLE IF NOT EXISTS wb_accounts(id TEXT PRIMARY KEY, name TEXT NOT NULL, person TEXT, auth TEXT, paused INTEGER DEFAULT 0, created INTEGER NOT NULL);' +
         'CREATE TABLE IF NOT EXISTS wb_logins(hash TEXT PRIMARY KEY,account TEXT NOT NULL,expires INTEGER NOT NULL);' +
+        'CREATE TEMP TABLE IF NOT EXISTS wb_guest_logins(hash TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,expires INTEGER NOT NULL);' +
         'CREATE TABLE IF NOT EXISTS wb_share_log(seq INTEGER PRIMARY KEY,account TEXT NOT NULL,action TEXT NOT NULL,at INTEGER NOT NULL,source TEXT,title TEXT);' +
         'CREATE TABLE IF NOT EXISTS wb_access_config(id INTEGER PRIMARY KEY, scope TEXT, owner TEXT);'
     );
@@ -57,14 +58,16 @@ export class Accounts {
       .prepare('INSERT INTO wb_share_log(account,action,at,source,title) VALUES(?,?,?,?,?)')
       .run(id, action, now(), source, title);
   }
-  begin() {
+  begin(input) {
+    const guest = input?.guest === true;
+    requireValue(!guest || this.config.guestAccess === true, '访客访问未开启');
     for (const [k, v] of this.pending) if (v.until < now()) this.pending.delete(k);
     requireValue(this.pending.size < 500, '登录请求过多，请稍后重试', 429);
     const state = randomId(),
       proof = randomId(),
       verifier = randomId();
-    this.pending.set(state, { proof: digest(proof), verifier, until: now() + 300000 });
-    return { url: this.feishu.authorize(state, verifier), proof };
+    this.pending.set(state, { proof: digest(proof), verifier, guest, until: now() + 300000 });
+    return { url: this.feishu.authorize(state, verifier, guest), proof };
   }
   async finish({ state, code, proof }, people) {
     const record = this.pending.get(state);
@@ -79,13 +82,36 @@ export class Accounts {
     this.pending.delete(state);
     const { name, openId, token } = await this.feishu.login(code, record.verifier);
     const id = digest(this.scope + '/' + openId);
+    const session = randomId();
+    const existing = this.db.prepare('SELECT paused FROM wb_accounts WHERE id=?').get(id);
+    // The login intent is bound to the server-side challenge, never to callback parameters.
+    if (record.guest) {
+      requireValue(
+        this.config.guestAccess === true && !existing?.paused,
+        '当前账号无法以访客身份登录'
+      );
+      const at = now();
+      const maxAge = Math.min(8 * 3600, Math.floor((token.until - at) / 1000));
+      requireValue(maxAge > 0, '登录已过期', 401);
+      this.db.prepare('DELETE FROM wb_guest_logins WHERE expires<=?').run(at);
+      this.db
+        .prepare('INSERT INTO wb_guest_logins VALUES(?,?,?,?)')
+        .run(digest(session), id, name, at + maxAge * 1000);
+      return { session, guest: true, maxAge };
+    }
+    requireValue(
+      (this.config.guestAccess === undefined && this.config.memberOpenIds === undefined) ||
+        id === this.owner ||
+        existing ||
+        this.config.memberOpenIds?.includes(openId),
+      this.config.guestAccess ? '请使用访客入口登录' : '此账号没有成员权限'
+    );
     const person = people.lookup({
       provider: 'feishu',
       scope: 'lark-app:' + this.config.appId,
       tenant: this.config.tenant,
       openId,
     });
-    const session = randomId();
     this.db
       .prepare(
         'INSERT INTO wb_accounts(id,name,person,auth,created) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,person=excluded.person,auth=excluded.auth'
@@ -100,16 +126,27 @@ export class Accounts {
   }
   user(session) {
     requireValue(typeof session === 'string' && session.length > 0, '请先用飞书登录', 401);
+    const hash = digest(session);
+    if (this.config.guestAccess === true) {
+      const guest = this.db
+        .prepare(
+          'SELECT g.account AS id,g.name,g.expires AS expiresAt FROM wb_guest_logins g LEFT JOIN wb_accounts a ON a.id=g.account WHERE g.hash=? AND g.expires>? AND COALESCE(a.paused,0)=0'
+        )
+        .get(hash, now());
+      if (guest) return { ...guest, guest: true };
+    }
     const user = this.db
       .prepare(
         'SELECT a.* FROM wb_logins l JOIN wb_accounts a ON a.id=l.account WHERE hash=? AND expires>?'
       )
-      .get(digest(session), now());
+      .get(hash, now());
     requireValue(user, '登录已过期', 401);
     return user;
   }
   logout(session) {
-    this.db.prepare('DELETE FROM wb_logins WHERE hash=?').run(digest(session));
+    const hash = digest(session);
+    this.db.prepare('DELETE FROM wb_guest_logins WHERE hash=?').run(hash);
+    this.db.prepare('DELETE FROM wb_logins WHERE hash=?').run(hash);
   }
   async credential(id) {
     const row = this.db.prepare('SELECT auth,paused FROM wb_accounts WHERE id=?').get(id);

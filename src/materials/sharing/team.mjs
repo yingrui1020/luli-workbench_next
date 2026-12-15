@@ -34,6 +34,18 @@ export class TeamSharing {
     return this.db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM wb_share_log').get().seq;
   }
   state(user) {
+    if (user.guest)
+      return {
+        guest: true,
+        id: user.id,
+        name: user.name,
+        role: '访客',
+        owner: false,
+        paused: false,
+        access: true,
+        revision: 0,
+        expiresAt: user.expiresAt,
+      };
     const owner = user.id === this.accounts.owner;
     const access =
       !user.paused &&
@@ -259,17 +271,20 @@ export class TeamSharing {
   }
   async handle({ command, session, input = {} }) {
     const accounts = this.accounts;
-    if (command === 'begin') return accounts.begin();
-    if (command === 'finish') return accounts.finish(input, this.people);
-    if (command === 'revision') return { revision: this.revision() };
+    if (!session) {
+      if (command === 'begin') return accounts.begin(input);
+      if (command === 'finish') return accounts.finish(input, this.people);
+      if (command === 'revision') return { revision: this.revision() };
+    }
     const user = accounts.user(session);
     if (command === 'state') return this.state(user);
-    if (command === 'detail') return this.detail(user);
     if (command === 'logout') {
       accounts.logout(session);
-      accounts.log(user.id, '退出工作台');
+      if (!user.guest) accounts.log(user.id, '退出工作台');
       return { ok: true };
     }
+    requireValue(!user.guest, '访客只能查看已开放的内容');
+    if (command === 'detail') return this.detail(user);
     if (command === 'revoke') {
       this.revoke(user, input.id);
       return { ok: true };
@@ -281,6 +296,7 @@ export class TeamSharing {
         this.revoke(user, row.id);
       this.db.prepare('UPDATE wb_accounts SET auth=NULL WHERE id=?').run(user.id);
       this.db.prepare('DELETE FROM wb_logins WHERE account=?').run(user.id);
+      this.db.prepare('DELETE FROM wb_guest_logins WHERE account=?').run(user.id);
       accounts.log(user.id, '断开飞书');
       return { ok: true };
     }
@@ -293,6 +309,8 @@ export class TeamSharing {
         .prepare('UPDATE wb_accounts SET paused=? WHERE id=?')
         .run(Number(command === 'pause'), input.id);
       requireValue(changed.changes);
+      if (command === 'pause')
+        this.db.prepare('DELETE FROM wb_guest_logins WHERE account=?').run(input.id);
       accounts.log(input.id, command === 'pause' ? '负责人暂停访问' : '负责人恢复访问');
       return { ok: true };
     }
