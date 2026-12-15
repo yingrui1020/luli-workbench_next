@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  homeRangeLabel,
+  renderUpdatesChart,
+  renderTasksChart,
+  renderTokenAgentChart,
+  renderTokenCacheChart,
+} from '../../public/home/home-charts.mjs';
 import { readHomeMetrics } from '../../src/materials/store/home-metrics.mjs';
 import {
   homeOverview,
@@ -245,6 +252,66 @@ test('readHomeMetrics aggregates hourly day buckets, by-day summary buckets, and
   assert.equal(summary.buckets[2].syncTotal, 2);
 });
 
+test('today keeps the full Beijing time axis but only plots and selects hours through now', async () => {
+  const db = createAgentFixtureDb();
+  db.prepare('INSERT INTO agent_runs VALUES (?,?,?,?,?,?)').run(
+    'morning',
+    'ops',
+    'completed',
+    '2026-04-11T00:02:00.000Z',
+    '2026-04-11T00:05:00.000Z',
+    JSON.stringify({ usage: { total: { totalTokens: 500 } } })
+  );
+  const services = {
+    client: { request: async () => ({ buckets: [] }) },
+    store: { snapshot: { records: [] }, publication: () => ({ generation: 0 }) },
+    agent: { repo: { db, listAgents: () => [] } },
+  };
+  const today = await homeOverview({}, services, new Date('2026-04-11T00:17:00Z'));
+  const { buckets } = today;
+  assert.equal(homeRangeLabel(today), '2026-04-11 · 截至 08:17');
+  assert.match(today.report.markdown, /数据截至北京时间 08:17/);
+  assert.equal(buckets.length, 24);
+  assert.equal(buckets[7].runs, 0);
+  assert.equal(buckets[8].runs, 1);
+  assert.equal(buckets[8].totalTokens, 500);
+  assert.match(buckets[8].titleLabel, /08 时（截至 08:17）/);
+  for (const hour of buckets.slice(9)) {
+    for (const key of ['syncTotal', 'runs', 'peakConcurrency', 'totalTokens', 'freshTokens']) {
+      assert.equal(hour[key], null);
+    }
+  }
+  for (const render of [
+    renderUpdatesChart,
+    renderTasksChart,
+    renderTokenAgentChart,
+    renderTokenCacheChart,
+  ]) {
+    const svg = render(buckets, 'day', -1);
+    assert.match(svg, /home-current-hour/);
+    assert.match(svg, />23时<\/text>/);
+    assert.equal(svg.match(/data-col-idx=/g).length, 9);
+    assert.match(svg, /data-col-idx="8"/);
+    if (render === renderTasksChart || render === renderTokenCacheChart) {
+      assert.equal(svg.match(/<polyline [^>]*points="([^"]+)"/)[1].split(' ').length, 9);
+    }
+  }
+
+  const midnight = new Date('2026-04-11T16:00:00Z');
+  const nextDay = await homeOverview({}, services, midnight);
+  assert.equal(homeRangeLabel(nextDay), '2026-04-12 · 截至 00:00');
+  assert.equal(nextDay.buckets[0].runs, 0);
+  assert.equal(nextDay.buckets[1].runs, null);
+  const yesterday = await homeOverview({ date: '2026-04-11' }, services, midnight);
+  assert.match(homeRangeLabel(yesterday), /全天（24 小时）/);
+  assert.doesNotMatch(yesterday.report.markdown, /数据截至北京时间/);
+  assert.equal(yesterday.buckets[23].runs, 0);
+  const svg = renderTasksChart(yesterday.buckets, 'day', -1);
+  assert.doesNotMatch(svg, /home-current-hour/);
+  assert.equal(svg.match(/data-col-idx=/g).length, 24);
+  db.close();
+});
+
 test('homeOverview combines metrics, token splits, agent ranking, todos, and report persistence', async () => {
   const matDb = createMaterialFixtureDb();
   const agDb = createAgentFixtureDb();
@@ -362,6 +429,8 @@ test('homeOverview combines metrics, token splits, agent ranking, todos, and rep
     new Date('2026-04-10T12:00:00.000Z')
   );
   assert.equal(summary30.buckets.length, 30);
+  assert.equal(summary30.range.asOfTime, undefined);
+  assert.doesNotMatch(renderTasksChart(summary30.buckets, 'summary', -1), /home-current-hour/);
   assert.equal(summary30.knowledge.rows.length, 30);
   const apr9 = summary30.buckets.find(b => b.key === '2026-04-09');
   assert.equal(apr9.runs, 1);

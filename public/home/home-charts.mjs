@@ -1,6 +1,13 @@
 // Pure SVG chart builders and interactive linked hover controller for the workbench home page.
 import { escape as e } from '../core/ui.mjs';
 
+export function homeRangeLabel({ range, buckets }) {
+  if (range.mode === 'summary') {
+    return `${range.start} — ${range.end} · 全部（${buckets.length} 天）`;
+  }
+  return `${range.date} · ${range.asOfTime ? `截至 ${range.asOfTime}` : '全天（24 小时）'}`;
+}
+
 export function formatTokensCompact(tokens) {
   const n = Number(tokens || 0);
   if (!n) return '0';
@@ -19,9 +26,14 @@ function niceMax(raw, minFloor = 4) {
   return Math.max(minFloor, step * mag);
 }
 
-function xTickVisible(index, total, mode) {
+function xTickVisible(index, total, mode, current) {
   if (total <= 10) return true;
-  if (mode === 'day') return index % 4 === 0 || index === total - 1;
+  if (mode === 'day') {
+    // Keep both ends of the day visible and avoid overlapping adjacent labels.
+    if (current > 1 && current < total - 2 && Math.abs(index - current) < 2)
+      return index === current;
+    return index % 4 === 0 || index === total - 1;
+  }
   const step = total <= 16 ? 2 : total <= 32 ? 4 : Math.ceil(total / 8);
   return index % step === 0 || index === total - 1;
 }
@@ -45,6 +57,8 @@ function buildTimeSvg({
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
   const n = Math.max(1, buckets.length);
+  const current = buckets.findIndex(b => b.isCurrent);
+  const measured = current < 0 ? buckets : buckets.slice(0, current + 1);
   const colW = plotW / n;
   const barW = Math.max(3, Math.min(22, colW * 0.62));
   const yOf = val => padT + plotH - (Math.min(maxVal, Math.max(0, val)) / maxVal) * plotH;
@@ -67,7 +81,7 @@ function buildTimeSvg({
         .join('')
     : '';
 
-  const bands = buckets
+  const bands = measured
     .map((_, i) => {
       const x = (padL + i * colW).toFixed(1);
       const cls = i === selectedIndex ? 'home-col-band is-selected' : 'home-col-band';
@@ -75,25 +89,33 @@ function buildTimeSvg({
     })
     .join('');
 
-  const series = renderSeries({ padL, padT, plotH, colW, barW, yOf, buckets });
+  const series = renderSeries({ padL, padT, plotH, colW, barW, yOf, buckets: measured });
+  const markerX = (padL + (current + 0.5) * colW).toFixed(1);
+  const marker =
+    current < 0
+      ? ''
+      : `<g class="home-current-hour" transform="translate(${markerX} 0)" aria-hidden="true">
+          <path d="M-4 4 H4 L0 10 Z" fill="var(--primary)"/>
+          <line y1="${padT}" y2="${padT + plotH}" stroke="var(--primary)" stroke-width="1.3" stroke-dasharray="3 3"/>
+        </g>`;
 
   const xLabels = buckets
     .map((b, i) => {
-      if (!xTickVisible(i, n, mode)) return '';
+      if (!xTickVisible(i, n, mode, current)) return '';
       const cx = (padL + (i + 0.5) * colW).toFixed(1);
       const cls = i === selectedIndex ? 'home-axis-text is-active' : 'home-axis-text';
       return `<text class="${cls}" data-col-label="${i}" x="${cx}" y="${H - 7}" text-anchor="middle">${e(b.xLabel)}</text>`;
     })
     .join('');
 
-  const hits = buckets
+  const hits = measured
     .map((_, i) => {
       const x = (padL + i * colW).toFixed(1);
       return `<rect class="home-col-hit" data-home-chart="${e(chartId)}" data-col-idx="${i}" x="${x}" y="${padT - 4}" width="${colW.toFixed(1)}" height="${(plotH + padB).toFixed(1)}"/>`;
     })
     .join('');
 
-  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${e(chartId)}">${gridLines}${rightAxisMarkup}${bands}${series}${xLabels}${hits}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${e(chartId)}">${gridLines}${rightAxisMarkup}${bands}${marker}${series}${xLabels}${hits}</svg>`;
 }
 
 export function renderUpdatesChart(buckets, mode, selectedIndex) {
@@ -105,7 +127,7 @@ export function renderUpdatesChart(buckets, mode, selectedIndex) {
     selectedIndex,
     maxVal,
     yFormat: v => String(Math.round(v)),
-    renderSeries({ padL, padT, plotH, colW, barW, yOf }) {
+    renderSeries({ padL, padT, plotH, colW, barW, yOf, buckets }) {
       return buckets
         .map((b, i) => {
           const x = (padL + (i + 0.5) * colW - barW / 2).toFixed(1);
@@ -145,7 +167,7 @@ export function renderTasksChart(buckets, mode, selectedIndex, concurrencyLimit 
     maxVal: maxRuns,
     yFormat: v => String(Math.round(v)),
     rightAxis: { max: maxConc, format: v => `${v}并发` },
-    renderSeries({ padL, padT, plotH, colW, barW, yOf }) {
+    renderSeries({ padL, padT, plotH, colW, barW, yOf, buckets }) {
       const plotW = colW * Math.max(1, buckets.length);
       const limitY = (padT + plotH - (limit / maxConc) * plotH).toFixed(1);
       const limitLine = `<line x1="${padL}" y1="${limitY}" x2="${(padL + plotW).toFixed(1)}" y2="${limitY}" stroke="var(--chart-warn)" stroke-width="1" stroke-dasharray="3 3" opacity="0.55"/>`;
@@ -185,7 +207,7 @@ export function renderTokenAgentChart(buckets, mode, selectedIndex) {
     selectedIndex,
     maxVal,
     yFormat: v => (v === 0 ? '0' : formatTokensCompact(v).replace(/\s+/g, '')),
-    renderSeries({ padL, padT, plotH, colW, barW, yOf }) {
+    renderSeries({ padL, padT, plotH, colW, barW, yOf, buckets }) {
       const base = padT + plotH;
       return buckets
         .map((b, i) => {
@@ -222,7 +244,7 @@ export function renderTokenCacheChart(buckets, mode, selectedIndex) {
     selectedIndex,
     maxVal: maxFresh,
     yFormat: v => (v === 0 ? '0' : formatTokensCompact(v).replace(/\s+/g, '')),
-    renderSeries({ padL, padT, plotH, colW, barW, yOf }) {
+    renderSeries({ padL, padT, plotH, colW, barW, yOf, buckets }) {
       const bars = buckets
         .map((b, i) => {
           if (!b.freshTokens) return '';
@@ -453,10 +475,7 @@ export function bindHomeChartInteractions(root, tooltip, overview, { getSelected
     }
     const t = overview.totals || {};
     const isDay = overview.range?.mode === 'day';
-    const allLabel = isDay
-      ? `${overview.range.date} · 全天（24 小时）`
-      : `${overview.range.start} — ${overview.range.end} · 全部（${buckets.length} 天）`;
-    if (titleEl) titleEl.textContent = allLabel;
+    if (titleEl) titleEl.textContent = homeRangeLabel(overview);
     if (syncEl) syncEl.textContent = `${t.syncTotal || 0} ${isDay ? '份' : '份次'}`;
     if (runsEl)
       runsEl.textContent = `${t.runs || 0} 次 · ${t.agentInstances || 0} Agent · 峰值并发 ${t.peakConcurrency || 0}/${concurrencyLimit}`;

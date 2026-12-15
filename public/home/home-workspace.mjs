@@ -6,6 +6,7 @@ import { getMemoryCache, setMemoryCache } from '../core/workspace-cache.mjs';
 import { renderKnowledge, bindKnowledge, exportKnowledge } from './home-knowledge.mjs';
 import {
   formatTokensCompact,
+  homeRangeLabel,
   renderUpdatesChart,
   renderTasksChart,
   renderTokenAgentChart,
@@ -196,6 +197,7 @@ export function createHome({ app, shell, navigate, isActive }) {
           </div>
           <button type="button" class="home-quick-pill${state.date === today ? ' is-active' : ''}" data-home-act="pick-day" data-val="${e(today)}">今天</button>
           <button type="button" class="home-quick-pill${state.date === yesterday ? ' is-active' : ''}" data-home-act="pick-day" data-val="${e(yesterday)}">昨天</button>
+          ${overview?.range.asOfTime && state.tab !== 'report' ? `<span class="home-date-sep">数据截至北京时间 ${e(overview.range.asOfTime)}</span>` : ''}
         </div>`
       : `<div class="home-date-bar">
           <div class="home-date-group">
@@ -246,9 +248,6 @@ export function createHome({ app, shell, navigate, isActive }) {
     const selIdx =
       state.selectedIndex >= 0 && state.selectedIndex < buckets.length ? state.selectedIndex : -1;
     const focusBucket = selIdx >= 0 ? buckets[selIdx] : null;
-    const allSummaryLabel = isDay
-      ? `${overview.range.date} · 全天（24 小时）`
-      : `${overview.range.start} — ${overview.range.end} · 全部（${buckets.length} 天）`;
 
     const syncTag =
       sh.newVersionCount > 0 || sh.gapCount > 0
@@ -300,7 +299,7 @@ export function createHome({ app, shell, navigate, isActive }) {
     </section>`;
 
     const concLimit = t.concurrencyLimit || auto.concurrencyLimit || 8;
-    const focusTitle = focusBucket ? focusBucket.titleLabel : allSummaryLabel;
+    const focusTitle = focusBucket ? focusBucket.titleLabel : homeRangeLabel(overview);
     const focusSync = focusBucket
       ? `${focusBucket.syncTotal} 份`
       : `${t.syncTotal} ${isDay ? '份' : '份次'}`;

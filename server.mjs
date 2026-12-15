@@ -1164,6 +1164,8 @@ function batchIndex(ontologyId, { source, status, q, limit }) {
 }
 
 const homeOverviewCache = new Map();
+// A new hour changes today's charts even when no records have been written.
+const homeHour = () => Math.floor(Date.now() / 3_600_000);
 let homeReportRevision = 0;
 let settingsRevision = 0;
 
@@ -1179,7 +1181,7 @@ const access = workbenchAccess({
     const material = [materialMirror.state.manifest?.cursor || 0, settingsRevision];
     const knowledge = workspaceRevision('knowledge');
     const all = workspaceRevision() + '-' + homeReportRevision;
-    return { material, knowledge, projects: all, all };
+    return { material, knowledge, projects: all, all, homeHour: homeHour() };
   },
 });
 const server = http.createServer(async (req, res) => {
@@ -1515,7 +1517,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/home/overview') {
       const params = Object.fromEntries(url.searchParams);
       const bypassCache = params.refresh === '1';
-      const cacheKey = `${workspaceRevision()}|r${homeReportRevision}|${params.mode || 'day'}|${params.date || ''}|${params.start || ''}|${params.end || ''}`;
+      const cacheKey = `${workspaceRevision()}|r${homeReportRevision}|${homeHour()}|${params.mode || 'day'}|${params.date || ''}|${params.start || ''}|${params.end || ''}`;
       const nowMs = Date.now();
       const cached = !bypassCache ? homeOverviewCache.get(cacheKey) : null;
       if (cached && nowMs - cached.at < 15000) {

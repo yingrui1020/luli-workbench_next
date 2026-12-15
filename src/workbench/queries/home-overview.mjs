@@ -49,7 +49,11 @@ export function normalizeRange(params = {}, now = new Date()) {
   if (mode === 'day') {
     const raw = String(params.date || '').trim();
     const date = DAY_RE.test(raw) ? raw : today;
-    return { mode, date, start: date, end: date, today };
+    const range = { mode, date, start: date, end: date, today };
+    if (date === today) {
+      range.asOfTime = new Date(now.getTime() + BJ_OFFSET_MS).toISOString().slice(11, 16);
+    }
+    return range;
   }
   let end = DAY_RE.test(String(params.end || '').trim()) ? String(params.end).trim() : today;
   let start = DAY_RE.test(String(params.start || '').trim())
@@ -129,6 +133,7 @@ export function buildDefaultReportMarkdown(overview) {
   const lines = [];
   if (range.mode === 'day') {
     lines.push(`# 工作日报 · ${range.date}`);
+    if (range.asOfTime) lines.push('', `数据截至北京时间 ${range.asOfTime}。`);
   } else {
     lines.push(`# 周期工作汇总（${range.start} — ${range.end}，共 ${overview.buckets.length} 天）`);
   }
@@ -506,16 +511,13 @@ export async function homeOverview(
     b.syncTotal = dbk.syncTotal || 0;
   }
 
-  // Finalize buckets
-  const finalBuckets = buckets.map(b => {
+  // Keep the full time axis, but only aggregate hours that have started.
+  const currentHour = range.asOfTime?.slice(0, 2);
+  const chartBuckets = buckets.map(b => {
     const freshTokens = Math.max(0, b.totalTokens - b.cachedInputTokens);
     const cachePct =
       b.totalTokens > 0 ? Number(((b.cachedInputTokens / b.totalTokens) * 100).toFixed(1)) : 0;
-    return {
-      key: b.key,
-      xLabel: b.xLabel,
-      titleLabel: b.titleLabel,
-      date: b.date,
+    const metrics = {
       syncDoc: b.syncDoc,
       syncChat: b.syncChat,
       syncMeet: b.syncMeet,
@@ -535,9 +537,17 @@ export async function homeOverview(
       agReviewTokens: b.agReviewTokens,
       agOtherTokens: b.agOtherTokens,
     };
+    const { key, xLabel, date } = b;
+    if (currentHour && key > currentHour) {
+      for (const name of Object.keys(metrics)) metrics[name] = null;
+    }
+    const isCurrent = key === currentHour;
+    const titleLabel = isCurrent ? `${date} · ${key} 时（截至 ${range.asOfTime}）` : b.titleLabel;
+    return { key, xLabel, date, titleLabel, isCurrent, ...metrics };
   });
 
   // Totals
+  const finalBuckets = currentHour ? chartBuckets.slice(0, Number(currentHour) + 1) : chartBuckets;
   const totalTokens = finalBuckets.reduce((s, b) => s + b.totalTokens, 0);
   const totalCached = finalBuckets.reduce((s, b) => s + b.cachedInputTokens, 0);
   const totalOutput = finalBuckets.reduce((s, b) => s + b.outputTokens, 0);
@@ -735,7 +745,7 @@ export async function homeOverview(
       overviewAutoEnabled: Boolean(primaryPolicy.overviewEnabled),
       orgBooks,
     },
-    buckets: finalBuckets,
+    buckets: chartBuckets,
     agentsRank,
     todos: {
       counts: {

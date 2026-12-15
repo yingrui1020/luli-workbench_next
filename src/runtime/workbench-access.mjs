@@ -87,7 +87,7 @@ export function workbenchAccess({ config, client, store, revision, assets, inter
         instance,
         id,
         part,
-        id === 'home' ? day : null,
+        id === 'home' ? v.homeHour : null,
         assets,
         view.access,
         view.paused,
