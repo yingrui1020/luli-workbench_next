@@ -90,8 +90,50 @@ function turnDelta(reported, baseline) {
 function stageToAgentId(stage, taskType) {
   if (stage === 'review') return 'independent-reviewer';
   if (stage === 'prep' || stage === 'wrap') return 'ontology-coordinator';
-  if (taskType === 'light-verify' || taskType === 'minor-verify') return 'light-verifier';
+  if (stage === 'light' || taskType === 'light-verify' || taskType === 'minor-verify')
+    return 'light-verifier';
   return 'ontology-manager';
+}
+
+function modelText(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function currentModel(agent) {
+  const effective = agent.effectiveModel;
+  return {
+    model:
+      modelText(effective?.model) || modelText(effective) || modelText(agent.model) || '工作台默认',
+    effort:
+      modelText(effective?.effort) || modelText(agent.effectiveEffort) || modelText(agent.effort),
+  };
+}
+
+function recordModel(agent, model, effort) {
+  if (!agent) return;
+  const pair = { model: modelText(model), effort: modelText(effort) };
+  if (!agent.usedModels.some(m => m.model === pair.model && m.effort === pair.effort))
+    agent.usedModels.push(pair);
+}
+
+// The turn ledger stores the returned model. Read only the matching prompt metadata
+// for reasoning effort, never today's defaults or the last effort on a different turn.
+function turnKey(row) {
+  return JSON.stringify([row.run_id, row.thread_id, row.turn_id]);
+}
+
+function turnEfforts(db, turns, fromUtc) {
+  const ids = new Set(turns.filter(t => t.started_at >= fromUtc).map(t => t.run_id));
+  const efforts = new Map();
+  if (!ids.size || !tableExists(db, 'agent_run_events')) return efforts;
+  const prompts = db.prepare(`
+    SELECT run_id, payload->>'$.threadId' AS thread_id, payload->>'$.turnId' AS turn_id,
+           payload->>'$.effort' AS effort
+    FROM agent_run_events WHERE type='prompt' AND run_id IN (SELECT value FROM json_each(?))`);
+  for (const row of prompts.iterate(JSON.stringify([...ids]))) {
+    if (row.turn_id && row.effort) efforts.set(turnKey(row), row.effort);
+  }
+  return efforts;
 }
 
 function tableExists(db, name) {
@@ -255,8 +297,8 @@ export async function homeOverview(
         id: a.id,
         name: a.name,
         role: a.role || '',
-        model: a.effectiveModel || a.model || '工作台默认',
-        effort: a.effectiveEffort || a.effort || '',
+        ...currentModel(a),
+        usedModels: [],
         enabled: a.enabled !== false,
         runs: 0,
         tokens: 0,
@@ -287,11 +329,12 @@ export async function homeOverview(
   if (ledger) {
     const turnRows = db
       .prepare(
-        `SELECT run_id, stage, started_at, ended_at, baseline, reported FROM agent_usage_turns
+        `SELECT run_id, thread_id, turn_id, stage, model, started_at, ended_at, baseline, reported FROM agent_usage_turns
         WHERE started_at < ? AND (ended_at >= ? OR (ended_at IS NULL AND (started_at >= ? OR EXISTS
           (SELECT 1 FROM agent_runs r WHERE r.id=run_id AND r.status IN ('running','reading')))))`
       )
       .all(toUtc, fromUtc, fromUtc);
+    const efforts = turnEfforts(db, turnRows, fromUtc);
     const live = new Set(
       runRows.filter(r => ['running', 'reading'].includes(r.status)).map(r => r.id)
     );
@@ -318,6 +361,8 @@ export async function homeOverview(
           lastTurn.set(tr.run_id, stamp);
       }
       if (tr.started_at >= fromUtc && tr.started_at < toUtc) {
+        const effort = efforts.get(turnKey(tr));
+        recordModel(agentStatsMap.get(agentId), tr.model, effort);
         if (tr.stage === 'review') reviewRunIds.add(tr.run_id);
         else if (tr.stage === 'prep' || tr.stage === 'wrap') coordRunIds.add(tr.run_id);
       }
@@ -349,9 +394,21 @@ export async function homeOverview(
     }
   }
 
-  // Count runs per bucket & collect only legacy runs lacking turn rows for targeted fallback
+  // Only read the run payload for older records without a turn ledger.
+  const legacyIds = runRows
+    .filter(r => r.updated_at >= fromUtc && r.updated_at < toUtc && !lastTurn.has(r.id))
+    .map(r => r.id);
+  const legacy = new Map();
+  if (legacyIds.length) {
+    const query = db.prepare(`SELECT id, json_extract(payload, '$.usage.total') AS usage_total,
+                json_extract(payload, '$.batchStage') AS batch_stage,
+                json_extract(payload, '$.model') AS model, json_extract(payload, '$.effort') AS effort
+         FROM agent_runs WHERE id IN (SELECT value FROM json_each(?))
+         ${ledger ? 'AND NOT EXISTS (SELECT 1 FROM agent_usage_turns t WHERE t.run_id=agent_runs.id)' : ''}`);
+    for (const row of query.iterate(JSON.stringify(legacyIds))) legacy.set(row.id, row);
+  }
+
   const runStatusCounts = { completed: 0, running: 0, queued: 0, partial: 0, failed: 0, other: 0 };
-  const legacyRunEntries = [];
   for (const r of runRows) {
     const stamp =
       r.updated_at >= fromUtc && r.updated_at < toUtc
@@ -365,17 +422,19 @@ export async function homeOverview(
     if (!bucket) continue;
 
     bucket.runs += 1;
-    const taskType = r.task_type || 'extract';
-    const primaryAgentId = stageToAgentId('execute', taskType);
+    const row = legacy.get(r.id);
+    const usedRoles = runAgentRoles.get(r.id) || new Set();
+    const primaryAgentId =
+      [...usedRoles].find(id => id !== 'independent-reviewer') ||
+      stageToAgentId(row?.batch_stage, r.task_type);
     bucket.activeAgentIds.add(primaryAgentId);
-
-    const usedRoles = new Set(runAgentRoles.get(r.id) || []);
     usedRoles.add(primaryAgentId);
     bucket.agentInstances += usedRoles.size;
 
     const ag = agentStatsMap.get(primaryAgentId);
     if (ag) {
-      ag.runs += 1;
+      if (primaryAgentId === 'ontology-coordinator') coordRunIds.add(r.id);
+      else ag.runs += 1;
       ag.active = true;
     }
 
@@ -386,36 +445,18 @@ export async function homeOverview(
     else if (r.status === 'failed' || r.status === 'interrupted') runStatusCounts.failed += 1;
     else runStatusCounts.other += 1;
 
-    if (r.updated_at >= fromUtc && r.updated_at < toUtc && !lastTurn.has(r.id)) {
-      legacyRunEntries.push({ id: r.id, bucket, primaryAgentId, ag });
-    }
-  }
-
-  // Targeted fallback usage read ONLY for legacy runs without agent_usage_turns
-  if (legacyRunEntries.length > 0) {
-    const placeholders = legacyRunEntries.map(() => '?').join(',');
-    const usageRows = db
-      .prepare(
-        `SELECT id, json_extract(payload, '$.usage.total') AS usage_total FROM agent_runs WHERE id IN (${placeholders})
-         ${ledger ? 'AND NOT EXISTS (SELECT 1 FROM agent_usage_turns t WHERE t.run_id=agent_runs.id)' : ''}`
-      )
-      .all(...legacyRunEntries.map(item => item.id));
-    const usageById = new Map(usageRows.map(row => [row.id, safeJson(row.usage_total)]));
-    for (const item of legacyRunEntries) {
-      const u = usageById.get(item.id);
-      if (!u || !(u.totalTokens > 0)) continue;
-      const tot = Number(u.totalTokens || 0);
-      const inp = Number(u.inputTokens || 0);
-      const cac = Number(u.cachedInputTokens || 0);
-      const out = Number(u.outputTokens || 0);
-      item.bucket.totalTokens += tot;
-      item.bucket.inputTokens += inp;
-      item.bucket.cachedInputTokens += cac;
-      item.bucket.outputTokens += out;
-      if (item.primaryAgentId === 'ontology-manager') item.bucket.agManagerTokens += tot;
-      else item.bucket.agOtherTokens += tot;
-      if (item.ag) item.ag.tokens += tot;
-    }
+    if (!row) continue;
+    const u = safeJson(row.usage_total);
+    if (row.model || u?.totalTokens > 0) recordModel(ag, row.model, row.effort);
+    if (!(u?.totalTokens > 0)) continue;
+    const tot = Number(u.totalTokens);
+    bucket.totalTokens += tot;
+    bucket.inputTokens += Number(u.inputTokens || 0);
+    bucket.cachedInputTokens += Number(u.cachedInputTokens || 0);
+    bucket.outputTokens += Number(u.outputTokens || 0);
+    if (primaryAgentId === 'ontology-manager') bucket.agManagerTokens += tot;
+    else bucket.agOtherTokens += tot;
+    if (ag) ag.tokens += tot;
   }
 
   // Record review & coordinator run counts computed in the single turn pass above

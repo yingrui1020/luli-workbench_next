@@ -362,8 +362,8 @@ export function renderAgentRankPanel(agentsRank) {
           : a.id === 'ontology-manager'
             ? 'var(--chart-ink)'
             : 'var(--chart-mist)';
-      const valText = a.tokens > 0 ? `${formatTokensCompact(a.tokens)}` : '未触发';
-      return `<div class="home-agent-row" data-agent-idx="${idx}">
+      const valText = a.tokens > 0 ? formatTokensCompact(a.tokens) : a.active ? '未记录' : '未触发';
+      return `<div class="home-agent-row" data-agent-idx="${idx}" tabindex="0" aria-describedby="home-chart-tooltip">
         <span class="home-agent-name${a.active ? '' : ' is-idle'}"><span class="home-dot ${a.active ? 'is-on' : 'is-idle'}"></span><span>${e(a.name)}</span></span>
         <div class="home-agent-track"><svg class="home-bar-svg" viewBox="0 0 200 8" preserveAspectRatio="none" aria-hidden="true"><rect x="0" y="0" width="200" height="8" rx="4" fill="var(--surface-secondary)"/>${w > 0 ? `<rect x="0" y="0" width="${w.toFixed(1)}" height="8" rx="4" fill="${fillVar}"/>` : ''}</svg></div>
         <span class="home-agent-val">${e(valText)}</span>
@@ -371,6 +371,53 @@ export function renderAgentRankPanel(agentsRank) {
     })
     .join('');
   return `<div class="home-agent-list">${rows}</div>`;
+}
+
+function modelPair({ model, effort }) {
+  // Older overview responses put the full selection in the model field.
+  if (model && typeof model === 'object') {
+    effort = model.effort || effort;
+    model = model.model;
+  }
+  return {
+    model: typeof model === 'string' ? model.trim() : '',
+    effort: typeof effort === 'string' ? effort : '',
+  };
+}
+
+function shortModelName(id) {
+  const name = id.slice(id.lastIndexOf('/') + 1);
+  return name.replace(
+    /^deepseek(?:[- ]v(\d+(?:\.\d+)*))?(?:[- ](flash|pro))?(?=[- ]|$)/i,
+    (_, version, variant) =>
+      'DS' +
+      (version ? ' V' + version : '') +
+      (variant ? (variant.toLowerCase() === 'flash' ? ' Flash' : ' Pro') : '')
+  );
+}
+
+export function renderAgentTooltip(ag) {
+  const pairs = [ag, ...(ag.usedModels || [])].map(modelPair);
+  const names = new Map(pairs.map(({ model }) => [model, shortModelName(model)]));
+  const labels = pairs.map(({ model, effort }) => {
+    if (!model) return '未记录';
+    const short = names.get(model);
+    const ambiguous = [...names].some(([id, name]) => id !== model && name === short);
+    return (ambiguous ? model : short) + (effort ? ' · ' + effort : '');
+  });
+  const [current, ...used] = labels;
+  if (!used.length) used.push('未记录');
+  const showConfig = !ag.active || used.length !== 1 || used[0] !== current;
+  const row = (label, values) =>
+    `<div class="home-tt-row"><span class="home-tt-label">${label}</span><span class="home-tt-val is-muted">${values.map(e).join('<br>')}</span></div>`;
+  return `<div class="home-tt-head"><span class="home-tt-title">${e(ag.name)}</span><span class="home-tt-badge${ag.active ? '' : ' is-idle'}">${ag.active ? '本时段活跃' : '未触发'}</span></div>
+    <div class="home-tt-agent">
+      ${ag.role ? row('职责', [ag.role]) : ''}
+      ${ag.active ? row('本时段模型', used) : ''}
+      ${showConfig ? row('当前配置', [current]) : ''}
+      <div class="home-tt-row"><span class="home-tt-label">执行次数</span><span class="home-tt-val">${ag.runs} 次</span></div>
+      <div class="home-tt-row"><span class="home-tt-label">Token 消耗</span><span class="home-tt-val is-primary">${ag.active && !ag.tokens ? '未记录' : `${e(formatTokensCompact(ag.tokens))}（${ag.pct}%）`}</span></div>
+    </div>`;
 }
 
 function buildBucketTooltipHtml(bucket, totalAgents, concurrencyLimit) {
@@ -411,12 +458,18 @@ function buildBucketTooltipHtml(bucket, totalAgents, concurrencyLimit) {
     </div>`;
 }
 
-function positionTooltip(tip, clientX, clientY) {
+function positionTooltip(tip, clientX, clientY, anchor) {
   tip.hidden = false;
   const rect = tip.getBoundingClientRect();
   const margin = 14;
   let left = clientX + 16;
   let top = clientY - rect.height / 2;
+  if (anchor) {
+    top =
+      anchor.top >= rect.height + margin * 2
+        ? anchor.top - rect.height - margin
+        : anchor.bottom + margin;
+  }
   if (left + rect.width + margin > window.innerWidth) {
     left = clientX - rect.width - 16;
   }
@@ -427,6 +480,8 @@ function positionTooltip(tip, clientX, clientY) {
 }
 
 export function bindHomeChartInteractions(root, tooltip, overview, { getSelected, onSelect }) {
+  tooltip.id = 'home-chart-tooltip';
+  tooltip.setAttribute('role', 'tooltip');
   const buckets = overview.buckets || [];
   const totalAgents = overview.totals?.totalAgents || 6;
   const concurrencyLimit =
@@ -574,13 +629,7 @@ export function bindHomeChartInteractions(root, tooltip, overview, { getSelected
       resetDonutCenter();
       const ag = overview.agentsRank?.[Number(agentRow.dataset.agentIdx)];
       if (ag) {
-        tooltip.innerHTML = `<div class="home-tt-head"><span class="home-tt-title">${e(ag.name)}</span><span class="home-tt-badge${ag.active ? '' : ' is-idle'}">${ag.active ? '本时段活跃' : '未触发'}</span></div>
-          <div class="home-tt-group">
-            ${ag.role ? `<div class="home-tt-row"><span class="home-tt-label">职责</span><span class="home-tt-val is-muted">${e(ag.role)}</span></div>` : ''}
-            <div class="home-tt-row"><span class="home-tt-label">模型配置</span><span class="home-tt-val is-muted">${e(ag.model)}${ag.effort ? ' · ' + e(ag.effort) : ''}</span></div>
-            <div class="home-tt-row"><span class="home-tt-label">执行次数</span><span class="home-tt-val">${ag.runs} 次</span></div>
-            <div class="home-tt-row"><span class="home-tt-label">Token 消耗</span><span class="home-tt-val is-primary">${e(formatTokensCompact(ag.tokens))}（${ag.pct}%）</span></div>
-          </div>`;
+        tooltip.innerHTML = renderAgentTooltip(ag);
         positionTooltip(tooltip, event.clientX, event.clientY);
       }
       return;
@@ -605,11 +654,27 @@ export function bindHomeChartInteractions(root, tooltip, overview, { getSelected
     hideTip();
   };
 
+  const onFocus = event => {
+    const row = event.target.closest('[data-agent-idx]');
+    if (!row) return;
+    const rect = row.getBoundingClientRect();
+    tooltip.innerHTML = renderAgentTooltip(overview.agentsRank[Number(row.dataset.agentIdx)]);
+    positionTooltip(tooltip, rect.left, rect.top, rect);
+  };
+  const onKeyDown = event => {
+    if (event.key === 'Escape') hideTip();
+  };
+  root.addEventListener('focusin', onFocus);
+  root.addEventListener('focusout', hideTip);
+  root.addEventListener('keydown', onKeyDown);
   root.addEventListener('pointermove', onPointerMove);
   root.addEventListener('click', onClick);
   root.addEventListener('pointerleave', onPointerLeave);
 
   return () => {
+    root.removeEventListener('focusin', onFocus);
+    root.removeEventListener('focusout', hideTip);
+    root.removeEventListener('keydown', onKeyDown);
     root.removeEventListener('pointermove', onPointerMove);
     root.removeEventListener('click', onClick);
     root.removeEventListener('pointerleave', onPointerLeave);

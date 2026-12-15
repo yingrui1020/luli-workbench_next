@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import {
   homeRangeLabel,
+  renderAgentTooltip,
   renderUpdatesChart,
   renderTasksChart,
   renderTokenAgentChart,
@@ -106,11 +107,19 @@ function createAgentFixtureDb() {
     );
     CREATE TABLE agent_usage_turns (
       run_id TEXT NOT NULL,
+      thread_id TEXT,
+      turn_id TEXT,
+      model TEXT,
       stage TEXT NOT NULL,
       started_at TEXT NOT NULL,
       ended_at TEXT,
       baseline TEXT,
-      reported TEXT NOT NULL
+      reported TEXT
+    );
+    CREATE TABLE agent_run_events (
+      run_id TEXT NOT NULL,
+      type TEXT NOT NULL,
+      payload TEXT NOT NULL
     );
     CREATE TABLE agent_meta (
       key TEXT PRIMARY KEY,
@@ -438,6 +447,116 @@ test('homeOverview combines metrics, token splits, agent ranking, todos, and rep
   assert.match(buildDefaultReportMarkdown(summary30), /共 30 天/);
 });
 
+test('rank tooltips separate the exact models used in each role and period from current defaults', async t => {
+  const db = createAgentFixtureDb();
+  t.after(() => db.close());
+  const current = 'example/deepseek-v4.1-flash';
+  const old = current + '-1017';
+  const latest = current + '-1214';
+  const agents = [
+    {
+      id: 'ontology-manager',
+      name: '示例执行',
+      effectiveModel: { model: current, effort: 'high', source: 'default' },
+      model: 'other',
+      effort: 'low',
+    },
+    { id: 'independent-reviewer', name: '示例审查', model: 'review', effort: 'high' },
+    { id: 'light-verifier', name: '示例核对', effectiveModel: 'light', effectiveEffort: 'low' },
+    { id: 'ontology-coordinator', name: '示例统筹' },
+    { id: 'people-org-agent', name: '示例组织', model: 'org' },
+  ];
+  const read = async params => {
+    const data = await homeOverview(params, {
+      client: { request: async () => ({ buckets: [] }) },
+      store: { snapshot: { records: [] }, publication: () => ({ generation: 0 }) },
+      agent: { repo: { db, listAgents: () => agents } },
+    });
+    return Object.fromEntries(data.agentsRank.map(a => [a.id, a]));
+  };
+  db.prepare(
+    "UPDATE agent_usage_turns SET thread_id=stage, turn_id='1', model=? WHERE stage='execute'"
+  ).run(latest);
+  db.prepare(
+    "UPDATE agent_usage_turns SET thread_id=stage, turn_id='1', model=? WHERE stage='review'"
+  ).run('example/DeepSeek-V4-Pro');
+  const prompt = db.prepare("INSERT INTO agent_run_events VALUES ('run-1','prompt',?)");
+  prompt.run(JSON.stringify({ threadId: 'execute', turnId: '1', effort: 'medium' }));
+  prompt.run(JSON.stringify({ threadId: 'review', turnId: '1', effort: 'high' }));
+  db.prepare(
+    "UPDATE agent_runs SET payload=json_set(payload,'$.model',?,'$.effort','low') WHERE id='run-legacy-1'"
+  ).run(old);
+  for (const stage of ['light', 'prep']) {
+    const at = '2026-04-10T04:00:00.000Z';
+    db.prepare('INSERT INTO agent_runs VALUES (?,?,?,?,?,?)').run(
+      stage,
+      'ops',
+      'completed',
+      at,
+      at,
+      JSON.stringify({ taskType: 'extract', batchStage: stage })
+    );
+    db.prepare(
+      'INSERT INTO agent_usage_turns(run_id,stage,started_at,model,reported) VALUES (?,?,?,?,?)'
+    ).run(stage, stage, at, stage === 'light' ? 'example/light' : null, '{"totalTokens":35}');
+  }
+  const day = await read({ date: '2026-04-10' });
+  const manager = day['ontology-manager'];
+  assert.equal(manager.model, current);
+  assert.equal(manager.effort, 'high');
+  assert.equal(manager.runs, 1);
+  assert.equal(manager.tokens, 100000);
+  assert.deepEqual(manager.usedModels, [{ model: latest, effort: 'medium' }]);
+  const html = renderAgentTooltip(manager);
+  assert.ok(html.includes('DS V4.1 Flash-1214 · medium'));
+  assert.ok(html.includes('DS V4.1 Flash · high'));
+  assert.doesNotMatch(html, /1017|object Object|V4 Pro|example\//);
+  assert.deepEqual(day['independent-reviewer'].usedModels, [
+    { model: 'example/DeepSeek-V4-Pro', effort: 'high' },
+  ]);
+  assert.match(renderAgentTooltip(day['independent-reviewer']), /DS V4 Pro · high/);
+  assert.equal(day['light-verifier'].runs, 1);
+  assert.equal(day['light-verifier'].model, 'light');
+  assert.equal(day['light-verifier'].tokens, 35);
+  assert.equal(day['ontology-coordinator'].runs, 1);
+  assert.match(renderAgentTooltip(day['ontology-coordinator']), /本时段模型.*未记录/);
+  assert.doesNotMatch(renderAgentTooltip(day['people-org-agent']), /本时段模型/);
+  const summary = await read({ mode: 'summary', start: '2026-04-09', end: '2026-04-10' });
+  const period = renderAgentTooltip(summary['ontology-manager']);
+  assert.ok(
+    period.includes('DS V4.1 Flash-1017 · low') && period.includes('DS V4.1 Flash-1214 · medium')
+  );
+  const legacy = renderAgentTooltip({
+    ...manager,
+    model: agents[0].effectiveModel,
+    usedModels: undefined,
+  });
+  assert.ok(legacy.includes('DS V4.1 Flash · high'));
+  assert.doesNotMatch(legacy, /object Object/);
+});
+
+test('rank abbreviations keep provider collisions distinct and never infer a version from an alias', () => {
+  const html = renderAgentTooltip({
+    name: '测试执行',
+    active: true,
+    tokens: 10,
+    runs: 1,
+    pct: 100,
+    model: 'a/deepseek-v4.1-flash',
+    usedModels: [
+      { model: 'b/deepseek-v4.1-flash' },
+      { model: 'deepseek-flash' },
+      { model: 'example/deepseek-v4.1-flash-vision-exp' },
+      { model: 'example/model<test>' },
+    ],
+  });
+  assert.ok(html.includes('a/deepseek-v4.1-flash') && html.includes('b/deepseek-v4.1-flash'));
+  assert.match(html, /DS Flash<br>/);
+  assert.match(html, /DS V4.1 Flash-vision-exp/);
+  assert.match(html, /model&lt;test&gt;/);
+  assert.doesNotMatch(html, /1017|1214|<test>/);
+});
+
 test('homeOverview degrades gracefully when data-service is unavailable', async () => {
   const agDb = createAgentFixtureDb();
   // A stale run updated today, an empty usage receipt and a long queued job
@@ -456,7 +575,7 @@ test('homeOverview degrades gracefully when data-service is unavailable', async 
   }
   agDb
     .prepare(
-      "INSERT INTO agent_usage_turns VALUES ('past','execute','2026-04-08T01:00:00Z','2026-04-08T01:01:00Z',NULL,'{}'),('empty','review','2026-04-10T10:00:00Z','2026-04-10T10:01:00Z',NULL,'{}')"
+      "INSERT INTO agent_usage_turns(run_id,stage,started_at,ended_at,baseline,reported) VALUES ('past','execute','2026-04-08T01:00:00Z','2026-04-08T01:01:00Z',NULL,'{}'),('empty','review','2026-04-10T10:00:00Z','2026-04-10T10:01:00Z',NULL,'{}')"
     )
     .run();
   const data = await homeOverview(

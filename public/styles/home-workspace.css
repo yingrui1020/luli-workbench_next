@@ -773,7 +773,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-.home-agent-row:hover {
+.home-agent-row:is(:hover, :focus-visible) {
   background: var(--table-heading);
 }
 
@@ -989,6 +989,28 @@
 .home-tt-group:first-of-type {
   border-top: 0;
   padding-top: 0;
+}
+
+.home-tooltip:has(.home-tt-agent) {
+  width: max-content;
+  min-width: min(248px, 100vw - 28px);
+  max-width: min(400px, 100vw - 28px);
+}
+
+.home-tt-agent {
+  display: grid;
+  gap: 4px;
+}
+
+.home-tt-agent .home-tt-row {
+  align-items: baseline;
+}
+
+.home-tt-agent .home-tt-val.is-muted,
+.home-tooltip:has(.home-tt-agent) .home-tt-title {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .home-tt-row {
